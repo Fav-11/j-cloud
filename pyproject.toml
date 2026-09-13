@@ -14,3 +14,6 @@ dependencies = [
 
 [tool.fastapi]
 entrypoint = "online_backend:app"
+
+[tool.setuptools]
+py-modules = ["online_backend"]
