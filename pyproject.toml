@@ -10,6 +10,7 @@ dependencies = [
     "PyJWT",
     "requests",
     "email-validator",
+    "psycopg[binary]",
 ]
 
 [tool.fastapi]
