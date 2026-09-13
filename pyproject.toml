@@ -1,0 +1,16 @@
+[project]
+name = "j-cloud-online"
+version = "0.1.0"
+description = "J-Cloud Online Control Backend"
+requires-python = "==3.13.*"
+
+dependencies = [
+    "fastapi[standard]",
+    "pydantic",
+    "PyJWT",
+    "requests",
+    "email-validator",
+]
+
+[tool.fastapi]
+entrypoint = "online_backend:app"
