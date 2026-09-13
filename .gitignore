@@ -1,0 +1,11 @@
+.online_user_token
+.online_user_token*
+*.db
+__pycache__/
+venv/
+logs/
+.env
+*.pyc
+
+cloudflared.exe
+device_id.txt
