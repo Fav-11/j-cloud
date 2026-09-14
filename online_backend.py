@@ -961,6 +961,12 @@ def register_device(
 ):
 
     user_id = user["user_id"]
+    logger.info(
+    "DEVICE REGISTER RECEIVED: device_id=%s tunnel_url=%s local_ip=%s",
+    device.device_id,
+    device.tunnel_url,
+    device.local_ip,
+    )
 
     with get_db() as conn:
 
@@ -1048,6 +1054,10 @@ def register_device(
                     device.local_ip,
                     device.tunnel_url,
                 ),
+            )
+            logger.info(
+              "DEVICE REGISTER SQL ROWCOUNT: %s",
+              cursor.rowcount,
             )
 
         conn.commit()
