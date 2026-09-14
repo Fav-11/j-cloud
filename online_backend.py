@@ -5,7 +5,7 @@ import hashlib
 import hmac
 import os
 from typing import Optional
-
+import logging
 import jwt
 import psycopg
 import requests
@@ -25,7 +25,7 @@ from psycopg.rows import dict_row
 # =========================================================
 # Configuration
 # =========================================================
-
+logger = logging.getLogger(__name__)
 SECRET_KEY = os.getenv("JWT_SECRET")
 
 if not SECRET_KEY:
