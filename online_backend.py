@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import os
 import secrets
+import token
 from typing import Optional
 import logging
 import jwt
@@ -959,9 +960,13 @@ def register_user(
             "username": user.username,
         }
     )
+    phone_refresh_token = create_phone_refresh_token(
+    user_id
+)
 
     return {
         "token": token,
+        "phone_refresh_token": phone_refresh_token,
         "user": {
             "id": user_id,
             "email": user.email,
