@@ -4,6 +4,7 @@ import datetime
 import hashlib
 import hmac
 import os
+import secrets
 from typing import Optional
 import logging
 import jwt
@@ -147,6 +148,43 @@ def init_db():
                 )
                 """
             )
+            
+            cursor.execute(
+    """
+    CREATE TABLE IF NOT EXISTS refresh_tokens (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL
+            REFERENCES users(id)
+            ON DELETE CASCADE,
+        device_id TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at TIMESTAMP NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        revoked BOOLEAN NOT NULL DEFAULT FALSE
+    )
+    """
+)
+    
+    
+                # -------------------------------------------------
+            # Phone Sessions
+            # -------------------------------------------------
+
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS phone_sessions (
+                    id BIGSERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL
+                        REFERENCES users(id)
+                        ON DELETE CASCADE,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    expires_at TIMESTAMP NOT NULL,
+                    created_at TIMESTAMP NOT NULL
+                        DEFAULT CURRENT_TIMESTAMP,
+                    revoked BOOLEAN NOT NULL DEFAULT FALSE
+                )
+                """
+            )         
 
             # -------------------------------------------------
             # Subscriptions
@@ -240,6 +278,72 @@ def hash_password(password: str) -> str:
         password.encode("utf-8")
     ).hexdigest()
 
+
+def hash_refresh_token(token: str) -> str:
+    return hashlib.sha256(
+        token.encode("utf-8")
+    ).hexdigest()
+
+
+def create_refresh_token(
+    user_id: int,
+    device_id: str,
+) -> str:
+
+    token = secrets.token_urlsafe(64)
+
+    token_hash = hash_refresh_token(token)
+
+    expires_at = (
+        datetime.datetime.utcnow()
+        + datetime.timedelta(days=90)
+    )
+
+    with get_db() as conn:
+
+        with conn.cursor() as cursor:
+
+            cursor.execute(
+                """
+                INSERT INTO refresh_tokens (
+                    user_id,
+                    device_id,
+                    token_hash,
+                    expires_at
+                )
+                VALUES (%s, %s, %s, %s)
+                """,
+                (
+                    user_id,
+                    device_id,
+                    token_hash,
+                    expires_at,
+                ),
+            )
+
+        conn.commit()
+
+    return token
+
+def create_phone_refresh_token(user_id: int) -> str:
+    token = secrets.token_urlsafe(64)
+    token_hash = hash_refresh_token(token)
+    expires_at = datetime.datetime.utcnow() + datetime.timedelta(days=90)
+
+    with get_db() as db:
+        with db.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO phone_sessions (
+                    user_id, token_hash, expires_at
+                )
+                VALUES (%s, %s, %s)
+                """,
+                (user_id, token_hash, expires_at),
+            )
+        db.commit()
+
+    return token
 
 def create_jwt(data: dict) -> str:
     """
@@ -916,9 +1020,12 @@ def login_user(
             "username": user["username"],
         }
     )
+     
+    phone_refresh_token = create_phone_refresh_token(user["id"])
 
     return {
         "token": token,
+        "phone_refresh_token": phone_refresh_token,
         "user": {
             "id": user["id"],
             "email": user["email"],
@@ -926,7 +1033,188 @@ def login_user(
         },
     }
 
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str
 
+
+@app.post("/api/v1/auth/refresh")
+def refresh_access_token(
+    request: RefreshTokenRequest,
+):
+
+    token_hash = hash_refresh_token(
+        request.refresh_token
+    )
+
+    with get_db() as conn:
+
+        with conn.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT
+                    user_id,
+                    device_id,
+                    expires_at
+                FROM refresh_tokens
+                WHERE
+                    token_hash = %s
+                    AND revoked = FALSE
+                """,
+                (token_hash,),
+            )
+
+            session = cursor.fetchone()
+
+            if not session:
+
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid refresh token.",
+                )
+
+            expires_at = session["expires_at"]
+
+            if isinstance(
+                expires_at,
+                str,
+            ):
+                expires_at = (
+                    datetime.datetime.fromisoformat(
+                        expires_at
+                    )
+                )
+
+            if (
+                expires_at
+                <= datetime.datetime.utcnow()
+            ):
+
+                cursor.execute(
+                    """
+                    UPDATE refresh_tokens
+                    SET revoked = TRUE
+                    WHERE token_hash = %s
+                    """,
+                    (token_hash,),
+                )
+
+                conn.commit()
+
+                raise HTTPException(
+                    status_code=401,
+                    detail="Refresh token expired.",
+                )
+
+            cursor.execute(
+                """
+                SELECT
+                    id,
+                    email,
+                    username
+                FROM users
+                WHERE id = %s
+                """,
+                (session["user_id"],),
+            )
+
+            user = cursor.fetchone()
+
+        conn.commit()
+
+    if not user:
+
+        raise HTTPException(
+            status_code=401,
+            detail="User account no longer exists.",
+        )
+
+    new_access_token = create_jwt(
+        {
+            "user_id": user["id"],
+            "email": user["email"],
+            "username": user["username"],
+        }
+    )
+
+    return {
+        "token": new_access_token,
+        "user": {
+            "id": user["id"],
+            "email": user["email"],
+            "username": user["username"],
+        },
+        "device_id": session["device_id"],
+    }
+    
+@app.post("/api/v1/auth/phone-refresh")
+def phone_refresh(data: dict):
+    refresh_token = data.get("refresh_token")
+
+    if not refresh_token:
+        raise HTTPException(
+            status_code=401,
+            detail="Refresh token is required.",
+        )
+
+    token_hash = hash_refresh_token(refresh_token)
+
+    with get_db() as db:
+        with db.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT user_id, expires_at, revoked
+                FROM phone_sessions
+                WHERE token_hash = %s
+                """,
+                (token_hash,),
+            )
+            session = cursor.fetchone()
+
+            if not session:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid refresh token.",
+                )
+
+            if session["revoked"]:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Refresh token has been revoked.",
+                )
+
+            if session["expires_at"] <= datetime.datetime.utcnow():
+                raise HTTPException(
+                    status_code=401,
+                    detail="Refresh token has expired.",
+                )
+
+            cursor.execute(
+                """
+                SELECT id, email, username
+                FROM users
+                WHERE id = %s
+                """,
+                (session["user_id"],),
+            )
+            user = cursor.fetchone()
+
+    if not user:
+        raise HTTPException(
+            status_code=401,
+            detail="User not found.",
+        )
+
+    new_access_token = create_jwt({
+        "user_id": user["id"],
+        "email": user["email"],
+        "username": user["username"],
+    })
+
+    return {
+        "token": new_access_token,
+        "user": user,
+    }    
 # =========================================================
 # Current User
 # =========================================================
@@ -1067,6 +1355,88 @@ def register_device(
             "Device registered successfully"
         ),
         "device_id": device.device_id,
+    }
+
+class DeviceSessionRequest(BaseModel):
+    device_id: str
+
+
+@app.post("/api/v1/auth/device-session")
+def create_device_session(
+    request: DeviceSessionRequest,
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+
+    with get_db() as conn:
+
+        with conn.cursor() as cursor:
+
+            # ---------------------------------------------
+            # Make sure this device belongs to this user
+            # ---------------------------------------------
+
+            cursor.execute(
+                """
+                SELECT device_id
+                FROM devices
+                WHERE
+                    device_id = %s
+                    AND user_id = %s
+                """,
+                (
+                    request.device_id,
+                    user_id,
+                ),
+            )
+
+            device = cursor.fetchone()
+
+            if not device:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Device is not registered to this account.",
+                )
+
+            # ---------------------------------------------
+            # Revoke previous refresh sessions for
+            # this laptop
+            # ---------------------------------------------
+
+            cursor.execute(
+                """
+                UPDATE refresh_tokens
+                SET revoked = TRUE
+                WHERE
+                    user_id = %s
+                    AND device_id = %s
+                    AND revoked = FALSE
+                """,
+                (
+                    user_id,
+                    request.device_id,
+                ),
+            )
+
+        conn.commit()
+
+    # ---------------------------------------------
+    # Create a new long-lived refresh token
+    # ---------------------------------------------
+
+    refresh_token = create_refresh_token(
+        user_id,
+        request.device_id,
+    )
+
+    logger.info(
+        "Refresh session created for user_id=%s device_id=%s",
+        user_id,
+        request.device_id,
+    )
+
+    return {
+        "refresh_token": refresh_token,
     }
 
 
