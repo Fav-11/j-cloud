@@ -1514,7 +1514,7 @@ def revoke_device(
                 UPDATE devices
                 SET
                     status = 'revoked',
-                    updated_at = CURRENT_TIMESTAMP
+    
                 WHERE device_id = %s
                   AND user_id = %s
             """, (device_id, user_id))
