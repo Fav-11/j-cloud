@@ -1483,6 +1483,58 @@ def list_devices(
         "devices": devices
     }
 
+@app.delete("/api/v1/devices/{device_id}")
+def revoke_device(
+    device_id: str,
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+
+            # Make sure the device belongs to this user
+            cursor.execute("""
+                SELECT device_id, status
+                FROM devices
+                WHERE device_id = %s
+                  AND user_id = %s
+            """, (device_id, user_id))
+
+            device = cursor.fetchone()
+
+            if not device:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Device not found."
+                )
+
+            # Mark device as revoked
+            cursor.execute("""
+                UPDATE devices
+                SET
+                    status = 'revoked',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE device_id = %s
+                  AND user_id = %s
+            """, (device_id, user_id))
+
+            # Revoke all laptop sessions for this device
+            cursor.execute("""
+                UPDATE refresh_tokens
+                SET revoked = TRUE
+                WHERE user_id = %s
+                  AND device_id = %s
+                  AND revoked = FALSE
+            """, (user_id, device_id))
+
+        conn.commit()
+
+    return {
+        "message": "Device revoked successfully.",
+        "device_id": device_id
+    }
+
 
 # =========================================================
 # Paystack — Initialize Payment
