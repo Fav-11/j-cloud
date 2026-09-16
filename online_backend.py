@@ -1513,8 +1513,7 @@ def revoke_device(
             cursor.execute("""
                 UPDATE devices
                 SET
-                    status = 'revoked',
-    
+                    status = 'revoked'
                 WHERE device_id = %s
                   AND user_id = %s
             """, (device_id, user_id))
