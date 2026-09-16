@@ -1339,6 +1339,7 @@ def register_device(
                     local_ip = EXCLUDED.local_ip,
                     tunnel_url = EXCLUDED.tunnel_url,
                     last_seen = CURRENT_TIMESTAMP
+                WHERE devices.status = 'active'
                 """,
                 (
                     user_id,
