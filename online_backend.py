@@ -1067,6 +1067,36 @@ def refresh_access_token(
     }
 
 
+@app.get("/api/v1/devices/{device_id}/status")
+def get_device_status(
+    device_id: str,
+    current_user=Depends(get_online_user),
+):
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT status
+                FROM devices
+                WHERE device_id = %s
+                  AND user_id = %s
+                """,
+                (device_id, current_user["id"]),
+            )
+
+            device = cursor.fetchone()
+
+            if not device:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Device not found.",
+                )
+
+            return {
+                "device_id": device_id,
+                "status": device["status"],
+            }
+
 @app.post("/api/v1/auth/phone-refresh")
 def phone_refresh(data: dict):
     refresh_token = data.get("refresh_token")
