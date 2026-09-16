@@ -1381,27 +1381,33 @@ def create_device_session(
             # Make sure this device belongs to this user
             # ---------------------------------------------
 
-            cursor.execute(
+           cursor.execute(
                 """
-                SELECT device_id
+                SELECT device_id, status
                 FROM devices
                 WHERE
-                    device_id = %s
-                    AND user_id = %s
+                   device_id = %s
+                   AND user_id = %s
                 """,
                 (
-                    request.device_id,
-                    user_id,
+                   request.device_id,
+                   user_id,
                 ),
             )
 
             device = cursor.fetchone()
 
             if not device:
+                
                 raise HTTPException(
                     status_code=404,
                     detail="Device is not registered to this account.",
                 )
+            if device["status"] != "active":
+               raise HTTPException(
+                    status_code=403,
+                    detail="Device has been revoked.",
+                )    
 
             # ---------------------------------------------
             # Revoke previous refresh sessions for
