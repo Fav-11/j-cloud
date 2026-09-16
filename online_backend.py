@@ -1070,10 +1070,13 @@ def refresh_access_token(
 @app.get("/api/v1/devices/{device_id}/status")
 def get_device_status(
     device_id: str,
-    current_user=Depends(get_online_user),
+    user: dict = Depends(get_current_user),
 ):
+    user_id = user["user_id"]
+
     with get_db() as conn:
         with conn.cursor() as cursor:
+
             cursor.execute(
                 """
                 SELECT status
@@ -1081,7 +1084,10 @@ def get_device_status(
                 WHERE device_id = %s
                   AND user_id = %s
                 """,
-                (device_id, current_user["id"]),
+                (
+                    device_id,
+                    user_id,
+                ),
             )
 
             device = cursor.fetchone()
@@ -1096,7 +1102,6 @@ def get_device_status(
                 "device_id": device_id,
                 "status": device["status"],
             }
-
 @app.post("/api/v1/auth/phone-refresh")
 def phone_refresh(data: dict):
     refresh_token = data.get("refresh_token")
