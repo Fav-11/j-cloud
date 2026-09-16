@@ -23,7 +23,6 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, EmailStr
 from psycopg.rows import dict_row
 
-
 # =========================================================
 # Configuration
 # =========================================================
@@ -31,25 +30,19 @@ logger = logging.getLogger(__name__)
 SECRET_KEY = os.getenv("JWT_SECRET")
 
 if not SECRET_KEY:
-    raise RuntimeError(
-        "JWT_SECRET environment variable is required"
-    )
+    raise RuntimeError("JWT_SECRET environment variable is required")
 
 ALGORITHM = "HS256"
 
 PAYSTACK_SECRET_KEY = os.getenv("PAYSTACK_SECRET_KEY")
 
 if not PAYSTACK_SECRET_KEY:
-    raise RuntimeError(
-        "PAYSTACK_SECRET_KEY environment variable is required"
-    )
+    raise RuntimeError("PAYSTACK_SECRET_KEY environment variable is required")
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 if not DATABASE_URL:
-    raise RuntimeError(
-        "DATABASE_URL environment variable is required"
-    )
+    raise RuntimeError("DATABASE_URL environment variable is required")
 
 
 # =========================================================
@@ -92,6 +85,7 @@ app.add_middleware(
 # Database
 # =========================================================
 
+
 def get_db():
     """
     Connect to the Supabase PostgreSQL database.
@@ -115,8 +109,7 @@ def init_db():
             # Users
             # -------------------------------------------------
 
-            cursor.execute(
-                """
+            cursor.execute("""
                 CREATE TABLE IF NOT EXISTS users (
                     id BIGSERIAL PRIMARY KEY,
                     email TEXT UNIQUE NOT NULL,
@@ -124,15 +117,13 @@ def init_db():
                     password_hash TEXT NOT NULL,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
-                """
-            )
+                """)
 
             # -------------------------------------------------
             # Devices
             # -------------------------------------------------
 
-            cursor.execute(
-                """
+            cursor.execute("""
                 CREATE TABLE IF NOT EXISTS devices (
                     id BIGSERIAL PRIMARY KEY,
                     user_id BIGINT NOT NULL,
@@ -147,11 +138,9 @@ def init_db():
                         REFERENCES users(id)
                         ON DELETE CASCADE
                 )
-                """
-            )
-            
-            cursor.execute(
-    """
+                """)
+
+            cursor.execute("""
     CREATE TABLE IF NOT EXISTS refresh_tokens (
         id BIGSERIAL PRIMARY KEY,
         user_id BIGINT NOT NULL
@@ -163,16 +152,13 @@ def init_db():
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         revoked BOOLEAN NOT NULL DEFAULT FALSE
     )
-    """
-)
-    
-    
-                # -------------------------------------------------
+    """)
+
+            # -------------------------------------------------
             # Phone Sessions
             # -------------------------------------------------
 
-            cursor.execute(
-                """
+            cursor.execute("""
                 CREATE TABLE IF NOT EXISTS phone_sessions (
                     id BIGSERIAL PRIMARY KEY,
                     user_id BIGINT NOT NULL
@@ -184,15 +170,13 @@ def init_db():
                         DEFAULT CURRENT_TIMESTAMP,
                     revoked BOOLEAN NOT NULL DEFAULT FALSE
                 )
-                """
-            )         
+                """)
 
             # -------------------------------------------------
             # Subscriptions
             # -------------------------------------------------
 
-            cursor.execute(
-                """
+            cursor.execute("""
                 CREATE TABLE IF NOT EXISTS subscriptions (
                     id BIGSERIAL PRIMARY KEY,
                     user_id BIGINT UNIQUE NOT NULL,
@@ -219,8 +203,7 @@ def init_db():
                         REFERENCES users(id)
                         ON DELETE CASCADE
                 )
-                """
-            )
+                """)
 
         conn.commit()
 
@@ -232,6 +215,7 @@ init_db()
 # =========================================================
 # Pydantic Models
 # =========================================================
+
 
 class UserRegister(BaseModel):
     email: EmailStr
@@ -275,15 +259,11 @@ def hash_password(password: str) -> str:
     the current migration.
     """
 
-    return hashlib.sha256(
-        password.encode("utf-8")
-    ).hexdigest()
+    return hashlib.sha256(password.encode("utf-8")).hexdigest()
 
 
 def hash_refresh_token(token: str) -> str:
-    return hashlib.sha256(
-        token.encode("utf-8")
-    ).hexdigest()
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def create_refresh_token(
@@ -295,10 +275,7 @@ def create_refresh_token(
 
     token_hash = hash_refresh_token(token)
 
-    expires_at = (
-        datetime.datetime.utcnow()
-        + datetime.timedelta(days=90)
-    )
+    expires_at = datetime.datetime.utcnow() + datetime.timedelta(days=90)
 
     with get_db() as conn:
 
@@ -326,6 +303,7 @@ def create_refresh_token(
 
     return token
 
+
 def create_phone_refresh_token(user_id: int) -> str:
     token = secrets.token_urlsafe(64)
     token_hash = hash_refresh_token(token)
@@ -346,6 +324,7 @@ def create_phone_refresh_token(user_id: int) -> str:
 
     return token
 
+
 def create_jwt(data: dict) -> str:
     """
     Create a 30-day JWT.
@@ -353,10 +332,7 @@ def create_jwt(data: dict) -> str:
 
     payload = data.copy()
 
-    payload["exp"] = (
-        datetime.datetime.utcnow()
-        + datetime.timedelta(days=30)
-    )
+    payload["exp"] = datetime.datetime.utcnow() + datetime.timedelta(days=30)
 
     return jwt.encode(
         payload,
@@ -366,9 +342,7 @@ def create_jwt(data: dict) -> str:
 
 
 def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(
-        security_scheme
-    )
+    credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
 ):
     """
     Validate the user's online JWT.
@@ -390,15 +364,14 @@ def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token has expired or is invalid",
-            headers={
-                "WWW-Authenticate": "Bearer"
-            },
+            headers={"WWW-Authenticate": "Bearer"},
         )
 
 
 # =========================================================
 # Subscription Helpers
 # =========================================================
+
 
 def get_subscription_status(user_id: int):
     """
@@ -441,13 +414,9 @@ def get_subscription_status(user_id: int):
                     "status": "inactive",
                 }
 
-            premium_active = (
-                subscription["premium_active"] == 1
-            )
+            premium_active = subscription["premium_active"] == 1
 
-            basic_owned = (
-                subscription["basic_owned"] == 1
-            )
+            basic_owned = subscription["basic_owned"] == 1
 
             # -------------------------------------------------
             # Check Premium expiry
@@ -455,9 +424,7 @@ def get_subscription_status(user_id: int):
 
             if premium_active:
 
-                expires_at = (
-                    subscription["premium_expires_at"]
-                )
+                expires_at = subscription["premium_expires_at"]
 
                 if expires_at:
 
@@ -465,11 +432,7 @@ def get_subscription_status(user_id: int):
                         expires_at,
                         str,
                     ):
-                        expiry = (
-                            datetime.datetime.fromisoformat(
-                                expires_at
-                            )
-                        )
+                        expiry = datetime.datetime.fromisoformat(expires_at)
                     else:
                         expiry = expires_at
 
@@ -479,17 +442,9 @@ def get_subscription_status(user_id: int):
 
                         premium_active = False
 
-                        new_plan = (
-                            "Basic"
-                            if basic_owned
-                            else "Locked"
-                        )
+                        new_plan = "Basic" if basic_owned else "Locked"
 
-                        new_status = (
-                            "active"
-                            if basic_owned
-                            else "inactive"
-                        )
+                        new_status = "active" if basic_owned else "inactive"
 
                         cursor.execute(
                             """
@@ -539,18 +494,18 @@ def get_subscription_status(user_id: int):
 # Subscription Status
 # =========================================================
 
+
 @app.get("/api/v1/subscriptions/status")
 def subscription_status(
     user: dict = Depends(get_current_user),
 ):
-    return get_subscription_status(
-        user["user_id"]
-    )
+    return get_subscription_status(user["user_id"])
 
 
 # =========================================================
 # Usage Status
 # =========================================================
+
 
 @app.get("/api/v1/usage/status")
 def usage_status(
@@ -560,9 +515,7 @@ def usage_status(
     user_id = user["user_id"]
 
     # Make sure Premium expiry is handled first.
-    subscription = get_subscription_status(
-        user_id
-    )
+    subscription = get_subscription_status(user_id)
 
     with get_db() as conn:
         with conn.cursor() as cursor:
@@ -591,11 +544,7 @@ def usage_status(
                     "downloads_limit": 0,
                 }
 
-            today = (
-                datetime.datetime.utcnow()
-                .date()
-                .isoformat()
-            )
+            today = datetime.datetime.utcnow().date().isoformat()
 
             if row["usage_date"] != today:
 
@@ -623,13 +572,9 @@ def usage_status(
 
             else:
 
-                upload_count = (
-                    row["upload_count"] or 0
-                )
+                upload_count = row["upload_count"] or 0
 
-                download_count = (
-                    row["download_count"] or 0
-                )
+                download_count = row["download_count"] or 0
 
     plan = subscription["plan"]
 
@@ -666,6 +611,7 @@ def usage_status(
 # Consume Usage
 # =========================================================
 
+
 @app.post("/api/v1/usage/consume")
 def consume_usage(
     usage: UsageConsume,
@@ -674,11 +620,7 @@ def consume_usage(
 
     user_id = user["user_id"]
 
-    operation = (
-        usage.operation
-        .strip()
-        .lower()
-    )
+    operation = usage.operation.strip().lower()
 
     if operation not in (
         "upload",
@@ -694,9 +636,7 @@ def consume_usage(
     # Check subscription
     # -----------------------------------------------------
 
-    subscription = get_subscription_status(
-        user_id
-    )
+    subscription = get_subscription_status(user_id)
 
     plan = subscription["plan"]
 
@@ -704,9 +644,7 @@ def consume_usage(
 
         raise HTTPException(
             status_code=403,
-            detail=(
-                "An active subscription is required."
-            ),
+            detail=("An active subscription is required."),
         )
 
     # -----------------------------------------------------
@@ -725,23 +663,11 @@ def consume_usage(
     # Basic = daily limit
     # -----------------------------------------------------
 
-    limit = (
-        BASIC_UPLOAD_LIMIT
-        if operation == "upload"
-        else BASIC_DOWNLOAD_LIMIT
-    )
+    limit = BASIC_UPLOAD_LIMIT if operation == "upload" else BASIC_DOWNLOAD_LIMIT
 
-    column = (
-        "upload_count"
-        if operation == "upload"
-        else "download_count"
-    )
+    column = "upload_count" if operation == "upload" else "download_count"
 
-    today = (
-        datetime.datetime.utcnow()
-        .date()
-        .isoformat()
-    )
+    today = datetime.datetime.utcnow().date().isoformat()
 
     with get_db() as conn:
 
@@ -771,10 +697,7 @@ def consume_usage(
 
                     raise HTTPException(
                         status_code=403,
-                        detail=(
-                            "Subscription record "
-                            "not found."
-                        ),
+                        detail=("Subscription record " "not found."),
                     )
 
                 # -------------------------------------------------
@@ -804,9 +727,7 @@ def consume_usage(
 
                 else:
 
-                    current_count = (
-                        row[column] or 0
-                    )
+                    current_count = row[column] or 0
 
                 # -------------------------------------------------
                 # Check limit
@@ -817,10 +738,7 @@ def consume_usage(
                     raise HTTPException(
                         status_code=429,
                         detail={
-                            "message": (
-                                f"Daily {operation} "
-                                "limit reached."
-                            ),
+                            "message": (f"Daily {operation} " "limit reached."),
                             "operation": operation,
                             "used": current_count,
                             "limit": limit,
@@ -872,6 +790,7 @@ def consume_usage(
 # Register
 # =========================================================
 
+
 @app.post(
     "/api/v1/auth/register",
     status_code=201,
@@ -901,18 +820,14 @@ def register_user(
 
                 raise HTTPException(
                     status_code=400,
-                    detail=(
-                        "Email already registered"
-                    ),
+                    detail=("Email already registered"),
                 )
 
             # -------------------------------------------------
             # Create user
             # -------------------------------------------------
 
-            password_hash = hash_password(
-                user.password
-            )
+            password_hash = hash_password(user.password)
 
             cursor.execute(
                 """
@@ -960,9 +875,7 @@ def register_user(
             "username": user.username,
         }
     )
-    phone_refresh_token = create_phone_refresh_token(
-    user_id
-)
+    phone_refresh_token = create_phone_refresh_token(user_id)
 
     return {
         "token": token,
@@ -979,14 +892,13 @@ def register_user(
 # Login
 # =========================================================
 
+
 @app.post("/api/v1/auth/login")
 def login_user(
     credentials: UserLogin,
 ):
 
-    password_hash = hash_password(
-        credentials.password
-    )
+    password_hash = hash_password(credentials.password)
 
     with get_db() as conn:
 
@@ -1025,7 +937,7 @@ def login_user(
             "username": user["username"],
         }
     )
-     
+
     phone_refresh_token = create_phone_refresh_token(user["id"])
 
     return {
@@ -1038,6 +950,7 @@ def login_user(
         },
     }
 
+
 class RefreshTokenRequest(BaseModel):
     refresh_token: str
 
@@ -1047,9 +960,7 @@ def refresh_access_token(
     request: RefreshTokenRequest,
 ):
 
-    token_hash = hash_refresh_token(
-        request.refresh_token
-    )
+    token_hash = hash_refresh_token(request.refresh_token)
 
     with get_db() as conn:
 
@@ -1057,15 +968,19 @@ def refresh_access_token(
 
             cursor.execute(
                 """
-                SELECT
-                    user_id,
-                    device_id,
-                    expires_at
-                FROM refresh_tokens
-                WHERE
-                    token_hash = %s
-                    AND revoked = FALSE
-                """,
+    SELECT
+        rt.user_id,
+        rt.device_id,
+        rt.expires_at,
+        d.status AS device_status
+    FROM refresh_tokens rt
+    JOIN devices d
+        ON d.device_id = rt.device_id
+        AND d.user_id = rt.user_id
+    WHERE
+        rt.token_hash = %s
+        AND rt.revoked = FALSE
+    """,
                 (token_hash,),
             )
 
@@ -1077,6 +992,12 @@ def refresh_access_token(
                     status_code=401,
                     detail="Invalid refresh token.",
                 )
+                
+            if session["device_status"] != "active":
+                 raise HTTPException(
+                     status_code=403,
+                     detail="Device has been revoked.",     
+                )
 
             expires_at = session["expires_at"]
 
@@ -1084,16 +1005,9 @@ def refresh_access_token(
                 expires_at,
                 str,
             ):
-                expires_at = (
-                    datetime.datetime.fromisoformat(
-                        expires_at
-                    )
-                )
+                expires_at = datetime.datetime.fromisoformat(expires_at)
 
-            if (
-                expires_at
-                <= datetime.datetime.utcnow()
-            ):
+            if expires_at <= datetime.datetime.utcnow():
 
                 cursor.execute(
                     """
@@ -1151,7 +1065,8 @@ def refresh_access_token(
         },
         "device_id": session["device_id"],
     }
-    
+
+
 @app.post("/api/v1/auth/phone-refresh")
 def phone_refresh(data: dict):
     refresh_token = data.get("refresh_token")
@@ -1210,28 +1125,31 @@ def phone_refresh(data: dict):
             detail="User not found.",
         )
 
-    new_access_token = create_jwt({
-        "user_id": user["id"],
-        "email": user["email"],
-        "username": user["username"],
-    })
+    new_access_token = create_jwt(
+        {
+            "user_id": user["id"],
+            "email": user["email"],
+            "username": user["username"],
+        }
+    )
 
     return {
         "token": new_access_token,
         "user": user,
-    }    
+    }
+
+
 # =========================================================
 # Current User
 # =========================================================
+
 
 @app.get("/api/v1/auth/me")
 def get_user_profile(
     user: dict = Depends(get_current_user),
 ):
 
-    subscription = get_subscription_status(
-        user["user_id"]
-    )
+    subscription = get_subscription_status(user["user_id"])
 
     return {
         "user": {
@@ -1247,6 +1165,7 @@ def get_user_profile(
 # Device Registration
 # =========================================================
 
+
 @app.post("/api/v1/devices/register")
 def register_device(
     device: DeviceRegister,
@@ -1255,10 +1174,10 @@ def register_device(
 
     user_id = user["user_id"]
     logger.info(
-    "DEVICE REGISTER RECEIVED: device_id=%s tunnel_url=%s local_ip=%s",
-    device.device_id,
-    device.tunnel_url,
-    device.local_ip,
+        "DEVICE REGISTER RECEIVED: device_id=%s tunnel_url=%s local_ip=%s",
+        device.device_id,
+        device.tunnel_url,
+        device.local_ip,
     )
 
     with get_db() as conn:
@@ -1269,9 +1188,7 @@ def register_device(
             # Check current subscription
             # -------------------------------------------------
 
-            subscription = get_subscription_status(
-                user_id
-            )
+            subscription = get_subscription_status(user_id)
 
             plan = subscription["plan"]
 
@@ -1297,20 +1214,13 @@ def register_device(
 
                 result = cursor.fetchone()
 
-                device_count = (
-                    result["device_count"]
-                    if result
-                    else 0
-                )
+                device_count = result["device_count"] if result else 0
 
                 if device_count >= BASIC_LAPTOP_LIMIT:
 
                     raise HTTPException(
                         status_code=403,
-                        detail=(
-                            "Basic plan supports "
-                            "one laptop only."
-                        ),
+                        detail=("Basic plan supports " "one laptop only."),
                     )
 
             # -------------------------------------------------
@@ -1350,18 +1260,17 @@ def register_device(
                 ),
             )
             logger.info(
-              "DEVICE REGISTER SQL ROWCOUNT: %s",
-              cursor.rowcount,
+                "DEVICE REGISTER SQL ROWCOUNT: %s",
+                cursor.rowcount,
             )
 
         conn.commit()
 
     return {
-        "message": (
-            "Device registered successfully"
-        ),
+        "message": ("Device registered successfully"),
         "device_id": device.device_id,
     }
+
 
 class DeviceSessionRequest(BaseModel):
     device_id: str
@@ -1456,6 +1365,7 @@ def create_device_session(
 # List Devices
 # =========================================================
 
+
 @app.get("/api/v1/devices")
 def list_devices(
     user: dict = Depends(get_current_user),
@@ -1486,9 +1396,8 @@ def list_devices(
 
             devices = cursor.fetchall()
 
-    return {
-        "devices": devices
-    }
+    return {"devices": devices}
+
 
 @app.delete("/api/v1/devices/{device_id}")
 def revoke_device(
@@ -1501,64 +1410,62 @@ def revoke_device(
         with conn.cursor() as cursor:
 
             # Make sure the device belongs to this user
-            cursor.execute("""
+            cursor.execute(
+                """
                 SELECT device_id, status
                 FROM devices
                 WHERE device_id = %s
                   AND user_id = %s
-            """, (device_id, user_id))
+            """,
+                (device_id, user_id),
+            )
 
             device = cursor.fetchone()
 
             if not device:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Device not found."
-                )
+                raise HTTPException(status_code=404, detail="Device not found.")
 
             # Mark device as revoked
-            cursor.execute("""
+            cursor.execute(
+                """
                 UPDATE devices
                 SET
                     status = 'revoked'
                 WHERE device_id = %s
                   AND user_id = %s
-            """, (device_id, user_id))
+            """,
+                (device_id, user_id),
+            )
 
             # Revoke all laptop sessions for this device
-            cursor.execute("""
+            cursor.execute(
+                """
                 UPDATE refresh_tokens
                 SET revoked = TRUE
                 WHERE user_id = %s
                   AND device_id = %s
                   AND revoked = FALSE
-            """, (user_id, device_id))
+            """,
+                (user_id, device_id),
+            )
 
         conn.commit()
 
-    return {
-        "message": "Device revoked successfully.",
-        "device_id": device_id
-    }
+    return {"message": "Device revoked successfully.", "device_id": device_id}
 
 
 # =========================================================
 # Paystack — Initialize Payment
 # =========================================================
 
-@app.post(
-    "/api/v1/subscriptions/initialize"
-)
+
+@app.post("/api/v1/subscriptions/initialize")
 def initialize_payment(
     payment: PaymentInit,
     user: dict = Depends(get_current_user),
 ):
 
-    plan_name = (
-        payment.plan_name
-        .strip()
-        .lower()
-    )
+    plan_name = payment.plan_name.strip().lower()
 
     # -----------------------------------------------------
     # Server-controlled pricing
@@ -1566,15 +1473,11 @@ def initialize_payment(
 
     if plan_name == "basic":
 
-        amount_kobo = (
-            BASIC_PRICE_NGN * 100
-        )
+        amount_kobo = BASIC_PRICE_NGN * 100
 
     elif plan_name == "premium":
 
-        amount_kobo = (
-            PREMIUM_PRICE_NGN * 100
-        )
+        amount_kobo = PREMIUM_PRICE_NGN * 100
 
     else:
 
@@ -1583,15 +1486,10 @@ def initialize_payment(
             detail="Invalid subscription plan.",
         )
 
-    url = (
-        "https://api.paystack.co/"
-        "transaction/initialize"
-    )
+    url = "https://api.paystack.co/" "transaction/initialize"
 
     headers = {
-        "Authorization": (
-            f"Bearer {PAYSTACK_SECRET_KEY}"
-        ),
+        "Authorization": (f"Bearer {PAYSTACK_SECRET_KEY}"),
         "Content-Type": "application/json",
     }
 
@@ -1618,18 +1516,9 @@ def initialize_payment(
         if res_data.get("status"):
 
             return {
-                "authorization_url": (
-                    res_data["data"]
-                    ["authorization_url"]
-                ),
-                "access_code": (
-                    res_data["data"]
-                    ["access_code"]
-                ),
-                "reference": (
-                    res_data["data"]
-                    ["reference"]
-                ),
+                "authorization_url": (res_data["data"]["authorization_url"]),
+                "access_code": (res_data["data"]["access_code"]),
+                "reference": (res_data["data"]["reference"]),
                 "plan_name": plan_name,
                 "amount_kobo": amount_kobo,
             }
@@ -1646,16 +1535,14 @@ def initialize_payment(
 
         raise HTTPException(
             status_code=500,
-            detail=(
-                "Failed to connect to Paystack: "
-                f"{error}"
-            ),
+            detail=("Failed to connect to Paystack: " f"{error}"),
         )
 
 
 # =========================================================
 # Paystack Webhook
 # =========================================================
+
 
 def verify_paystack_transaction(reference: str):
     url = f"https://api.paystack.co/transaction/verify/{reference}"
@@ -1685,20 +1572,15 @@ def verify_paystack_transaction(reference: str):
     except requests.RequestException:
         return None
 
-@app.post(
-    "/api/v1/subscriptions/webhook"
-)
+
+@app.post("/api/v1/subscriptions/webhook")
 async def paystack_webhook(
     request: Request,
 ):
 
     body = await request.body()
 
-    paystack_signature = (
-        request.headers.get(
-            "x-paystack-signature"
-        )
-    )
+    paystack_signature = request.headers.get("x-paystack-signature")
 
     if not paystack_signature:
 
@@ -1733,61 +1615,51 @@ async def paystack_webhook(
 
     if event != "charge.success":
 
-        return {
-            "status": "success"
-        }
+        return {"status": "success"}
 
     tx_data = data.get(
         "data",
         {},
     )
 
-    reference = tx_data.get(
-        "reference"
-    )
+    reference = tx_data.get("reference")
 
     metadata = tx_data.get(
         "metadata",
         {},
     )
-    
-    
-    
+
     verified_transaction = verify_paystack_transaction(reference)
 
     if not verified_transaction:
-      return {"status": "success"}
+        return {"status": "success"}
 
     if verified_transaction.get("status") != "success":
-      return {"status": "success"}
+        return {"status": "success"}
 
     if verified_transaction.get("currency") != "NGN":
-      return {"status": "success"}
+        return {"status": "success"}
 
     user_id = metadata.get("user_id")
     plan_name = metadata.get("plan_name", "").strip().lower()
 
     if plan_name == "basic":
-      expected_amount = BASIC_PRICE_NGN * 100
+        expected_amount = BASIC_PRICE_NGN * 100
     elif plan_name == "premium":
-      expected_amount = PREMIUM_PRICE_NGN * 100
+        expected_amount = PREMIUM_PRICE_NGN * 100
     else:
-      return {"status": "success"}
+        return {"status": "success"}
 
     if verified_transaction.get("amount") != expected_amount:
-      return {"status": "success"}
+        return {"status": "success"}
 
     if not user_id:
 
-        return {
-            "status": "success"
-        }
+        return {"status": "success"}
 
     if not reference:
 
-        return {
-            "status": "success"
-        }
+        return {"status": "success"}
 
     # Paystack metadata may return user_id
     # as a string.
@@ -1795,9 +1667,7 @@ async def paystack_webhook(
         user_id = int(user_id)
     except (TypeError, ValueError):
 
-        return {
-            "status": "success"
-        }
+        return {"status": "success"}
 
     with get_db() as conn:
 
@@ -1835,10 +1705,7 @@ async def paystack_webhook(
 
             elif plan_name == "premium":
 
-                expiry = (
-                    datetime.datetime.utcnow()
-                    + datetime.timedelta(days=30)
-                )
+                expiry = datetime.datetime.utcnow() + datetime.timedelta(days=30)
 
                 cursor.execute(
                     """
@@ -1864,9 +1731,7 @@ async def paystack_webhook(
 
         conn.commit()
 
-    return {
-        "status": "success"
-    }
+    return {"status": "success"}
 
 
 # =========================================================
