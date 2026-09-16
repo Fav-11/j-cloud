@@ -1599,6 +1599,34 @@ def initialize_payment(
 # Paystack Webhook
 # =========================================================
 
+def verify_paystack_transaction(reference: str):
+    url = f"https://api.paystack.co/transaction/verify/{reference}"
+
+    headers = {
+        "Authorization": f"Bearer {PAYSTACK_SECRET_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    try:
+        response = requests.get(
+            url,
+            headers=headers,
+            timeout=10,
+        )
+
+        if response.status_code != 200:
+            return None
+
+        data = response.json()
+
+        if not data.get("status"):
+            return None
+
+        return data.get("data")
+
+    except requests.RequestException:
+        return None
+
 @app.post(
     "/api/v1/subscriptions/webhook"
 )
@@ -1664,17 +1692,32 @@ async def paystack_webhook(
         "metadata",
         {},
     )
+    
+    
+    
+    verified_transaction = verify_paystack_transaction(reference)
 
-    user_id = metadata.get(
-        "user_id"
-    )
+    if not verified_transaction:
+      return {"status": "success"}
 
-    plan_name = (
-        metadata
-        .get("plan_name", "")
-        .strip()
-        .lower()
-    )
+    if verified_transaction.get("status") != "success":
+      return {"status": "success"}
+
+    if verified_transaction.get("currency") != "NGN":
+      return {"status": "success"}
+
+    user_id = metadata.get("user_id")
+    plan_name = metadata.get("plan_name", "").strip().lower()
+
+    if plan_name == "basic":
+      expected_amount = BASIC_PRICE_NGN * 100
+    elif plan_name == "premium":
+      expected_amount = PREMIUM_PRICE_NGN * 100
+    else:
+      return {"status": "success"}
+
+    if verified_transaction.get("amount") != expected_amount:
+      return {"status": "success"}
 
     if not user_id:
 
