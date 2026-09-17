@@ -1230,8 +1230,8 @@ def register_device(
     device: DeviceRegister,
     user: dict = Depends(get_current_user),
 ):
-
     user_id = user["user_id"]
+
     logger.info(
         "DEVICE REGISTER RECEIVED: device_id=%s tunnel_url=%s local_ip=%s",
         device.device_id,
@@ -1240,93 +1240,127 @@ def register_device(
     )
 
     with get_db() as conn:
+        try:
+            with conn.cursor() as cursor:
 
-        with conn.cursor() as cursor:
-
-            # -------------------------------------------------
-            # Check current subscription
-            # -------------------------------------------------
-
-            subscription = get_subscription_status(user_id)
-
-            plan = subscription["plan"]
-
-            # -------------------------------------------------
-            # Basic users can have one laptop.
-            # -------------------------------------------------
-
-            if plan == "Basic":
+                # -------------------------------------------------
+                # Serialize device registration for this user.
+                #
+                # This prevents two simultaneous Basic-device
+                # registrations from both passing the one-laptop
+                # limit before either transaction commits.
+                # -------------------------------------------------
 
                 cursor.execute(
                     """
-                    SELECT COUNT(*) AS device_count
-                    FROM devices
-                    WHERE
-                        user_id = %s
-                        AND device_id != %s
+                    SELECT pg_advisory_xact_lock(%s)
+                    """,
+                    (user_id,),
+                )
+
+                # -------------------------------------------------
+                # Check subscription plan
+                # -------------------------------------------------
+
+                subscription = get_subscription_status(user_id)
+                plan = subscription["plan"]
+
+                # -------------------------------------------------
+                # Basic users may have only one ACTIVE laptop.
+                #
+                # Revoked devices do not count toward the limit.
+                # -------------------------------------------------
+
+                if plan == "Basic":
+
+                    cursor.execute(
+                        """
+                        SELECT COUNT(*) AS device_count
+                        FROM devices
+                        WHERE
+                            user_id = %s
+                            AND device_id != %s
+                            AND status = 'active'
+                        """,
+                        (
+                            user_id,
+                            device.device_id,
+                        ),
+                    )
+
+                    result = cursor.fetchone()
+
+                    device_count = result["device_count"] if result else 0
+
+                    if device_count >= BASIC_LAPTOP_LIMIT:
+
+                        raise HTTPException(
+                            status_code=403,
+                            detail=("Basic plan supports " "one active laptop only."),
+                        )
+
+                # -------------------------------------------------
+                # Register/update device
+                # -------------------------------------------------
+
+                cursor.execute(
+                    """
+                    INSERT INTO devices (
+                        user_id,
+                        device_id,
+                        device_name,
+                        local_ip,
+                        tunnel_url,
+                        last_seen
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s,
+                        CURRENT_TIMESTAMP
+                    )
+
+                    ON CONFLICT (device_id)
+                    DO UPDATE SET
+                        user_id = EXCLUDED.user_id,
+                        device_name = EXCLUDED.device_name,
+                        local_ip = EXCLUDED.local_ip,
+                        tunnel_url = EXCLUDED.tunnel_url,
+                        last_seen = CURRENT_TIMESTAMP
+                    WHERE devices.status = 'active'
                     """,
                     (
                         user_id,
                         device.device_id,
+                        device.device_name,
+                        device.local_ip,
+                        device.tunnel_url,
                     ),
                 )
 
-                result = cursor.fetchone()
-
-                device_count = result["device_count"] if result else 0
-
-                if device_count >= BASIC_LAPTOP_LIMIT:
-
-                    raise HTTPException(
-                        status_code=403,
-                        detail=("Basic plan supports " "one laptop only."),
-                    )
-
-            # -------------------------------------------------
-            # Register/update device
-            # -------------------------------------------------
-
-            cursor.execute(
-                """
-                INSERT INTO devices (
-                    user_id,
-                    device_id,
-                    device_name,
-                    local_ip,
-                    tunnel_url,
-                    last_seen
-                )
-                VALUES (
-                    %s, %s, %s, %s, %s,
-                    CURRENT_TIMESTAMP
+                logger.info(
+                    "DEVICE REGISTER SQL ROWCOUNT: %s",
+                    cursor.rowcount,
                 )
 
-                ON CONFLICT (device_id)
-                DO UPDATE SET
-                    user_id = EXCLUDED.user_id,
-                    device_name = EXCLUDED.device_name,
-                    local_ip = EXCLUDED.local_ip,
-                    tunnel_url = EXCLUDED.tunnel_url,
-                    last_seen = CURRENT_TIMESTAMP
-                WHERE devices.status = 'active'
-                """,
-                (
-                    user_id,
-                    device.device_id,
-                    device.device_name,
-                    device.local_ip,
-                    device.tunnel_url,
-                ),
-            )
-            logger.info(
-                "DEVICE REGISTER SQL ROWCOUNT: %s",
-                cursor.rowcount,
-            )
+            conn.commit()
 
-        conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+
+        except Exception:
+            conn.rollback()
+            logger.exception(
+                "DEVICE REGISTER FAILED for user_id=%s device_id=%s",
+                user_id,
+                device.device_id,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Unable to register device.",
+            )
 
     return {
-        "message": ("Device registered successfully"),
+        "message": "Device registered successfully",
         "device_id": device.device_id,
     }
 
