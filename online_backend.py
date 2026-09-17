@@ -1674,7 +1674,9 @@ async def paystack_webhook(
 
     if event != "charge.success":
 
-        return {"status": "success"}
+        return {
+            "status": "success",
+        }
 
     tx_data = data.get(
         "data",
@@ -1683,114 +1685,264 @@ async def paystack_webhook(
 
     reference = tx_data.get("reference")
 
-    metadata = tx_data.get(
-        "metadata",
-        {},
-    )
+    if not reference:
+
+        return {
+            "status": "success",
+        }
+
+    # -----------------------------------------------------
+    # Verify transaction directly with Paystack
+    # -----------------------------------------------------
 
     verified_transaction = verify_paystack_transaction(reference)
 
     if not verified_transaction:
-        return {"status": "success"}
+
+        return {
+            "status": "success",
+        }
 
     if verified_transaction.get("status") != "success":
-        return {"status": "success"}
+
+        return {
+            "status": "success",
+        }
 
     if verified_transaction.get("currency") != "NGN":
-        return {"status": "success"}
 
-    user_id = metadata.get("user_id")
-    plan_name = metadata.get("plan_name", "").strip().lower()
+        return {
+            "status": "success",
+        }
+
+    # -----------------------------------------------------
+    # Use metadata from the verified Paystack transaction
+    # -----------------------------------------------------
+
+    verified_metadata = verified_transaction.get(
+        "metadata",
+        {},
+    )
+
+    user_id = verified_metadata.get("user_id")
+
+    plan_name = (
+        verified_metadata.get(
+            "plan_name",
+            "",
+        )
+        .strip()
+        .lower()
+    )
+
+    # -----------------------------------------------------
+    # Validate subscription plan
+    # -----------------------------------------------------
 
     if plan_name == "basic":
+
         expected_amount = BASIC_PRICE_NGN * 100
+
     elif plan_name == "premium":
+
         expected_amount = PREMIUM_PRICE_NGN * 100
+
     else:
-        return {"status": "success"}
+
+        return {
+            "status": "success",
+        }
+
+    # -----------------------------------------------------
+    # Validate exact payment amount
+    # -----------------------------------------------------
 
     if verified_transaction.get("amount") != expected_amount:
-        return {"status": "success"}
+
+        return {
+            "status": "success",
+        }
 
     if not user_id:
 
-        return {"status": "success"}
-
-    if not reference:
-
-        return {"status": "success"}
+        return {
+            "status": "success",
+        }
 
     # Paystack metadata may return user_id
     # as a string.
     try:
-        user_id = int(user_id)
-    except (TypeError, ValueError):
 
-        return {"status": "success"}
+        user_id = int(user_id)
+
+    except (
+        TypeError,
+        ValueError,
+    ):
+
+        return {
+            "status": "success",
+        }
+
+    # -----------------------------------------------------
+    # Process payment atomically
+    #
+    # The transaction reference is UNIQUE.
+    #
+    # First webhook:
+    #   INSERT succeeds
+    #   subscription is updated
+    #
+    # Duplicate webhook:
+    #   INSERT does nothing
+    #   subscription is NOT changed
+    # -----------------------------------------------------
 
     with get_db() as conn:
 
-        with conn.cursor() as cursor:
+        try:
 
-            # -------------------------------------------------
-            # BASIC — ₦499 one-time purchase
-            # -------------------------------------------------
+            with conn.cursor() as cursor:
 
-            if plan_name == "basic":
+                # -------------------------------------------------
+                # Check whether this Paystack transaction was already
+                # processed.
+                # -------------------------------------------------
 
                 cursor.execute(
                     """
-                    UPDATE subscriptions
-                    SET
-                        plan_name = 'Basic',
-                        status = 'active',
-                        basic_owned = 1,
-                        basic_purchase_reference = %s,
-                        basic_purchased_at =
-                            CURRENT_TIMESTAMP,
-                        updated_at =
-                            CURRENT_TIMESTAMP
-                    WHERE user_id = %s
+                    INSERT INTO paystack_transactions (
+                        reference,
+                        user_id,
+                        plan_name,
+                        amount,
+                        currency
+                    )
+                    VALUES (
+                        %s,
+                        %s,
+                        %s,
+                        %s,
+                        %s
+                    )
+                    ON CONFLICT (reference)
+                    DO NOTHING
+                    RETURNING id
                     """,
                     (
                         reference,
                         user_id,
+                        plan_name,
+                        expected_amount,
+                        "NGN",
                     ),
                 )
 
-            # -------------------------------------------------
-            # PREMIUM — ₦999/month
-            # -------------------------------------------------
+                transaction = cursor.fetchone()
 
-            elif plan_name == "premium":
+                # -------------------------------------------------
+                # Duplicate webhook
+                # -------------------------------------------------
 
-                expiry = datetime.datetime.utcnow() + datetime.timedelta(days=30)
+                if not transaction:
 
-                cursor.execute(
-                    """
-                    UPDATE subscriptions
-                    SET
-                        plan_name = 'Premium',
-                        status = 'active',
-                        premium_active = 1,
-                        premium_reference = %s,
-                        premium_started_at =
-                            CURRENT_TIMESTAMP,
-                        premium_expires_at = %s,
-                        updated_at =
-                            CURRENT_TIMESTAMP
-                    WHERE user_id = %s
-                    """,
-                    (
-                        reference,
-                        expiry,
-                        user_id,
-                    ),
-                )
+                    conn.commit()
 
-        conn.commit()
+                    return {
+                        "status": "success",
+                        "message": ("Transaction already processed."),
+                    }
 
-    return {"status": "success"}
+                # -------------------------------------------------
+                # BASIC — ₦499 one-time purchase
+                # -------------------------------------------------
+
+                if plan_name == "basic":
+
+                    cursor.execute(
+                        """
+                        UPDATE subscriptions
+                        SET
+                            plan_name = 'Basic',
+                            status = 'active',
+                            basic_owned = 1,
+                            basic_purchase_reference = %s,
+                            basic_purchased_at =
+                                CURRENT_TIMESTAMP,
+                            updated_at =
+                                CURRENT_TIMESTAMP
+                        WHERE user_id = %s
+                        """,
+                        (
+                            reference,
+                            user_id,
+                        ),
+                    )
+
+                # -------------------------------------------------
+                # PREMIUM — ₦999/month
+                # -------------------------------------------------
+
+                elif plan_name == "premium":
+
+                    expiry = datetime.datetime.utcnow() + datetime.timedelta(days=30)
+
+                    cursor.execute(
+                        """
+                        UPDATE subscriptions
+                        SET
+                            plan_name = 'Premium',
+                            status = 'active',
+                            premium_active = 1,
+                            premium_reference = %s,
+                            premium_started_at =
+                                CURRENT_TIMESTAMP,
+                            premium_expires_at = %s,
+                            updated_at =
+                                CURRENT_TIMESTAMP
+                        WHERE user_id = %s
+                        """,
+                        (
+                            reference,
+                            expiry,
+                            user_id,
+                        ),
+                    )
+
+                # -------------------------------------------------
+                # Make sure the subscription record actually exists.
+                # -------------------------------------------------
+
+                if cursor.rowcount == 0:
+
+                    raise HTTPException(
+                        status_code=500,
+                        detail=("Subscription record not found " "for this user."),
+                    )
+
+            # -----------------------------------------------------
+            # Commit payment record + subscription update together
+            # -----------------------------------------------------
+
+            conn.commit()
+
+        except HTTPException:
+
+            conn.rollback()
+            raise
+
+        except Exception:
+
+            conn.rollback()
+
+            raise HTTPException(
+                status_code=500,
+                detail=("Unable to process Paystack transaction."),
+            )
+
+    return {
+        "status": "success",
+    }
 
 
 # =========================================================
