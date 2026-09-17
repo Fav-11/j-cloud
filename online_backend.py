@@ -3,11 +3,12 @@
 import datetime
 import hashlib
 import hmac
+import logging
 import os
 import secrets
 import token
 from typing import Optional
-import logging
+
 import jwt
 import psycopg
 import requests
@@ -20,8 +21,8 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, EmailStr
 from psycopg.rows import dict_row
+from pydantic import BaseModel, EmailStr
 
 # =========================================================
 # Configuration
@@ -198,6 +199,27 @@ def init_db():
                     usage_date TEXT,
 
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+                    FOREIGN KEY (user_id)
+                        REFERENCES users(id)
+                        ON DELETE CASCADE
+                )
+                """)
+
+            # -------------------------------------------------
+            # Paystack Transactions
+            # -------------------------------------------------
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS paystack_transactions (
+                    id BIGSERIAL PRIMARY KEY,
+                    reference TEXT UNIQUE NOT NULL,
+                    user_id BIGINT NOT NULL,
+                    plan_name TEXT NOT NULL,
+                    amount INTEGER NOT NULL,
+                    currency TEXT NOT NULL,
+                    processed_at TIMESTAMP NOT NULL
+                        DEFAULT CURRENT_TIMESTAMP,
 
                     FOREIGN KEY (user_id)
                         REFERENCES users(id)
@@ -992,11 +1014,11 @@ def refresh_access_token(
                     status_code=401,
                     detail="Invalid refresh token.",
                 )
-                
+
             if session["device_status"] != "active":
-                 raise HTTPException(
-                     status_code=403,
-                     detail="Device has been revoked.",     
+                raise HTTPException(
+                    status_code=403,
+                    detail="Device has been revoked.",
                 )
 
             expires_at = session["expires_at"]
@@ -1102,6 +1124,8 @@ def get_device_status(
                 "device_id": device_id,
                 "status": device["status"],
             }
+
+
 @app.post("/api/v1/auth/phone-refresh")
 def phone_refresh(data: dict):
     refresh_token = data.get("refresh_token")
