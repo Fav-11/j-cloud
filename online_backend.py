@@ -1819,6 +1819,74 @@ async def paystack_webhook(
         }
 
     # -----------------------------------------------------
+    # Verify Paystack customer email
+    # -----------------------------------------------------
+
+    paystack_customer = verified_transaction.get("customer", {})
+
+    paystack_email = (
+        paystack_customer.get("email", "")
+        if isinstance(paystack_customer, dict)
+        else ""
+    )
+
+    paystack_email = paystack_email.strip().lower()
+
+    if not paystack_email:
+
+        logger.warning(
+            "Paystack transaction %s has no customer email.",
+            reference,
+        )
+
+        return {
+            "status": "success",
+        }
+
+    with get_db() as email_conn:
+
+        with email_conn.cursor() as email_cursor:
+
+            email_cursor.execute(
+                """
+                SELECT email
+                FROM users
+                WHERE id = %s
+                """,
+                (user_id,),
+            )
+
+            user_row = email_cursor.fetchone()
+
+    if not user_row:
+
+        logger.warning(
+            "Paystack transaction %s references unknown user_id=%s.",
+            reference,
+            user_id,
+        )
+
+        return {
+            "status": "success",
+        }
+
+    registered_email = user_row["email"].strip().lower()
+
+    if paystack_email != registered_email:
+
+        logger.warning(
+            "Paystack email mismatch for reference %s: " "user_id=%s",
+            reference,
+            user_id,
+        )
+
+        return {
+            "status": "success",
+        }
+
+    # -----------------------------------------------------
+    # Process payment atomically
+    # -----------------------------------------------------
     # Process payment atomically
     #
     # The transaction reference is UNIQUE.
