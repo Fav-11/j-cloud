@@ -1912,14 +1912,47 @@ async def paystack_webhook(
                             user_id,
                         ),
                     )
-
                 # -------------------------------------------------
                 # PREMIUM — ₦999/month
                 # -------------------------------------------------
 
                 elif plan_name == "premium":
 
-                    expiry = datetime.datetime.utcnow() + datetime.timedelta(days=30)
+                    now = datetime.datetime.utcnow()
+
+                    cursor.execute(
+                        """
+                        SELECT
+                            premium_active,
+                            premium_expires_at
+                        FROM subscriptions
+                        WHERE user_id = %s
+                        FOR UPDATE
+                        """,
+                        (user_id,),
+                    )
+
+                    current_subscription = cursor.fetchone()
+
+                    existing_expiry = None
+
+                    if current_subscription:
+                        existing_expiry = current_subscription["premium_expires_at"]
+
+                    if existing_expiry and current_subscription["premium_active"] == 1:
+                        if isinstance(existing_expiry, str):
+                            existing_expiry = datetime.datetime.fromisoformat(
+                                existing_expiry
+                            )
+
+                    if (
+                        existing_expiry
+                        and existing_expiry > now
+                        and current_subscription["premium_active"] == 1
+                    ):
+                        expiry = existing_expiry + datetime.timedelta(days=30)
+                    else:
+                        expiry = now + datetime.timedelta(days=30)
 
                     cursor.execute(
                         """
