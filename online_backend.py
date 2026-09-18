@@ -12,6 +12,8 @@ from typing import Optional
 import jwt
 import psycopg
 import requests
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError, VerificationError
 from fastapi import (
     Depends,
     FastAPI,
@@ -270,6 +272,7 @@ class UsageConsume(BaseModel):
 # =========================================================
 
 security_scheme = HTTPBearer()
+password_hasher = PasswordHasher()
 
 
 def hash_password(password: str) -> str:
@@ -282,6 +285,44 @@ def hash_password(password: str) -> str:
     """
 
     return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
+def hash_password_argon2(password: str) -> str:
+    return password_hasher.hash(password)
+
+
+def verify_password_argon2(
+    password: str,
+    password_hash: str,
+) -> bool:
+    try:
+        return password_hasher.verify(
+            password_hash,
+            password,
+        )
+    except (
+        VerifyMismatchError,
+        VerificationError,
+    ):
+        return False
+
+
+def verify_password(
+    password: str,
+    stored_hash: str,
+) -> bool:
+    if stored_hash.startswith("$argon2"):
+        return verify_password_argon2(
+            password,
+            stored_hash,
+        )
+
+    legacy_hash = hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+    return hmac.compare_digest(
+        stored_hash,
+        legacy_hash,
+    )
 
 
 def hash_refresh_token(token: str) -> str:
@@ -849,7 +890,7 @@ def register_user(
             # Create user
             # -------------------------------------------------
 
-            password_hash = hash_password(user.password)
+            password_hash = hash_password_argon2(user.password)
 
             cursor.execute(
                 """
@@ -920,7 +961,6 @@ def login_user(
     credentials: UserLogin,
 ):
     email = credentials.email.strip().lower()
-    password_hash = hash_password(credentials.password)
 
     with get_db() as conn:
 
@@ -931,26 +971,51 @@ def login_user(
                 SELECT
                     id,
                     email,
-                    username
+                    username,
+                    password_hash
                 FROM users
-                WHERE
-                    LOWER(email) = LOWER(%s)
-                    AND password_hash = %s
+                WHERE LOWER(email) = LOWER(%s)
                 """,
-                (
-                    email,
-                    password_hash,
-                ),
+                (email,),
             )
 
             user = cursor.fetchone()
 
-    if not user:
+            if not user:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid email or password",
+                )
 
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid email or password",
-        )
+            stored_hash = user["password_hash"]
+
+            if not verify_password(
+                credentials.password,
+                stored_hash,
+            ):
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid email or password",
+                )
+
+            if not stored_hash.startswith("$argon2"):
+                upgraded_hash = hash_password_argon2(
+                    credentials.password,
+                )
+
+                cursor.execute(
+                    """
+                    UPDATE users
+                    SET password_hash = %s
+                    WHERE id = %s
+                    """,
+                    (
+                        upgraded_hash,
+                        user["id"],
+                    ),
+                )
+
+        conn.commit()
 
     token = create_jwt(
         {

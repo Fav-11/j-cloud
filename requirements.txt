@@ -4,3 +4,4 @@ pydantic
 PyJWT
 requests
 email-validator
+argon2-cffi
