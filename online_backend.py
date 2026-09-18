@@ -820,7 +820,7 @@ def consume_usage(
 def register_user(
     user: UserRegister,
 ):
-
+    email = user.email.strip().lower()
     with get_db() as conn:
 
         with conn.cursor() as cursor:
@@ -833,9 +833,9 @@ def register_user(
                 """
                 SELECT id
                 FROM users
-                WHERE email = %s
+                WHERE LOWER(email) = LOWER(%s)
                 """,
-                (user.email,),
+                (email,),
             )
 
             if cursor.fetchone():
@@ -862,7 +862,7 @@ def register_user(
                 RETURNING id
                 """,
                 (
-                    user.email,
+                    email,
                     user.username,
                     password_hash,
                 ),
@@ -893,7 +893,7 @@ def register_user(
     token = create_jwt(
         {
             "user_id": user_id,
-            "email": user.email,
+            "email": email,
             "username": user.username,
         }
     )
@@ -904,7 +904,7 @@ def register_user(
         "phone_refresh_token": phone_refresh_token,
         "user": {
             "id": user_id,
-            "email": user.email,
+            "email": email,
             "username": user.username,
         },
     }
@@ -919,7 +919,7 @@ def register_user(
 def login_user(
     credentials: UserLogin,
 ):
-
+    email = credentials.email.strip().lower()
     password_hash = hash_password(credentials.password)
 
     with get_db() as conn:
@@ -934,11 +934,11 @@ def login_user(
                     username
                 FROM users
                 WHERE
-                    email = %s
+                    LOWER(email) = LOWER(%s)
                     AND password_hash = %s
                 """,
                 (
-                    credentials.email,
+                    email,
                     password_hash,
                 ),
             )
