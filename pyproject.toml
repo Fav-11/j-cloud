@@ -1,3 +1,5 @@
+#pyproject.toml
+
 [project]
 name = "j-cloud-online"
 version = "0.1.0"
@@ -11,6 +13,8 @@ dependencies = [
     "requests",
     "email-validator",
     "psycopg[binary]",
+    "psycopg_pool",
+    "argon2-cffi",
 ]
 
 [tool.fastapi]

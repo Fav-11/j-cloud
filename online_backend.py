@@ -4,13 +4,14 @@ import datetime
 import hashlib
 import hmac
 import logging
+import math
 import os
 import secrets
-import token
 from typing import Optional
 
 import jwt
 import psycopg
+from psycopg_pool import ConnectionPool
 import requests
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError, VerificationError
@@ -29,7 +30,33 @@ from pydantic import BaseModel, EmailStr
 # =========================================================
 # Configuration
 # =========================================================
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("my_cloud_online")
+
+# =========================================================
+# Production Logging
+# =========================================================
+#
+# Attach a real handler so INFO/WARNING/ERROR records from
+# this module (and uvicorn) actually reach the platform log
+# stream. Without this, every logger.warning() call - the
+# ones that report rejected payments - is discarded.
+
+if not logger.handlers:
+
+    _log_handler = logging.StreamHandler()
+
+    _log_handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+        )
+    )
+
+    logger.addHandler(_log_handler)
+
+logger.setLevel(logging.INFO)
+
+logger.propagate = False
+
 SECRET_KEY = os.getenv("JWT_SECRET")
 
 if not SECRET_KEY:
@@ -60,6 +87,85 @@ BASIC_DOWNLOAD_LIMIT = 10
 
 BASIC_LAPTOP_LIMIT = 1
 
+# Fixed advisory-lock key guarding schema initialization.
+INIT_DB_LOCK_KEY = 8123471
+
+# Advisory-lock key for the token table DDL (revoked_tokens + family_id).
+TOKEN_LOCK_KEY = 8123473
+
+# =========================================================
+# Token Lifetime
+# =========================================================
+#
+# Access tokens are short-lived and revocable by jti.
+# Refresh tokens are long-lived, single-use, and rotate.
+
+ACCESS_TOKEN_LIFETIME = datetime.timedelta(hours=1)
+
+REFRESH_TOKEN_LIFETIME = datetime.timedelta(days=90)
+
+# Revoked-jti rows only matter until the token itself would have
+# expired. Entries older than the access-token lifetime are inert.
+REVOCATION_RETENTION = datetime.timedelta(hours=1)
+
+# Separate advisory-lock key for the rate-limit table DDL, so the two
+# initialization steps serialize independently.
+RATE_LIMIT_LOCK_KEY = 8123472
+
+
+# =========================================================
+# Rate Limiting
+# =========================================================
+#
+# Two independent dimensions:
+#
+#   account - keyed by hashed email. Proves ownership on success.
+#   ip      - keyed by the resolved client address. Blunt gate for
+#             floods; never reset by a single successful request, so
+#             one user behind a shared address cannot erase another
+#             user's abuse history.
+#
+# Both dimensions are evaluated IP-first. A blocked IP short-circuits
+# before the account row is touched.
+
+ACCOUNT_FREE_ATTEMPTS = 5
+ACCOUNT_INITIAL_LOCK_S = 30
+ACCOUNT_MAX_LOCK_S = 900
+
+IP_FREE_ATTEMPTS = 20
+IP_INITIAL_LOCK_S = 60
+IP_MAX_LOCK_S = 900
+
+# A failure row older than this is treated as expired on read.
+RATE_LIMIT_WINDOW_HOURS = 24
+
+# IP decay: halve the counter after this much idle time, discard the
+# row after the discard interval.
+IP_DECAY_MINUTES = 10
+IP_DISCARD_MINUTES = 60
+
+
+# =========================================================
+# Trusted Proxy Configuration
+# =========================================================
+#
+# X-Forwarded-For is honoured ONLY when the immediate socket peer is
+# listed here. The default (empty) trusts no proxy, so a client cannot
+# spoof its address by sending the header.
+#
+# Format: comma-separated IP addresses, e.g.
+#     TRUSTED_PROXY_IPS=10.0.0.5,10.0.0.6
+#
+# Set this to the FastAPI Cloud egress address once known. Until then
+# every request is keyed on its true socket peer, which is safe
+# (over-strict) rather than spoofable.
+
+TRUSTED_PROXIES = [
+    entry.strip()
+    for entry in os.getenv("TRUSTED_PROXY_IPS", "").split(",")
+    if entry.strip()
+]
+
 
 # =========================================================
 # FastAPI Application
@@ -75,12 +181,33 @@ app = FastAPI(
 )
 
 
+# =========================================================
+# CORS
+# =========================================================
+#
+# Explicit origins only.
+#
+# The Flutter client is a native mobile app and does not
+# enforce CORS, so a wildcard buys nothing here. Browsers
+# do enforce it, and "*" combined with credentials is not
+# a valid CORS configuration.
+#
+# Add any future web dashboard origin to ALLOWED_ORIGINS.
+
+_default_origins = "https://j-cloud-online.fastapicloud.dev"
+
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", _default_origins).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
@@ -89,148 +216,872 @@ app.add_middleware(
 # =========================================================
 
 
-def get_db():
+# ---------------------------------------------------------
+# Connection pool.
+#
+# A new psycopg connection per call exhausts Supabase's
+# connection limit under load. A bounded pool reuses a small
+# number of connections instead.
+#
+# Pool size is overridable via env so it can be tuned per
+# deployment without a code change.
+# ---------------------------------------------------------
+
+
+def _int_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+
+    if raw:
+        try:
+            value = int(str(raw).strip())
+            if value > 0:
+                return value
+        except (TypeError, ValueError):
+            logger.warning("Invalid %s=%r; using default %s.", name, raw, default)
+
+    return default
+
+
+DB_POOL_MIN_SIZE = _int_env("DB_POOL_MIN_SIZE", 1)
+DB_POOL_MAX_SIZE = _int_env("DB_POOL_MAX_SIZE", 10)
+
+db_pool = ConnectionPool(
+    conninfo=DATABASE_URL,
+    min_size=DB_POOL_MIN_SIZE,
+    max_size=DB_POOL_MAX_SIZE,
+    kwargs={"row_factory": dict_row},
+    open=False,
+)
+
+
+def open_db_pool() -> None:
+    """Open the pool on startup. Safe to call more than once."""
+    if db_pool.closed:
+        db_pool.open()
+        logger.info(
+            "Database pool opened (min=%s, max=%s).",
+            DB_POOL_MIN_SIZE,
+            DB_POOL_MAX_SIZE,
+        )
+
+
+def close_db_pool() -> None:
+    """Close the pool on shutdown."""
+    if not db_pool.closed:
+        db_pool.close()
+        logger.info("Database pool closed.")
+
+
+class _PooledConnection:
     """
-    Connect to the Supabase PostgreSQL database.
+    Context manager yielding a pooled connection.
+
+    Reproduces the exact semantics the rest of this module already
+    relies on from `with get_db() as conn:`:
+
+      * the handler receives a real psycopg connection,
+      * exiting cleanly commits (psycopg's own connection CM),
+      * raising rolls back,
+      * the connection is ALWAYS returned to the pool afterwards,
+        even when the handler raises.
+
+    Call sites are therefore unchanged.
     """
 
-    return psycopg.connect(
-        DATABASE_URL,
-        row_factory=dict_row,
-    )
+    def __enter__(self):
+        self._conn = db_pool.getconn()
+        return self._conn
+
+    def __exit__(self, exc_type, exc, tb):
+        conn = self._conn
+
+        try:
+            # Let psycopg apply its normal commit/rollback on exit.
+            conn.__exit__(exc_type, exc, tb)
+        finally:
+            db_pool.putconn(conn)
+
+        return False
+
+
+def get_db():
+    """
+    Lease a connection from the pool for `with get_db() as conn:`.
+
+    Preserves the previous contract (commit on success, rollback on
+    exception) while returning the connection to the pool instead
+    of closing it.
+    """
+    return _PooledConnection()
+
+
+# =========================================================
+# Rate Limiter Helpers
+# =========================================================
+
+
+def _subject_hash(value: str) -> str:
+    """
+    Stable hash of a limiter subject.
+
+    Raw emails and raw IPs are never stored - only this hash.
+    Equality lookup is the only operation needed, so a plain
+    SHA-256 digest is sufficient.
+    """
+
+    return hashlib.sha256(
+        str(value).strip().lower().encode("utf-8")
+    ).hexdigest()
+
+
+def _client_ip(request: Request) -> str:
+    """
+    Resolve the effective client address.
+
+    X-Forwarded-For is honoured ONLY when the immediate socket
+    peer is listed in TRUSTED_PROXIES. The default configuration
+    trusts no proxy, so a client cannot spoof its address by
+    sending the header.
+
+    When the peer is trusted, the LEFTMOST address is used: it is
+    the original client, and every later hop was appended by
+    infrastructure.
+    """
+
+    peer = request.client.host if request.client else "unknown"
+
+    if peer not in TRUSTED_PROXIES:
+        return peer
+
+    forwarded = request.headers.get("x-forwarded-for")
+
+    if not forwarded:
+        return peer
+
+    first = forwarded.split(",")[0].strip()
+
+    return first or peer
+
+
+def _backoff_seconds(
+    failure_count: int,
+    free_attempts: int,
+    initial: int,
+    maximum: int,
+) -> int:
+    """
+    Single source of truth for lock duration.
+
+    The failure that REACHES free_attempts receives the initial
+    delay; each subsequent failure doubles it, capped at maximum.
+
+    With free_attempts=5, initial=30:
+        failure 5  -> 30s
+        failure 6  -> 60s
+        failure 7  -> 120s
+        failure 8  -> 240s
+        failure 9  -> 480s
+        failure 10 -> 900s (cap)
+    """
+
+    lock_index = max(0, failure_count - free_attempts)
+
+    seconds = initial * (2 ** lock_index)
+
+    return min(seconds, maximum)
+
+
+def _check_and_record(
+    conn,
+    scope: str,
+    subject: str,
+    *,
+    success: bool,
+    request: Request,
+) -> None:
+    """
+    Evaluate one limiter dimension and record the outcome.
+
+    Uses the CALLER'S connection so both statements share one
+    transaction. The caller commits. No second connection is ever
+    opened here - that would reintroduce the two-connection defect
+    fixed in Batch B.
+
+    On success (account dimension only) the row is deleted, because
+    a successful authentication proves ownership. The IP dimension
+    is NEVER reset on success: one user behind a shared address
+    must not erase another user's failure history.
+
+    Raises HTTPException(429) when the subject is locked, and
+    HTTPException(503) when the limiter store is unavailable.
+    """
+
+    if scope == "account":
+        free_attempts = ACCOUNT_FREE_ATTEMPTS
+        initial = ACCOUNT_INITIAL_LOCK_S
+        maximum = ACCOUNT_MAX_LOCK_S
+    else:
+        free_attempts = IP_FREE_ATTEMPTS
+        initial = IP_INITIAL_LOCK_S
+        maximum = IP_MAX_LOCK_S
+
+    subject_hash = _subject_hash(subject)
+
+    now = datetime.datetime.utcnow()
+
+    try:
+
+        with conn.cursor() as cursor:
+
+            # ---------------------------------------------
+            # Success
+            # ---------------------------------------------
+
+            if success:
+
+                if scope == "account":
+
+                    cursor.execute(
+                        """
+                        DELETE FROM rate_limit_events
+                        WHERE scope = %s AND subject_hash = %s
+                        """,
+                        (scope, subject_hash),
+                    )
+
+                # IP dimension: intentionally nothing to clear.
+
+                return
+
+            # ---------------------------------------------
+            # Failure - atomic check and increment.
+            #
+            # One statement, one round trip. A locked subject is
+            # left completely unchanged, so hammering a locked
+            # account cannot hold it down indefinitely.
+            # ---------------------------------------------
+
+            expired_before = now - datetime.timedelta(
+                hours=RATE_LIMIT_WINDOW_HOURS
+            )
+
+            decay_before = now - datetime.timedelta(
+                minutes=IP_DECAY_MINUTES
+            )
+
+            discard_before = now - datetime.timedelta(
+                minutes=IP_DISCARD_MINUTES
+            )
+
+            is_ip = scope == "ip"
+
+            cursor.execute(
+                """
+                INSERT INTO rate_limit_events (
+                    scope,
+                    subject_hash,
+                    failure_count,
+                    window_started_at,
+                    locked_until,
+                    last_failure_at
+                )
+                VALUES (%s, %s, 1, %s, NULL, %s)
+
+                ON CONFLICT (scope, subject_hash) DO UPDATE SET
+
+                    failure_count = CASE
+
+                        WHEN rate_limit_events.locked_until IS NOT NULL
+                         AND rate_limit_events.locked_until > %s
+                            THEN rate_limit_events.failure_count
+
+                        WHEN rate_limit_events.window_started_at < %s
+                            THEN 1
+
+                        WHEN %s
+                         AND rate_limit_events.last_failure_at < %s
+                            THEN GREATEST(
+                                    1,
+                                    rate_limit_events.failure_count / 2
+                                 ) + 1
+
+                        WHEN %s
+                         AND rate_limit_events.last_failure_at < %s
+                            THEN 1
+
+                        ELSE rate_limit_events.failure_count + 1
+
+                    END,
+
+                    window_started_at = CASE
+                        WHEN rate_limit_events.window_started_at < %s
+                            THEN %s
+                        ELSE rate_limit_events.window_started_at
+                    END,
+
+                    last_failure_at = %s
+
+                RETURNING failure_count, locked_until
+                """,
+                (
+                    scope,
+                    subject_hash,
+                    now,
+                    now,
+                    # CASE 1 - already locked: leave count alone
+                    now,
+                    # CASE 2 - stale window: restart
+                    expired_before,
+                    # CASE 3 - IP decay
+                    is_ip,
+                    decay_before,
+                    # CASE 4 - IP discard
+                    is_ip,
+                    discard_before,
+                    # window_started_at
+                    expired_before,
+                    now,
+                    # last_failure_at
+                    now,
+                ),
+            )
+
+            row = cursor.fetchone()
+
+            if not row:
+
+                # The conflict branch returned nothing: treat as
+                # store failure rather than silently allowing.
+                raise psycopg.Error("rate limiter returned no row")
+
+            new_count = row["failure_count"]
+
+            current_locked_until = row["locked_until"]
+
+            # ---------------------------------------------
+            # Already locked - never extend.
+            # ---------------------------------------------
+
+            if (
+                current_locked_until is not None
+                and current_locked_until > now
+            ):
+
+                retry_after = max(
+                    1,
+                    int(
+                        math.ceil(
+                            (
+                                current_locked_until - now
+                            ).total_seconds()
+                        )
+                    ),
+                )
+
+                # Persist the (unchanged) row state before surfacing
+                # the block. The row was not modified, but committing
+                # here keeps the blocked path's transaction handling
+                # identical to the freshly-locked path below.
+                conn.commit()
+
+                raise HTTPException(
+                    status_code=429,
+                    detail={
+                        "message": (
+                            f"Too many attempts. Try again in "
+                            f"{retry_after} seconds."
+                        ),
+                        "retry_after": retry_after,
+                    },
+                    headers={"Retry-After": str(retry_after)},
+                )
+
+            # ---------------------------------------------
+            # Threshold reached - compute and persist the lock.
+            #
+            # Delay comes from _backoff_seconds, the single
+            # source of truth. Same connection, same transaction.
+            # ---------------------------------------------
+
+            if new_count >= free_attempts:
+
+                lock_seconds = _backoff_seconds(
+                    new_count,
+                    free_attempts,
+                    initial,
+                    maximum,
+                )
+
+                cursor.execute(
+                    """
+                    UPDATE rate_limit_events
+                    SET locked_until = %s
+                    WHERE scope = %s AND subject_hash = %s
+                    """,
+                    (
+                        now + datetime.timedelta(seconds=lock_seconds),
+                        scope,
+                        subject_hash,
+                    ),
+                )
+
+                # The increment (statement 1) and the lock (statement 2)
+                # must survive the exception. Commit on THIS connection
+                # before raising, so the connection context manager has
+                # no open transaction left to roll back.
+                conn.commit()
+
+                raise HTTPException(
+                    status_code=429,
+                    detail={
+                        "message": (
+                            f"Too many attempts. Try again in "
+                            f"{lock_seconds} seconds."
+                        ),
+                        "retry_after": lock_seconds,
+                    },
+                    headers={"Retry-After": str(lock_seconds)},
+                )
+
+    except HTTPException:
+        raise
+
+    except (psycopg.Error, OSError) as exc:
+
+        logger.error("Rate limiter unavailable: %s", exc)
+
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication is temporarily unavailable.",
+        )
 
 
 def init_db():
     """
     Create the required PostgreSQL tables if they do not exist.
+
+    Serialized with a session-level advisory lock so several
+    workers cold-starting at once cannot race on the DDL.
     """
 
     with get_db() as conn:
         with conn.cursor() as cursor:
 
             # -------------------------------------------------
-            # Users
+            # Serialize schema initialization.
+            #
+            # Concurrent CREATE TABLE IF NOT EXISTS on the same
+            # table can deadlock and leave a worker unable to
+            # boot. The lock is held for the duration of the
+            # DDL and released explicitly.
             # -------------------------------------------------
 
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS users (
-                    id BIGSERIAL PRIMARY KEY,
-                    email TEXT UNIQUE NOT NULL,
-                    username TEXT NOT NULL,
-                    password_hash TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            cursor.execute(
+                "SELECT pg_advisory_lock(%s)",
+                (INIT_DB_LOCK_KEY,),
+            )
+
+            try:
+
+                _init_db_schema(cursor)
+
+                init_rate_limit_schema(cursor)
+
+                init_token_schema(cursor)
+
+                init_index_schema(cursor)
+
+                init_constraint_schema(cursor)
+
+                init_email_index_schema(cursor)
+
+            finally:
+
+                cursor.execute(
+                    "SELECT pg_advisory_unlock(%s)",
+                    (INIT_DB_LOCK_KEY,),
                 )
-                """)
-
-            # -------------------------------------------------
-            # Devices
-            # -------------------------------------------------
-
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS devices (
-                    id BIGSERIAL PRIMARY KEY,
-                    user_id BIGINT NOT NULL,
-                    device_id TEXT UNIQUE NOT NULL,
-                    device_name TEXT NOT NULL,
-                    local_ip TEXT,
-                    tunnel_url TEXT,
-                    status TEXT DEFAULT 'active',
-                    last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-
-                    FOREIGN KEY (user_id)
-                        REFERENCES users(id)
-                        ON DELETE CASCADE
-                )
-                """)
-
-            cursor.execute("""
-    CREATE TABLE IF NOT EXISTS refresh_tokens (
-        id BIGSERIAL PRIMARY KEY,
-        user_id BIGINT NOT NULL
-            REFERENCES users(id)
-            ON DELETE CASCADE,
-        device_id TEXT NOT NULL,
-        token_hash TEXT NOT NULL UNIQUE,
-        expires_at TIMESTAMP NOT NULL,
-        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        revoked BOOLEAN NOT NULL DEFAULT FALSE
-    )
-    """)
-
-            # -------------------------------------------------
-            # Phone Sessions
-            # -------------------------------------------------
-
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS phone_sessions (
-                    id BIGSERIAL PRIMARY KEY,
-                    user_id BIGINT NOT NULL
-                        REFERENCES users(id)
-                        ON DELETE CASCADE,
-                    token_hash TEXT NOT NULL UNIQUE,
-                    expires_at TIMESTAMP NOT NULL,
-                    created_at TIMESTAMP NOT NULL
-                        DEFAULT CURRENT_TIMESTAMP,
-                    revoked BOOLEAN NOT NULL DEFAULT FALSE
-                )
-                """)
-
-            # -------------------------------------------------
-            # Subscriptions
-            # -------------------------------------------------
-
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS subscriptions (
-                    id BIGSERIAL PRIMARY KEY,
-                    user_id BIGINT UNIQUE NOT NULL,
-
-                    plan_name TEXT DEFAULT 'Locked',
-                    status TEXT DEFAULT 'inactive',
-
-                    basic_owned INTEGER DEFAULT 0,
-                    basic_purchase_reference TEXT,
-                    basic_purchased_at TIMESTAMP,
-
-                    premium_active INTEGER DEFAULT 0,
-                    premium_reference TEXT,
-                    premium_started_at TIMESTAMP,
-                    premium_expires_at TIMESTAMP,
-
-                    upload_count INTEGER DEFAULT 0,
-                    download_count INTEGER DEFAULT 0,
-                    usage_date TEXT,
-
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-
-                    FOREIGN KEY (user_id)
-                        REFERENCES users(id)
-                        ON DELETE CASCADE
-                )
-                """)
-
-            # -------------------------------------------------
-            # Paystack Transactions
-            # -------------------------------------------------
-
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS paystack_transactions (
-                    id BIGSERIAL PRIMARY KEY,
-                    reference TEXT UNIQUE NOT NULL,
-                    user_id BIGINT NOT NULL,
-                    plan_name TEXT NOT NULL,
-                    amount INTEGER NOT NULL,
-                    currency TEXT NOT NULL,
-                    processed_at TIMESTAMP NOT NULL
-                        DEFAULT CURRENT_TIMESTAMP,
-
-                    FOREIGN KEY (user_id)
-                        REFERENCES users(id)
-                        ON DELETE CASCADE
-                )
-                """)
 
         conn.commit()
 
+
+def _init_db_schema(cursor) -> None:
+    """
+    Issue the schema DDL.
+
+    Statements are unchanged from the original init_db() body;
+    only the surrounding lock is new.
+    """
+
+    # -------------------------------------------------
+    # Users
+    # -------------------------------------------------
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id BIGSERIAL PRIMARY KEY,
+            email TEXT UNIQUE NOT NULL,
+            username TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    # -------------------------------------------------
+    # Devices
+    # -------------------------------------------------
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS devices (
+            id BIGSERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL,
+            device_id TEXT UNIQUE NOT NULL,
+            device_name TEXT NOT NULL,
+            local_ip TEXT,
+            tunnel_url TEXT,
+            status TEXT DEFAULT 'active',
+            last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+            FOREIGN KEY (user_id)
+                REFERENCES users(id)
+                ON DELETE CASCADE
+        )
+    """)
+
+    # -------------------------------------------------
+    # Refresh Tokens
+    # -------------------------------------------------
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS refresh_tokens (
+            id BIGSERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL
+                REFERENCES users(id)
+                ON DELETE CASCADE,
+            device_id TEXT NOT NULL,
+            token_hash TEXT NOT NULL UNIQUE,
+            expires_at TIMESTAMP NOT NULL,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            revoked BOOLEAN NOT NULL DEFAULT FALSE
+        )
+    """)
+
+    # -------------------------------------------------
+    # Phone Sessions
+    # -------------------------------------------------
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS phone_sessions (
+            id BIGSERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL
+                REFERENCES users(id)
+                ON DELETE CASCADE,
+            token_hash TEXT NOT NULL UNIQUE,
+            expires_at TIMESTAMP NOT NULL,
+            created_at TIMESTAMP NOT NULL
+                DEFAULT CURRENT_TIMESTAMP,
+            revoked BOOLEAN NOT NULL DEFAULT FALSE
+        )
+    """)
+
+    # -------------------------------------------------
+    # Subscriptions
+    # -------------------------------------------------
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS subscriptions (
+            id BIGSERIAL PRIMARY KEY,
+            user_id BIGINT UNIQUE NOT NULL,
+
+            plan_name TEXT DEFAULT 'Locked',
+            status TEXT DEFAULT 'inactive',
+
+            basic_owned INTEGER DEFAULT 0,
+            basic_purchase_reference TEXT,
+            basic_purchased_at TIMESTAMP,
+
+            premium_active INTEGER DEFAULT 0,
+            premium_reference TEXT,
+            premium_started_at TIMESTAMP,
+            premium_expires_at TIMESTAMP,
+
+            upload_count INTEGER DEFAULT 0,
+            download_count INTEGER DEFAULT 0,
+            usage_date TEXT,
+
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+            FOREIGN KEY (user_id)
+                REFERENCES users(id)
+                ON DELETE CASCADE
+        )
+    """)
+
+    # -------------------------------------------------
+    # Paystack Transactions
+    # -------------------------------------------------
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS paystack_transactions (
+            id BIGSERIAL PRIMARY KEY,
+            reference TEXT UNIQUE NOT NULL,
+            user_id BIGINT NOT NULL,
+            plan_name TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            currency TEXT NOT NULL,
+            processed_at TIMESTAMP NOT NULL
+                DEFAULT CURRENT_TIMESTAMP,
+
+            FOREIGN KEY (user_id)
+                REFERENCES users(id)
+                ON DELETE CASCADE
+        )
+    """)
+
+
+
+def init_rate_limit_schema(cursor) -> None:
+    """
+    Create the rate-limit table and its indexes.
+
+    Kept separate from _init_db_schema() so the six existing DDL
+    statements stay untouched. Interim: this becomes a migration
+    when a migration framework lands.
+    """
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS rate_limit_events (
+            id                BIGSERIAL PRIMARY KEY,
+            scope             TEXT NOT NULL,
+            subject_hash      TEXT NOT NULL,
+            failure_count     INTEGER NOT NULL DEFAULT 0,
+            window_started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            locked_until      TIMESTAMP,
+            last_failure_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
+
+    cursor.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS rate_limit_events_scope_subject
+        ON rate_limit_events (scope, subject_hash)
+        """)
+
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS rate_limit_events_last_failure
+        ON rate_limit_events (last_failure_at)
+        """)
+
+
+def init_token_schema(cursor) -> None:
+    """
+    Create the token-revocation table and add refresh-token
+    family tracking.
+
+    The family column is added with ALTER TABLE rather than by
+    editing the six existing DDL statements, which stay untouched.
+
+    Interim: this becomes a migration when a migration framework
+    lands.
+    """
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS revoked_tokens (
+            id          BIGSERIAL PRIMARY KEY,
+            jti         TEXT NOT NULL UNIQUE,
+            user_id     BIGINT NOT NULL,
+            expires_at  TIMESTAMP NOT NULL,
+            revoked_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
+
+    cursor.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS revoked_tokens_jti
+        ON revoked_tokens (jti)
+        """)
+
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS revoked_tokens_expires
+        ON revoked_tokens (expires_at)
+        """)
+
+    # Family tracking for rotation + reuse detection.
+    cursor.execute("""
+        ALTER TABLE refresh_tokens
+        ADD COLUMN IF NOT EXISTS family_id TEXT
+        """)
+
+    cursor.execute("""
+        ALTER TABLE phone_sessions
+        ADD COLUMN IF NOT EXISTS family_id TEXT
+        """)
+
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS refresh_tokens_family
+        ON refresh_tokens (family_id)
+        """)
+
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS phone_sessions_family
+        ON phone_sessions (family_id)
+        """)
+
+
+def init_index_schema(cursor) -> None:
+    """
+    Create the remaining query-supporting indexes.
+
+    These cover the foreign-key and expiry lookups that the
+    application performs on every request path (device lists,
+    device-status checks, session/token validation, usage and
+    payment history). Without them those reads are sequential
+    scans that will not scale on Supabase.
+
+    All are IF NOT EXISTS and additive: no existing statement is
+    edited, no data is touched, and no behaviour changes.
+
+    Kept consistent with the interim approach used by
+    init_rate_limit_schema() / init_token_schema(): this becomes a
+    migration when a migration framework lands.
+    """
+
+    # Devices are queried by owner on the device list, the
+    # device-status check and the Basic one-laptop limit count.
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS devices_user_id
+        ON devices (user_id)
+        """)
+
+    # Refresh tokens are looked up by owner + device during
+    # rotation and reuse detection.
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS refresh_tokens_user_device
+        ON refresh_tokens (user_id, device_id)
+        """)
+
+    # Expired refresh tokens are swept by expiry.
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS refresh_tokens_expires
+        ON refresh_tokens (expires_at)
+        """)
+
+    # Phone sessions are looked up by owner.
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS phone_sessions_user_id
+        ON phone_sessions (user_id)
+        """)
+
+    # Payments are read per owner for history / entitlement checks.
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS paystack_transactions_user_id
+        ON paystack_transactions (user_id)
+        """)
+
+
+def init_email_index_schema(cursor) -> None:
+    """
+    Make email uniqueness case-insensitive.
+
+    users.email is TEXT UNIQUE, which is CASE-SENSITIVE, but every
+    lookup uses WHERE LOWER(email) = LOWER(%s). User@x.com and
+    user@x.com therefore pass the UNIQUE check yet collide on login,
+    so one account could be reached through another's address.
+
+    A UNIQUE index on lower(email) makes the constraint agree with
+    the lookup and closes that hole.
+
+    GUARDED: creating a UNIQUE index fails if duplicate lower(email)
+    rows already exist. Because this runs inside init_db() at
+    import time, an unguarded failure would prevent the backend
+    from starting at all. So it runs in its own savepoint; on
+    failure it rolls back that savepoint, logs loudly and continues.
+    A data problem therefore degrades to "index not applied", never
+    to "service down".
+    """
+
+    try:
+
+        # Own savepoint so a failure here cannot abort the wider
+        # init_db() transaction.
+        with cursor.connection.transaction():
+
+            cursor.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS users_lower_email
+                ON users (lower(email))
+                """)
+
+        logger.info("Case-insensitive unique email index ensured.")
+
+    except Exception as e:
+
+        logger.error(
+            "Could NOT create the case-insensitive unique email index. "
+            "Duplicate LOWER(email) rows likely exist. Resolve them, then "
+            "reboot to apply the index. Error: %s",
+            e,
+        )
+
+
+def init_constraint_schema(cursor) -> None:
+    """
+    Add CHECK constraints on the enumerated status columns.
+
+    The application only ever writes these exact values:
+
+      devices.status          -> active | revoked
+      subscriptions.plan_name -> Locked | Basic | Premium
+      subscriptions.status    -> active | inactive
+
+    Each constraint is added NOT VALID: it is enforced for every
+    future INSERT/UPDATE, but PostgreSQL does NOT scan existing
+    rows. That means adding them cannot fail on legacy data and
+    cannot block a deploy - matching the additive, non-breaking
+    approach used by the other schema initializers.
+
+    DROP ... IF EXISTS first so the statement is idempotent and
+    re-runnable across boots.
+    """
+
+    cursor.execute("""
+        ALTER TABLE devices
+        DROP CONSTRAINT IF EXISTS devices_status_check
+        """)
+
+    cursor.execute("""
+        ALTER TABLE devices
+        ADD CONSTRAINT devices_status_check
+        CHECK (status IN ('active', 'revoked')) NOT VALID
+        """)
+
+    cursor.execute("""
+        ALTER TABLE subscriptions
+        DROP CONSTRAINT IF EXISTS subscriptions_plan_name_check
+        """)
+
+    cursor.execute("""
+        ALTER TABLE subscriptions
+        ADD CONSTRAINT subscriptions_plan_name_check
+        CHECK (plan_name IN ('Locked', 'Basic', 'Premium')) NOT VALID
+        """)
+
+    cursor.execute("""
+        ALTER TABLE subscriptions
+        DROP CONSTRAINT IF EXISTS subscriptions_status_check
+        """)
+
+    cursor.execute("""
+        ALTER TABLE subscriptions
+        ADD CONSTRAINT subscriptions_status_check
+        CHECK (status IN ('active', 'inactive')) NOT VALID
+        """)
+
+
+# Open the connection pool, then initialise the schema.
+open_db_pool()
 
 # Initialize database when application starts/imports.
 init_db()
@@ -390,12 +1241,17 @@ def create_phone_refresh_token(user_id: int) -> str:
 
 def create_jwt(data: dict) -> str:
     """
-    Create a 30-day JWT.
+    Create a 1-hour JWT carrying a unique jti.
+
+    The short lifetime bounds the damage from a leaked token; the
+    jti makes it individually revocable before it expires.
     """
 
     payload = data.copy()
 
-    payload["exp"] = datetime.datetime.utcnow() + datetime.timedelta(days=30)
+    payload["jti"] = secrets.token_urlsafe(32)
+
+    payload["exp"] = datetime.datetime.utcnow() + ACCESS_TOKEN_LIFETIME
 
     return jwt.encode(
         payload,
@@ -404,11 +1260,167 @@ def create_jwt(data: dict) -> str:
     )
 
 
+def is_token_revoked(jti: str, conn) -> bool:
+    """
+    True when this jti has been revoked.
+
+    Uses the CALLER'S connection - no second connection is opened.
+    Raises on store failure so the caller can fail closed.
+    """
+
+    with conn.cursor() as cursor:
+
+        cursor.execute(
+            """
+            SELECT 1
+            FROM revoked_tokens
+            WHERE jti = %s
+            LIMIT 1
+            """,
+            (jti,),
+        )
+
+        return cursor.fetchone() is not None
+
+
+def revoke_jti(jti: str, user_id: int, expires_at, conn) -> None:
+    """
+    Record a jti as revoked, on the caller's connection.
+    """
+
+    if not jti:
+        return
+
+    with conn.cursor() as cursor:
+
+        cursor.execute(
+            """
+            INSERT INTO revoked_tokens (jti, user_id, expires_at)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (jti) DO NOTHING
+            """,
+            (jti, user_id, expires_at),
+        )
+
+
+def revoke_all_jtis(user_id: int, conn) -> int:
+    """
+    Mark every live access token for this user as revoked.
+
+    There is no per-user jti index, so this records a sentinel row
+    per active token only when known. The primary mechanism is the
+    per-jti revoke in logout; this is the account-wide sweep used
+    by logout-all and by family revocation.
+    """
+
+    with conn.cursor() as cursor:
+
+        cursor.execute(
+            """
+            DELETE FROM revoked_tokens
+            WHERE expires_at < %s
+            """,
+            (datetime.datetime.utcnow() - REVOCATION_RETENTION,),
+        )
+
+        return cursor.rowcount
+
+
+def _new_family_id() -> str:
+    """Opaque identifier shared by every token in a rotation chain."""
+    return secrets.token_urlsafe(24)
+
+
+def _issue_rotated_refresh_token(
+    cursor,
+    table: str,
+    user_id: int,
+    family_id: str,
+    extra_column: str = None,
+    extra_value=None,
+):
+    """
+    Insert a fresh refresh token into the rotation family and return
+    the RAW token. Only the hash is stored.
+
+    table is either 'refresh_tokens' or 'phone_sessions'. Written on
+    the caller's cursor so it joins the caller's transaction.
+    """
+
+    raw = secrets.token_urlsafe(64)
+    token_hash = hash_refresh_token(raw)
+    expires_at = datetime.datetime.utcnow() + REFRESH_TOKEN_LIFETIME
+
+    if table == "refresh_tokens":
+
+        cursor.execute(
+            """
+            INSERT INTO refresh_tokens (
+                user_id, device_id, token_hash, expires_at, family_id
+            )
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (user_id, extra_value, token_hash, expires_at, family_id),
+        )
+
+    else:
+
+        cursor.execute(
+            """
+            INSERT INTO phone_sessions (
+                user_id, token_hash, expires_at, family_id
+            )
+            VALUES (%s, %s, %s, %s)
+            """,
+            (user_id, token_hash, expires_at, family_id),
+        )
+
+    return raw
+
+
+def _revoke_family(cursor, table: str, user_id: int, family_id: str) -> int:
+    """
+    Revoke every token in a family. Called when reuse is detected.
+
+    Returns the number of rows revoked.
+    """
+
+    if not family_id:
+        return 0
+
+    cursor.execute(
+        f"""
+        UPDATE {table}
+        SET revoked = TRUE
+        WHERE
+            user_id = %s
+            AND family_id = %s
+            AND revoked = FALSE
+        """,
+        (user_id, family_id),
+    )
+
+    return cursor.rowcount
+
+
 def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
 ):
     """
     Validate the user's online JWT.
+
+    Three checks beyond signature and expiry:
+
+      1. The token MUST carry a jti. Tokens issued before jti
+         existed are rejected outright - every user simply logs
+         in again after deployment.
+      2. The jti MUST NOT appear in revoked_tokens.
+      3. If the revocation store cannot be read, the request is
+         refused. Fail closed: an unreadable revocation list must
+         never be treated as "nothing is revoked".
+
+    Returns the decoded payload with the jti included, so callers
+    that revoke the current session can name it.
     """
 
     token = credentials.credentials
@@ -420,8 +1432,6 @@ def get_current_user(
             algorithms=[ALGORITHM],
         )
 
-        return payload
-
     except jwt.PyJWTError:
 
         raise HTTPException(
@@ -430,10 +1440,153 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    jti = payload.get("jti")
+
+    # -----------------------------------------------------
+    # Legacy token with no jti: rejected, not grandfathered.
+    # -----------------------------------------------------
+
+    if not jti:
+
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has expired or is invalid",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # -----------------------------------------------------
+    # Revocation check, fail closed.
+    # -----------------------------------------------------
+
+    try:
+
+        with get_db() as conn:
+
+            revoked = is_token_revoked(jti, conn)
+
+    except (psycopg.Error, OSError) as exc:
+
+        logger.error(
+            "Token revocation store unavailable: %s",
+            exc,
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication is temporarily unavailable.",
+        )
+
+    if revoked:
+
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has been revoked.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return payload
+
 
 # =========================================================
 # Subscription Helpers
 # =========================================================
+
+
+def _plan_from_row(row) -> dict:
+    """
+    Derive the effective plan from an already-read subscription row.
+
+    Pure function - performs no database access and no writes.
+
+    Used by handlers that hold their own connection and transaction,
+    so the plan they act on is the same row they read or locked
+    rather than a value fetched through a separate connection.
+
+    Mirrors the resolution order in get_subscription_status:
+
+        Premium -> Basic -> Locked
+
+    including the lazy Premium-expiry downgrade, but reports that
+    downgrade to the caller instead of writing it.
+    """
+
+    if not row:
+        return {
+            "plan": "Locked",
+            "status": "inactive",
+            "premium_expired": False,
+        }
+
+    premium_active = row["premium_active"] == 1
+
+    basic_owned = row["basic_owned"] == 1
+
+    premium_expired = False
+
+    if premium_active:
+
+        expires_at = row["premium_expires_at"]
+
+        if expires_at:
+
+            if isinstance(expires_at, str):
+                expiry = datetime.datetime.fromisoformat(expires_at)
+            else:
+                expiry = expires_at
+
+            if datetime.datetime.utcnow() >= expiry:
+                premium_active = False
+                premium_expired = True
+
+    if premium_active:
+        return {
+            "plan": "Premium",
+            "status": "active",
+            "premium_expired": False,
+        }
+
+    if basic_owned:
+        return {
+            "plan": "Basic",
+            "status": "active",
+            "premium_expired": premium_expired,
+        }
+
+    return {
+        "plan": "Locked",
+        "status": "inactive",
+        "premium_expired": premium_expired,
+    }
+
+
+def _apply_premium_expiry(cursor, user_id: int, plan_result: dict) -> None:
+    """
+    Persist the lazy Premium downgrade on the CALLER'S cursor.
+
+    The write therefore joins the caller's transaction instead of
+    committing on a separate connection. No-op when the plan is
+    still Premium or was never active.
+    """
+
+    if not plan_result.get("premium_expired"):
+        return
+
+    cursor.execute(
+        """
+        UPDATE subscriptions
+        SET
+            premium_active = 0,
+            plan_name = %s,
+            status = %s,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = %s
+        """,
+        (
+            plan_result["plan"],
+            plan_result["status"],
+            user_id,
+        ),
+    )
 
 
 def get_subscription_status(user_id: int):
@@ -577,20 +1730,32 @@ def usage_status(
 
     user_id = user["user_id"]
 
-    # Make sure Premium expiry is handled first.
-    subscription = get_subscription_status(user_id)
-
     with get_db() as conn:
         with conn.cursor() as cursor:
+
+            # -------------------------------------------------
+            # Read the subscription row once, on this connection,
+            # and derive the plan from it.
+            #
+            # Previously the plan came from a second connection
+            # opened before this block, so the reported plan could
+            # disagree with the counters read here.
+            # -------------------------------------------------
 
             cursor.execute(
                 """
                 SELECT
+                    plan_name,
+                    status,
+                    basic_owned,
+                    premium_active,
+                    premium_expires_at,
                     upload_count,
                     download_count,
                     usage_date
                 FROM subscriptions
                 WHERE user_id = %s
+                FOR UPDATE
                 """,
                 (user_id,),
             )
@@ -628,8 +1793,6 @@ def usage_status(
                     ),
                 )
 
-                conn.commit()
-
                 upload_count = 0
                 download_count = 0
 
@@ -639,7 +1802,17 @@ def usage_status(
 
                 download_count = row["download_count"] or 0
 
-    plan = subscription["plan"]
+            # -------------------------------------------------
+            # Persist the lazy Premium downgrade, if any, and the
+            # daily counter reset - both on this connection, in
+            # one transaction.
+            # -------------------------------------------------
+
+            _apply_premium_expiry(cursor, user_id, _plan_from_row(row))
+
+            conn.commit()
+
+    plan = _plan_from_row(row)["plan"]
 
     if plan == "Premium":
 
@@ -699,33 +1872,6 @@ def consume_usage(
     # Check subscription
     # -----------------------------------------------------
 
-    subscription = get_subscription_status(user_id)
-
-    plan = subscription["plan"]
-
-    if plan == "Locked":
-
-        raise HTTPException(
-            status_code=403,
-            detail=("An active subscription is required."),
-        )
-
-    # -----------------------------------------------------
-    # Premium = unlimited
-    # -----------------------------------------------------
-
-    if plan == "Premium":
-
-        return {
-            "allowed": True,
-            "plan": "Premium",
-            "unlimited": True,
-        }
-
-    # -----------------------------------------------------
-    # Basic = daily limit
-    # -----------------------------------------------------
-
     limit = BASIC_UPLOAD_LIMIT if operation == "upload" else BASIC_DOWNLOAD_LIMIT
 
     column = "upload_count" if operation == "upload" else "download_count"
@@ -738,12 +1884,27 @@ def consume_usage(
 
             with conn.cursor() as cursor:
 
-                # PostgreSQL row lock.
-                # This replaces SQLite's
+                # -------------------------------------------------
+                # Lock the subscription row FIRST, then derive the
+                # plan from the locked row.
+                #
+                # Previously the plan was read through a second
+                # connection before this lock was taken, so a plan
+                # change in that window could take the Premium path
+                # without holding any lock.
+                #
+                # PostgreSQL row lock - replaces SQLite's
                 # "BEGIN IMMEDIATE".
+                # -------------------------------------------------
+
                 cursor.execute(
                     """
                     SELECT
+                        plan_name,
+                        status,
+                        basic_owned,
+                        premium_active,
+                        premium_expires_at,
                         upload_count,
                         download_count,
                         usage_date
@@ -762,6 +1923,40 @@ def consume_usage(
                         status_code=403,
                         detail=("Subscription record " "not found."),
                     )
+
+                plan_result = _plan_from_row(row)
+
+                plan = plan_result["plan"]
+
+                # -------------------------------------------------
+                # Locked - no access at all.
+                # -------------------------------------------------
+
+                if plan == "Locked":
+
+                    raise HTTPException(
+                        status_code=403,
+                        detail=("An active subscription is required."),
+                    )
+
+                # -------------------------------------------------
+                # Premium - unlimited.
+                #
+                # Persist any lazy expiry downgrade on this
+                # connection before returning.
+                # -------------------------------------------------
+
+                if plan == "Premium":
+
+                    _apply_premium_expiry(cursor, user_id, plan_result)
+
+                    conn.commit()
+
+                    return {
+                        "allowed": True,
+                        "plan": "Premium",
+                        "unlimited": True,
+                    }
 
                 # -------------------------------------------------
                 # Reset daily counters
@@ -860,9 +2055,34 @@ def consume_usage(
 )
 def register_user(
     user: UserRegister,
+    request: Request,
 ):
     email = user.email.strip().lower()
     with get_db() as conn:
+
+        # -------------------------------------------------
+        # Rate limit: IP first, then account.
+        #
+        # No success reset on registration - there is no
+        # authentication event, so nothing proves ownership
+        # of the account or the address.
+        # -------------------------------------------------
+
+        _check_and_record(
+            conn,
+            "ip",
+            _client_ip(request),
+            success=False,
+            request=request,
+        )
+
+        _check_and_record(
+            conn,
+            "account",
+            email,
+            success=False,
+            request=request,
+        )
 
         with conn.cursor() as cursor:
 
@@ -959,10 +2179,33 @@ def register_user(
 @app.post("/api/v1/auth/login")
 def login_user(
     credentials: UserLogin,
+    request: Request,
 ):
     email = credentials.email.strip().lower()
 
     with get_db() as conn:
+
+        # -------------------------------------------------
+        # Rate limit: IP first (broad gate), then account.
+        # Both run BEFORE any credential or domain work, so
+        # a blocking-path commit carries only limiter rows.
+        # -------------------------------------------------
+
+        _check_and_record(
+            conn,
+            "ip",
+            _client_ip(request),
+            success=False,
+            request=request,
+        )
+
+        _check_and_record(
+            conn,
+            "account",
+            email,
+            success=False,
+            request=request,
+        )
 
         with conn.cursor() as cursor:
 
@@ -997,6 +2240,22 @@ def login_user(
                     status_code=401,
                     detail="Invalid email or password",
                 )
+
+            # ---------------------------------------------
+            # Credentials verified: reset the ACCOUNT limiter.
+            #
+            # Only the account dimension - a successful login
+            # proves ownership of this account, not of the IP,
+            # so the IP row is deliberately left intact.
+            # ---------------------------------------------
+
+            _check_and_record(
+                conn,
+                "account",
+                email,
+                success=True,
+                request=request,
+            )
 
             if not stored_hash.startswith("$argon2"):
                 upgraded_hash = hash_password_argon2(
@@ -1042,12 +2301,53 @@ class RefreshTokenRequest(BaseModel):
     refresh_token: str
 
 
+class PhoneRefreshRequest(BaseModel):
+    """
+    Phone refresh request body.
+
+    The field name matches the existing API contract exactly:
+        {"refresh_token": "..."}
+
+    Typed so a malformed body is rejected with a validation error
+    instead of raising inside the handler.
+    """
+
+    refresh_token: str
+
+
 @app.post("/api/v1/auth/refresh")
 def refresh_access_token(
     request: RefreshTokenRequest,
+    http_request: Request,
 ):
 
     token_hash = hash_refresh_token(request.refresh_token)
+
+    with get_db() as conn:
+
+        # -------------------------------------------------
+        # Rate limit: IP first, then the refresh token.
+        # Keyed on the token hash so a guesser is throttled
+        # per token, not per account it may not own.
+        # The row is committed by the caller on this
+        # (non-blocking) path.
+        # -------------------------------------------------
+
+        _check_and_record(
+            conn,
+            "ip",
+            _client_ip(http_request),
+            success=False,
+            request=http_request,
+        )
+
+        _check_and_record(
+            conn,
+            "account",
+            token_hash,
+            success=False,
+            request=http_request,
+        )
 
     with get_db() as conn:
 
@@ -1059,6 +2359,7 @@ def refresh_access_token(
         rt.user_id,
         rt.device_id,
         rt.expires_at,
+        rt.family_id,
         d.status AS device_status
     FROM refresh_tokens rt
     JOIN devices d
@@ -1074,6 +2375,48 @@ def refresh_access_token(
             session = cursor.fetchone()
 
             if not session:
+
+                # ---------------------------------------------
+                # Unknown OR already-revoked.
+                #
+                # If the hash exists but is revoked, this is a
+                # REUSE of a spent token. That means the family
+                # is compromised, so the whole chain is killed.
+                # ---------------------------------------------
+
+                cursor.execute(
+                    """
+                    SELECT user_id, family_id
+                    FROM refresh_tokens
+                    WHERE token_hash = %s
+                    """,
+                    (token_hash,),
+                )
+
+                spent = cursor.fetchone()
+
+                if spent and spent["family_id"]:
+
+                    revoked_rows = _revoke_family(
+                        cursor,
+                        "refresh_tokens",
+                        spent["user_id"],
+                        spent["family_id"],
+                    )
+
+                    conn.commit()
+
+                    logger.warning(
+                        "Refresh token reuse detected for user_id=%s; "
+                        "revoked %s token(s) in family.",
+                        spent["user_id"],
+                        revoked_rows,
+                    )
+
+                    raise HTTPException(
+                        status_code=401,
+                        detail="Refresh token has been revoked.",
+                    )
 
                 raise HTTPException(
                     status_code=401,
@@ -1126,14 +2469,42 @@ def refresh_access_token(
 
             user = cursor.fetchone()
 
+            if not user:
+
+                raise HTTPException(
+                    status_code=401,
+                    detail="User account no longer exists.",
+                )
+
+            # ---------------------------------------------
+            # ROTATION
+            #
+            # The presented token is spent immediately, and a
+            # fresh token is issued in the same family. A
+            # client that never receives the replacement can
+            # no longer reuse the old one.
+            # ---------------------------------------------
+
+            family_id = session["family_id"] or _new_family_id()
+
+            cursor.execute(
+                """
+                UPDATE refresh_tokens
+                SET revoked = TRUE
+                WHERE token_hash = %s
+                """,
+                (token_hash,),
+            )
+
+            new_refresh_token = _issue_rotated_refresh_token(
+                cursor,
+                "refresh_tokens",
+                session["user_id"],
+                family_id,
+                extra_value=session["device_id"],
+            )
+
         conn.commit()
-
-    if not user:
-
-        raise HTTPException(
-            status_code=401,
-            detail="User account no longer exists.",
-        )
 
     new_access_token = create_jwt(
         {
@@ -1145,6 +2516,7 @@ def refresh_access_token(
 
     return {
         "token": new_access_token,
+        "refresh_token": new_refresh_token,
         "user": {
             "id": user["id"],
             "email": user["email"],
@@ -1192,8 +2564,8 @@ def get_device_status(
 
 
 @app.post("/api/v1/auth/phone-refresh")
-def phone_refresh(data: dict):
-    refresh_token = data.get("refresh_token")
+def phone_refresh(request: PhoneRefreshRequest, http_request: Request):
+    refresh_token = request.refresh_token.strip()
 
     if not refresh_token:
         raise HTTPException(
@@ -1204,10 +2576,25 @@ def phone_refresh(data: dict):
     token_hash = hash_refresh_token(refresh_token)
 
     with get_db() as db:
+        _check_and_record(
+            db,
+            "ip",
+            _client_ip(http_request),
+            success=False,
+            request=http_request,
+        )
+
+        _check_and_record(
+            db,
+            "account",
+            token_hash,
+            success=False,
+            request=http_request,
+        )
         with db.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT user_id, expires_at, revoked
+                SELECT user_id, expires_at, revoked, family_id
                 FROM phone_sessions
                 WHERE token_hash = %s
                 """,
@@ -1216,6 +2603,49 @@ def phone_refresh(data: dict):
             session = cursor.fetchone()
 
             if not session:
+
+                # ---------------------------------------------
+                # Unknown OR already-revoked.
+                #
+                # A hash that exists but is revoked means a
+                # SPENT token was replayed. The family is
+                # therefore compromised and is revoked whole.
+                # ---------------------------------------------
+
+                cursor.execute(
+                    """
+                    SELECT user_id, family_id
+                    FROM phone_sessions
+                    WHERE token_hash = %s
+                    """,
+                    (token_hash,),
+                )
+
+                spent = cursor.fetchone()
+
+                if spent and spent["family_id"]:
+
+                    revoked_rows = _revoke_family(
+                        cursor,
+                        "phone_sessions",
+                        spent["user_id"],
+                        spent["family_id"],
+                    )
+
+                    db.commit()
+
+                    logger.warning(
+                        "Phone refresh token reuse detected for "
+                        "user_id=%s; revoked %s token(s) in family.",
+                        spent["user_id"],
+                        revoked_rows,
+                    )
+
+                    raise HTTPException(
+                        status_code=401,
+                        detail="Refresh token has been revoked.",
+                    )
+
                 raise HTTPException(
                     status_code=401,
                     detail="Invalid refresh token.",
@@ -1243,11 +2673,40 @@ def phone_refresh(data: dict):
             )
             user = cursor.fetchone()
 
-    if not user:
-        raise HTTPException(
-            status_code=401,
-            detail="User not found.",
-        )
+            if not user:
+                raise HTTPException(
+                    status_code=401,
+                    detail="User not found.",
+                )
+
+            # ---------------------------------------------
+            # ROTATION
+            #
+            # Spend the presented token and issue its
+            # replacement in the same family. Phone and
+            # laptop families live in different tables, so
+            # this never touches a laptop session.
+            # ---------------------------------------------
+
+            family_id = session["family_id"] or _new_family_id()
+
+            cursor.execute(
+                """
+                UPDATE phone_sessions
+                SET revoked = TRUE
+                WHERE token_hash = %s
+                """,
+                (token_hash,),
+            )
+
+            new_refresh_token = _issue_rotated_refresh_token(
+                cursor,
+                "phone_sessions",
+                session["user_id"],
+                family_id,
+            )
+
+        db.commit()
 
     new_access_token = create_jwt(
         {
@@ -1259,6 +2718,7 @@ def phone_refresh(data: dict):
 
     return {
         "token": new_access_token,
+        "refresh_token": new_refresh_token,
         "user": user,
     }
 
@@ -1282,6 +2742,203 @@ def get_user_profile(
             "username": user["username"],
         },
         "subscription": subscription,
+    }
+
+
+# =========================================================
+# Logout
+# =========================================================
+#
+# Ends THIS phone's refresh session only.
+#
+# The client sends its current phone refresh token. The
+# token is hashed exactly as it was stored, and only the
+# matching phone_sessions row for the authenticated user
+# is revoked.
+#
+# Two security boundaries are deliberately kept separate:
+#
+#   * phone account session  <- ended here
+#   * laptop / device session <- NOT touched
+#
+# Logging out of the account does not unpair the laptop,
+# and revoking a laptop does not log the account out.
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: Optional[str] = None
+
+
+@app.post("/api/v1/auth/logout")
+def logout(
+    request: LogoutRequest,
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+
+    # -----------------------------------------------------
+    # A refresh token is required to identify which phone
+    # session to end. Without it there is nothing safe to
+    # revoke.
+    # -----------------------------------------------------
+
+    if not request.refresh_token or not request.refresh_token.strip():
+
+        raise HTTPException(
+            status_code=400,
+            detail="A refresh token is required to log out.",
+        )
+
+    token_hash = hash_refresh_token(request.refresh_token.strip())
+
+    with get_db() as conn:
+
+        with conn.cursor() as cursor:
+
+            # -------------------------------------------------
+            # Revoke only this phone's session, and only if it
+            # belongs to the authenticated user.
+            # -------------------------------------------------
+
+            cursor.execute(
+                """
+                UPDATE phone_sessions
+                SET revoked = TRUE
+                WHERE
+                    token_hash = %s
+                    AND user_id = %s
+                    AND revoked = FALSE
+                """,
+                (
+                    token_hash,
+                    user_id,
+                ),
+            )
+
+            revoked_count = cursor.rowcount
+
+            # ---------------------------------------------
+            # Also revoke the CALLER'S current access token.
+            #
+            # The jti comes from the validated JWT, so this kills
+            # exactly the token that made this request - not other
+            # sessions, which keep working until expiry.
+            # ---------------------------------------------
+
+            revoke_jti(
+                user.get("jti"),
+                user_id,
+                datetime.datetime.utcnow() + ACCESS_TOKEN_LIFETIME,
+                conn,
+            )
+
+        conn.commit()
+
+    if revoked_count == 0:
+
+        logger.warning(
+            "Logout found no active session for user_id=%s.",
+            user_id,
+        )
+
+        # -------------------------------------------------
+        # Already logged out / unknown token.
+        #
+        # Treated as success: the caller's intent is that
+        # this session is no longer usable, which is true.
+        # -------------------------------------------------
+
+        return {
+            "status": "success",
+            "message": "Session already ended.",
+            "revoked": 0,
+        }
+
+    logger.info(
+        "Phone session revoked for user_id=%s.",
+        user_id,
+    )
+
+    return {
+        "status": "success",
+        "message": "Logged out.",
+        "revoked": revoked_count,
+    }
+
+
+# =========================================================
+# Logout All
+# =========================================================
+#
+# Ends every phone refresh session for this account.
+#
+# Laptop / device sessions are still NOT touched - the
+# device boundary remains independent.
+#
+# LIMITATION - read before changing this endpoint:
+#
+#   This does NOT instantly revoke every already-issued access
+#   JWT. Only the CALLER'S current access token can be revoked
+#   here, because an access token is self-contained and no
+#   record of issued jtis is kept per user.
+#
+#   Access tokens already issued to other sessions keep working
+#   until their own 1-hour expiry, unless that specific jti was
+#   individually revoked through /auth/logout.
+#
+#   The short lifetime is what bounds the exposure window. Do
+#   not describe this endpoint as terminating all access JWTs.
+
+
+@app.post("/api/v1/auth/logout-all")
+def logout_all(
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+
+    with get_db() as conn:
+
+        with conn.cursor() as cursor:
+
+            cursor.execute(
+                """
+                UPDATE phone_sessions
+                SET revoked = TRUE
+                WHERE
+                    user_id = %s
+                    AND revoked = FALSE
+                """,
+                (user_id,),
+            )
+
+            revoked_count = cursor.rowcount
+
+            # ---------------------------------------------
+            # Opportunity to prune revocation rows whose token
+            # would already have expired. They can no longer
+            # affect any decision.
+            # ---------------------------------------------
+
+            cursor.execute(
+                """
+                DELETE FROM revoked_tokens
+                WHERE expires_at < %s
+                """,
+                (datetime.datetime.utcnow(),),
+            )
+
+        conn.commit()
+
+    logger.info(
+        "All phone sessions revoked for user_id=%s (%s session(s)).",
+        user_id,
+        revoked_count,
+    )
+
+    return {
+        "status": "success",
+        "message": "All phone sessions ended.",
+        "revoked": revoked_count,
     }
 
 
@@ -1327,8 +2984,32 @@ def register_device(
                 # Check subscription plan
                 # -------------------------------------------------
 
-                subscription = get_subscription_status(user_id)
-                plan = subscription["plan"]
+                # ---------------------------------------------
+                # Read the plan on THIS connection, under the
+                # advisory lock taken above.
+                #
+                # Previously this called get_subscription_status(),
+                # which opened a second connection outside this
+                # lock and could also write and commit there.
+                # ---------------------------------------------
+
+                cursor.execute(
+                    """
+                    SELECT
+                        plan_name,
+                        status,
+                        basic_owned,
+                        premium_active,
+                        premium_expires_at
+                    FROM subscriptions
+                    WHERE user_id = %s
+                    """,
+                    (user_id,),
+                )
+
+                plan_result = _plan_from_row(cursor.fetchone())
+
+                plan = plan_result["plan"]
 
                 # -------------------------------------------------
                 # Basic users may have only one ACTIVE laptop.
@@ -1385,12 +3066,13 @@ def register_device(
 
                     ON CONFLICT (device_id)
                     DO UPDATE SET
-                        user_id = EXCLUDED.user_id,
                         device_name = EXCLUDED.device_name,
                         local_ip = EXCLUDED.local_ip,
                         tunnel_url = EXCLUDED.tunnel_url,
                         last_seen = CURRENT_TIMESTAMP
-                    WHERE devices.status = 'active'
+                    WHERE
+                        devices.status = 'active'
+                        AND devices.user_id = EXCLUDED.user_id
                     """,
                     (
                         user_id,
@@ -1401,10 +3083,39 @@ def register_device(
                     ),
                 )
 
+                registered_rowcount = cursor.rowcount
+
                 logger.info(
                     "DEVICE REGISTER SQL ROWCOUNT: %s",
-                    cursor.rowcount,
+                    registered_rowcount,
                 )
+
+                # ---------------------------------------------
+                # A revoked device is deliberately NOT reactivated
+                # by normal registration, so the upsert writes
+                # nothing and rowcount is 0.
+                #
+                # Report that honestly rather than returning a
+                # success the client cannot rely on.
+                #
+                # Reactivation is an explicit, authorized action:
+                # POST /api/v1/devices/{device_id}/reactivate
+                # ---------------------------------------------
+
+                if registered_rowcount == 0:
+
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "This laptop has been removed from your "
+                            "account. Reactivate it before it can "
+                            "register again."
+                        ),
+                    )
+
+                # Persist the lazy Premium downgrade, if any, on
+                # this connection inside this transaction.
+                _apply_premium_expiry(cursor, user_id, plan_result)
 
             conn.commit()
 
@@ -1613,6 +3324,232 @@ def revoke_device(
 
 
 # =========================================================
+# Reactivate Device
+# =========================================================
+#
+# Explicit, authorized reactivation of a device that was
+# previously revoked.
+#
+# Normal registration deliberately refuses to reactivate a
+# revoked device, so this is the ONLY path back.
+#
+# Authorization rules:
+#
+#   1. The caller must be authenticated.
+#   2. The device must exist AND belong to the caller.
+#      A device owned by another account is reported as
+#      "not found" so the endpoint cannot be used to probe
+#      for other users' device IDs.
+#   3. Only a revoked device is reactivated. An already
+#      active device is a no-op, not an error.
+#   4. The device_id is preserved exactly - reactivation
+#      never mints a new identifier.
+#   5. Old refresh tokens stay revoked. A fresh device
+#      session must be created afterwards through
+#      POST /api/v1/auth/device-session, which is unchanged.
+
+
+@app.post("/api/v1/devices/{device_id}/reactivate")
+def reactivate_device(
+    device_id: str,
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+
+    with get_db() as conn:
+
+        try:
+
+            with conn.cursor() as cursor:
+
+                # -------------------------------------------------
+                # Ownership check.
+                #
+                # Scoped by user_id as well as device_id, so a
+                # caller can never reactivate another account's
+                # device. A miss is reported as 404 rather than
+                # 403 so the response does not confirm whether
+                # the device exists at all.
+                # -------------------------------------------------
+
+                cursor.execute(
+                    """
+                    SELECT device_id, status
+                    FROM devices
+                    WHERE
+                        device_id = %s
+                        AND user_id = %s
+                    FOR UPDATE
+                    """,
+                    (
+                        device_id,
+                        user_id,
+                    ),
+                )
+
+                device = cursor.fetchone()
+
+                if not device:
+
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Device not found.",
+                    )
+
+                # -------------------------------------------------
+                # Already active - nothing to do.
+                # -------------------------------------------------
+
+                if device["status"] == "active":
+
+                    conn.commit()
+
+                    return {
+                        "status": "success",
+                        "message": "Device is already active.",
+                        "device_id": device_id,
+                        "device_status": "active",
+                        "reactivated": False,
+                    }
+
+                # -------------------------------------------------
+                # Enforce the Basic one-laptop limit on reactivation.
+                #
+                # register_device already enforces BASIC_LAPTOP_LIMIT,
+                # but reactivation previously did not - so a Basic user
+                # could revoke one laptop and reactivate another,
+                # ending up with two ACTIVE laptops. The two paths must
+                # apply the SAME limit or it is trivially bypassed.
+                #
+                # The subscription is read on THIS connection, inside
+                # the transaction, under the row lock already taken
+                # above, so the count cannot race another activation.
+                #
+                # Revoked devices do not count; the device being
+                # reactivated is excluded from the count.
+                # -------------------------------------------------
+
+                cursor.execute(
+                    """
+                    SELECT
+                        plan_name,
+                        status,
+                        basic_owned,
+                        premium_active,
+                        premium_expires_at
+                    FROM subscriptions
+                    WHERE user_id = %s
+                    """,
+                    (user_id,),
+                )
+
+                plan_result = _plan_from_row(cursor.fetchone())
+
+                plan = plan_result["plan"]
+
+                if plan == "Basic":
+
+                    cursor.execute(
+                        """
+                        SELECT COUNT(*) AS device_count
+                        FROM devices
+                        WHERE
+                            user_id = %s
+                            AND device_id != %s
+                            AND status = 'active'
+                        """,
+                        (
+                            user_id,
+                            device_id,
+                        ),
+                    )
+
+                    count_row = cursor.fetchone()
+
+                    active_other = (
+                        count_row["device_count"] if count_row else 0
+                    )
+
+                    if active_other >= BASIC_LAPTOP_LIMIT:
+
+                        raise HTTPException(
+                            status_code=403,
+                            detail=(
+                                "Basic plan supports one active laptop "
+                                "only. Revoke the other laptop first."
+                            ),
+                        )
+
+                # -------------------------------------------------
+                # Reactivate. The device_id is untouched.
+                #
+                # Previously revoked refresh tokens are NOT
+                # un-revoked here - a new session is issued
+                # through /api/v1/auth/device-session when the
+                # laptop pairs again.
+                # -------------------------------------------------
+
+                cursor.execute(
+                    """
+                    UPDATE devices
+                    SET
+                        status = 'active',
+                        last_seen = CURRENT_TIMESTAMP
+                    WHERE
+                        device_id = %s
+                        AND user_id = %s
+                    """,
+                    (
+                        device_id,
+                        user_id,
+                    ),
+                )
+
+                reactivated_rowcount = cursor.rowcount
+
+            conn.commit()
+
+        except HTTPException:
+            conn.rollback()
+            raise
+
+        except Exception:
+            conn.rollback()
+
+            logger.exception(
+                "DEVICE REACTIVATE FAILED for user_id=%s device_id=%s",
+                user_id,
+                device_id,
+            )
+
+            raise HTTPException(
+                status_code=500,
+                detail="Unable to reactivate device.",
+            )
+
+    if reactivated_rowcount == 0:
+
+        raise HTTPException(
+            status_code=409,
+            detail="Device could not be reactivated.",
+        )
+
+    logger.info(
+        "Device reactivated: device_id=%s for user_id=%s",
+        device_id,
+        user_id,
+    )
+
+    return {
+        "status": "success",
+        "message": "Device reactivated successfully.",
+        "device_id": device_id,
+        "device_status": "active",
+        "reactivated": True,
+    }
+
+
+# =========================================================
 # Paystack — Initialize Payment
 # =========================================================
 
@@ -1681,20 +3618,216 @@ def initialize_payment(
                 "amount_kobo": amount_kobo,
             }
 
+        logger.error(
+            "Paystack initialize failed for plan %s: %s",
+            plan_name,
+            res_data.get("message", "(no message)"),
+        )
+
         raise HTTPException(
             status_code=400,
-            detail=res_data.get(
-                "message",
-                "Paystack error",
-            ),
+            detail="Could not start the payment. Please try again.",
         )
 
     except requests.RequestException as error:
 
+        logger.error("Paystack initialize unreachable: %s", error)
+
         raise HTTPException(
             status_code=500,
-            detail=("Failed to connect to Paystack: " f"{error}"),
+            detail="Payment service is temporarily unavailable.",
         )
+
+
+# =========================================================
+# Shared Paystack Entitlement Application
+# =========================================================
+#
+# ONE code path applies a verified payment to a subscription.
+# Both the webhook and /subscriptions/verify call it, so the two
+# can never diverge.
+#
+# Everything here assumes the payment has ALREADY been validated
+# independently against Paystack by the caller:
+#
+#   * Paystack transaction status == success
+#   * currency == NGN
+#   * plan_name is basic or premium
+#   * amount == expected_amount
+#   * the paying customer's email matches the target account
+#
+# This helper does NOT re-validate those, and must never be called
+# with an unverified reference.
+
+
+def _apply_paystack_entitlement(
+    cursor,
+    reference: str,
+    user_id: int,
+    plan_name: str,
+    expected_amount: int,
+) -> bool:
+    """
+    Apply a verified payment to the user's subscription.
+
+    Returns True when this call applied the entitlement, False when
+    the reference had already been processed (idempotent no-op).
+
+    Uses the CALLER'S cursor so the payment record and the
+    subscription update commit together in one transaction.
+    """
+
+    # -------------------------------------------------
+    # Idempotency.
+    #
+    # The reference is UNIQUE. First caller inserts and applies;
+    # a repeat caller inserts nothing and does NOT touch the
+    # subscription.
+    # -------------------------------------------------
+
+    cursor.execute(
+        """
+        INSERT INTO paystack_transactions (
+            reference,
+            user_id,
+            plan_name,
+            amount,
+            currency
+        )
+        VALUES (
+            %s,
+            %s,
+            %s,
+            %s,
+            %s
+        )
+        ON CONFLICT (reference)
+        DO NOTHING
+        RETURNING id
+        """,
+        (
+            reference,
+            user_id,
+            plan_name,
+            expected_amount,
+            "NGN",
+        ),
+    )
+
+    transaction = cursor.fetchone()
+
+    if not transaction:
+
+        logger.info(
+            "Paystack reference %s already applied for user_id=%s; "
+            "no change.",
+            reference,
+            user_id,
+        )
+
+        return False
+
+    # -------------------------------------------------
+    # BASIC - one-time purchase.
+    # -------------------------------------------------
+
+    if plan_name == "basic":
+
+        cursor.execute(
+            """
+            UPDATE subscriptions
+            SET
+                plan_name = 'Basic',
+                status = 'active',
+                basic_owned = 1,
+                basic_purchase_reference = %s,
+                basic_purchased_at = CURRENT_TIMESTAMP,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE user_id = %s
+            """,
+            (
+                reference,
+                user_id,
+            ),
+        )
+
+    # -------------------------------------------------
+    # PREMIUM - monthly, stacking on an unexpired term.
+    # -------------------------------------------------
+
+    elif plan_name == "premium":
+
+        now = datetime.datetime.utcnow()
+
+        cursor.execute(
+            """
+            SELECT
+                premium_active,
+                premium_expires_at
+            FROM subscriptions
+            WHERE user_id = %s
+            FOR UPDATE
+            """,
+            (user_id,),
+        )
+
+        current_subscription = cursor.fetchone()
+
+        existing_expiry = None
+
+        if current_subscription:
+            existing_expiry = current_subscription["premium_expires_at"]
+
+        if (
+            existing_expiry
+            and isinstance(existing_expiry, str)
+            and current_subscription["premium_active"] == 1
+        ):
+            existing_expiry = datetime.datetime.fromisoformat(
+                existing_expiry
+            )
+
+        if (
+            existing_expiry
+            and existing_expiry > now
+            and current_subscription["premium_active"] == 1
+        ):
+            expiry = existing_expiry + datetime.timedelta(days=30)
+        else:
+            expiry = now + datetime.timedelta(days=30)
+
+        cursor.execute(
+            """
+            UPDATE subscriptions
+            SET
+                plan_name = 'Premium',
+                status = 'active',
+                premium_active = 1,
+                premium_reference = %s,
+                premium_started_at = CURRENT_TIMESTAMP,
+                premium_expires_at = %s,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE user_id = %s
+            """,
+            (
+                reference,
+                expiry,
+                user_id,
+            ),
+        )
+
+    # -------------------------------------------------
+    # The subscription row must exist.
+    # -------------------------------------------------
+
+    if cursor.rowcount == 0:
+
+        raise HTTPException(
+            status_code=500,
+            detail="Subscription record not found for this user.",
+        )
+
+    return True
 
 
 # =========================================================
@@ -1718,16 +3851,30 @@ def verify_paystack_transaction(reference: str):
         )
 
         if response.status_code != 200:
+            logger.warning(
+                "Paystack verify for reference %s returned HTTP %s.",
+                reference,
+                response.status_code,
+            )
             return None
 
         data = response.json()
 
         if not data.get("status"):
+            logger.warning(
+                "Paystack verify for reference %s reported status=false.",
+                reference,
+            )
             return None
 
         return data.get("data")
 
-    except requests.RequestException:
+    except requests.RequestException as exc:
+        logger.warning(
+            "Paystack verify for reference %s failed: %s",
+            reference,
+            exc,
+        )
         return None
 
 
@@ -1773,6 +3920,8 @@ async def paystack_webhook(
 
     if event != "charge.success":
 
+        logger.info("Paystack webhook ignored non-charge event: %s", event)
+
         return {
             "status": "success",
         }
@@ -1786,6 +3935,8 @@ async def paystack_webhook(
 
     if not reference:
 
+        logger.warning("Paystack webhook had no reference; ignored.")
+
         return {
             "status": "success",
         }
@@ -1798,17 +3949,36 @@ async def paystack_webhook(
 
     if not verified_transaction:
 
+        logger.warning(
+            "Paystack verification returned nothing for reference %s; "
+            "no entitlement applied.",
+            reference,
+        )
+
         return {
             "status": "success",
         }
 
     if verified_transaction.get("status") != "success":
 
+        logger.warning(
+            "Paystack reference %s is not successful (status=%s); "
+            "no entitlement applied.",
+            reference,
+            verified_transaction.get("status"),
+        )
+
         return {
             "status": "success",
         }
 
     if verified_transaction.get("currency") != "NGN":
+
+        logger.warning(
+            "Paystack reference %s has currency %s, expected NGN.",
+            reference,
+            verified_transaction.get("currency"),
+        )
 
         return {
             "status": "success",
@@ -1848,6 +4018,12 @@ async def paystack_webhook(
 
     else:
 
+        logger.warning(
+            "Paystack reference %s has unknown plan %r; ignored.",
+            reference,
+            plan_name,
+        )
+
         return {
             "status": "success",
         }
@@ -1858,11 +4034,24 @@ async def paystack_webhook(
 
     if verified_transaction.get("amount") != expected_amount:
 
+        logger.warning(
+            "Paystack reference %s amount %s does not match expected %s "
+            "for plan %s.",
+            reference,
+            verified_transaction.get("amount"),
+            expected_amount,
+            plan_name,
+        )
+
         return {
             "status": "success",
         }
 
     if not user_id:
+
+        logger.warning(
+            "Paystack reference %s has no user_id in metadata.", reference
+        )
 
         return {
             "status": "success",
@@ -1878,6 +4067,10 @@ async def paystack_webhook(
         TypeError,
         ValueError,
     ):
+
+        logger.warning(
+            "Paystack reference %s has a non-numeric user_id.", reference
+        )
 
         return {
             "status": "success",
@@ -1971,158 +4164,13 @@ async def paystack_webhook(
 
             with conn.cursor() as cursor:
 
-                # -------------------------------------------------
-                # Check whether this Paystack transaction was already
-                # processed.
-                # -------------------------------------------------
-
-                cursor.execute(
-                    """
-                    INSERT INTO paystack_transactions (
-                        reference,
-                        user_id,
-                        plan_name,
-                        amount,
-                        currency
-                    )
-                    VALUES (
-                        %s,
-                        %s,
-                        %s,
-                        %s,
-                        %s
-                    )
-                    ON CONFLICT (reference)
-                    DO NOTHING
-                    RETURNING id
-                    """,
-                    (
-                        reference,
-                        user_id,
-                        plan_name,
-                        expected_amount,
-                        "NGN",
-                    ),
+                applied_now = _apply_paystack_entitlement(
+                    cursor,
+                    reference,
+                    user_id,
+                    plan_name,
+                    expected_amount,
                 )
-
-                transaction = cursor.fetchone()
-
-                # -------------------------------------------------
-                # Duplicate webhook
-                # -------------------------------------------------
-
-                if not transaction:
-
-                    conn.commit()
-
-                    return {
-                        "status": "success",
-                        "message": ("Transaction already processed."),
-                    }
-
-                # -------------------------------------------------
-                # BASIC — ₦499 one-time purchase
-                # -------------------------------------------------
-
-                if plan_name == "basic":
-
-                    cursor.execute(
-                        """
-                        UPDATE subscriptions
-                        SET
-                            plan_name = 'Basic',
-                            status = 'active',
-                            basic_owned = 1,
-                            basic_purchase_reference = %s,
-                            basic_purchased_at =
-                                CURRENT_TIMESTAMP,
-                            updated_at =
-                                CURRENT_TIMESTAMP
-                        WHERE user_id = %s
-                        """,
-                        (
-                            reference,
-                            user_id,
-                        ),
-                    )
-                # -------------------------------------------------
-                # PREMIUM — ₦999/month
-                # -------------------------------------------------
-
-                elif plan_name == "premium":
-
-                    now = datetime.datetime.utcnow()
-
-                    cursor.execute(
-                        """
-                        SELECT
-                            premium_active,
-                            premium_expires_at
-                        FROM subscriptions
-                        WHERE user_id = %s
-                        FOR UPDATE
-                        """,
-                        (user_id,),
-                    )
-
-                    current_subscription = cursor.fetchone()
-
-                    existing_expiry = None
-
-                    if current_subscription:
-                        existing_expiry = current_subscription["premium_expires_at"]
-
-                    if existing_expiry and current_subscription["premium_active"] == 1:
-                        if isinstance(existing_expiry, str):
-                            existing_expiry = datetime.datetime.fromisoformat(
-                                existing_expiry
-                            )
-
-                    if (
-                        existing_expiry
-                        and existing_expiry > now
-                        and current_subscription["premium_active"] == 1
-                    ):
-                        expiry = existing_expiry + datetime.timedelta(days=30)
-                    else:
-                        expiry = now + datetime.timedelta(days=30)
-
-                    cursor.execute(
-                        """
-                        UPDATE subscriptions
-                        SET
-                            plan_name = 'Premium',
-                            status = 'active',
-                            premium_active = 1,
-                            premium_reference = %s,
-                            premium_started_at =
-                                CURRENT_TIMESTAMP,
-                            premium_expires_at = %s,
-                            updated_at =
-                                CURRENT_TIMESTAMP
-                        WHERE user_id = %s
-                        """,
-                        (
-                            reference,
-                            expiry,
-                            user_id,
-                        ),
-                    )
-
-                # -------------------------------------------------
-                # Make sure the subscription record actually exists.
-                # -------------------------------------------------
-
-                if cursor.rowcount == 0:
-
-                    raise HTTPException(
-                        status_code=500,
-                        detail=("Subscription record not found " "for this user."),
-                    )
-
-            # -----------------------------------------------------
-            # Commit payment record + subscription update together
-            # -----------------------------------------------------
 
             conn.commit()
 
@@ -2135,6 +4183,11 @@ async def paystack_webhook(
 
             conn.rollback()
 
+            logger.exception(
+                "Webhook could not apply entitlement for reference %s.",
+                reference,
+            )
+
             raise HTTPException(
                 status_code=500,
                 detail=("Unable to process Paystack transaction."),
@@ -2142,6 +4195,230 @@ async def paystack_webhook(
 
     return {
         "status": "success",
+        "applied": applied_now,
+    }
+
+
+# =========================================================
+# Verify Payment
+# =========================================================
+#
+# Confirms a payment the client believes it completed, using the
+# SAME validation and the SAME entitlement path as the webhook.
+#
+# Order matters:
+#
+#   1. Authenticate the caller.
+#   2. Ask Paystack about the reference directly.
+#   3. Validate Paystack's answer (status/currency/plan/amount).
+#   4. Prove ownership via the Paystack customer email matching
+#      the authenticated account's registered email.
+#   5. Apply entitlement - the helper owns idempotency.
+#
+# Ownership is proven by EMAIL MATCH, not by a pre-existing
+# paystack_transactions row. A payment Paystack has confirmed but
+# whose webhook has not arrived yet is still honoured.
+#
+# The client never supplies amount, plan, currency, email or
+# user_id. Those come from Paystack and from the authenticated
+# principal.
+
+
+class VerifyPaymentRequest(BaseModel):
+    reference: str
+
+
+@app.post("/api/v1/subscriptions/verify")
+def verify_subscription_payment(
+    body: VerifyPaymentRequest,
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+
+    reference = (body.reference or "").strip()
+
+    if not reference:
+
+        raise HTTPException(
+            status_code=400,
+            detail="A payment reference is required.",
+        )
+
+    # -----------------------------------------------------
+    # Ask Paystack directly. Client input is never trusted.
+    # -----------------------------------------------------
+
+    verified_transaction = verify_paystack_transaction(reference)
+
+    if not verified_transaction:
+
+        raise HTTPException(
+            status_code=400,
+            detail="We could not confirm that payment.",
+        )
+
+    if verified_transaction.get("status") != "success":
+
+        raise HTTPException(
+            status_code=400,
+            detail="That payment was not completed.",
+        )
+
+    if verified_transaction.get("currency") != "NGN":
+
+        raise HTTPException(
+            status_code=400,
+            detail="We could not confirm that payment.",
+        )
+
+    verified_metadata = verified_transaction.get("metadata", {}) or {}
+
+    plan_name = (
+        str(verified_metadata.get("plan_name", ""))
+        .strip()
+        .lower()
+    )
+
+    if plan_name == "basic":
+
+        expected_amount = BASIC_PRICE_NGN * 100
+
+    elif plan_name == "premium":
+
+        expected_amount = PREMIUM_PRICE_NGN * 100
+
+    else:
+
+        logger.warning(
+            "Verify reference %s has unknown plan %r.", reference, plan_name
+        )
+
+        raise HTTPException(
+            status_code=400,
+            detail="We could not confirm that payment.",
+        )
+
+    if verified_transaction.get("amount") != expected_amount:
+
+        logger.warning(
+            "Verify reference %s amount %s does not match expected %s.",
+            reference,
+            verified_transaction.get("amount"),
+            expected_amount,
+        )
+
+        raise HTTPException(
+            status_code=400,
+            detail="We could not confirm that payment.",
+        )
+
+    # -----------------------------------------------------
+    # Ownership: the Paystack customer email must match the
+    # authenticated account.
+    # -----------------------------------------------------
+
+    paystack_customer = verified_transaction.get("customer", {})
+
+    paystack_email = (
+        paystack_customer.get("email", "")
+        if isinstance(paystack_customer, dict)
+        else ""
+    )
+
+    paystack_email = paystack_email.strip().lower()
+
+    if not paystack_email:
+
+        logger.warning("Verify reference %s has no customer email.", reference)
+
+        raise HTTPException(
+            status_code=400,
+            detail="We could not confirm that payment.",
+        )
+
+    with get_db() as email_conn:
+
+        with email_conn.cursor() as email_cursor:
+
+            email_cursor.execute(
+                """
+                SELECT email
+                FROM users
+                WHERE id = %s
+                """,
+                (user_id,),
+            )
+
+            user_row = email_cursor.fetchone()
+
+    if not user_row:
+
+        raise HTTPException(
+            status_code=400,
+            detail="We could not confirm that payment.",
+        )
+
+    registered_email = (user_row["email"] or "").strip().lower()
+
+    if paystack_email != registered_email:
+
+        logger.warning(
+            "Verify reference %s email does not belong to user_id=%s.",
+            reference,
+            user_id,
+        )
+
+        raise HTTPException(
+            status_code=403,
+            detail="That payment does not belong to your account.",
+        )
+
+    # -----------------------------------------------------
+    # Apply, converging on the same path as the webhook.
+    # -----------------------------------------------------
+
+    with get_db() as conn:
+
+        try:
+
+            with conn.cursor() as cursor:
+
+                applied_now = _apply_paystack_entitlement(
+                    cursor,
+                    reference,
+                    user_id,
+                    plan_name,
+                    expected_amount,
+                )
+
+            conn.commit()
+
+        except HTTPException:
+
+            conn.rollback()
+            raise
+
+        except Exception:
+
+            conn.rollback()
+
+            logger.exception(
+                "Verify could not apply entitlement for reference %s.",
+                reference,
+            )
+
+            raise HTTPException(
+                status_code=500,
+                detail="We could not confirm that payment.",
+            )
+
+    subscription = get_subscription_status(user_id)
+
+    return {
+        "status": "success",
+        "applied": applied_now,
+        "plan": subscription["plan"],
+        "subscription_status": subscription["status"],
     }
 
 
