@@ -249,7 +249,20 @@ db_pool = ConnectionPool(
     conninfo=DATABASE_URL,
     min_size=DB_POOL_MIN_SIZE,
     max_size=DB_POOL_MAX_SIZE,
-    kwargs={"row_factory": dict_row},
+    kwargs={
+        "row_factory": dict_row,
+        # Disable psycopg's automatic server-side prepared statements.
+        #
+        # With a pooled connection this causes "prepared statement
+        # \"_pg3_0\" already exists": psycopg's client-side name counter
+        # can re-send a name the reused server connection already holds.
+        # The revoked-token lookup then fails, and get_current_user fails
+        # CLOSED, so every authenticated request returns 401.
+        #
+        # None = never auto-prepare. Statements still execute normally;
+        # only the server-side preparation cache is given up.
+        "prepare_threshold": None,
+    },
     open=False,
 )
 
