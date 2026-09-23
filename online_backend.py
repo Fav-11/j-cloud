@@ -245,11 +245,38 @@ def _int_env(name: str, default: int) -> int:
 DB_POOL_MIN_SIZE = _int_env("DB_POOL_MIN_SIZE", 1)
 DB_POOL_MAX_SIZE = _int_env("DB_POOL_MAX_SIZE", 10)
 
+# ---------------------------------------------------------
+# Per-connection configuration.
+#
+# The database is reached through the Supabase pooler in
+# TRANSACTION mode (port 6543), which does NOT support
+# server-side prepared statements. psycopg prepares a statement
+# automatically after it has run a few times on a connection, and
+# its client-side name counter can then re-send a name ("_pg3_0")
+# that the reused server connection already holds - raising
+# "prepared statement \"_pg3_0\" already exists".
+#
+# The revoked-token lookup is affected, and get_current_user fails
+# CLOSED when it cannot read that store, so every authenticated
+# request returns 401.
+#
+# Supabase's documented remedy for psycopg is prepare_threshold
+# = None. It is set on each new connection here rather than passed
+# to connect(), because that is the attribute psycopg exposes.
+# ---------------------------------------------------------
+
+
+def _configure_connection(conn) -> None:
+    """Disable server-side prepared statements on pooled connections."""
+    conn.prepare_threshold = None
+
+
 db_pool = ConnectionPool(
     conninfo=DATABASE_URL,
     min_size=DB_POOL_MIN_SIZE,
     max_size=DB_POOL_MAX_SIZE,
     kwargs={"row_factory": dict_row},
+    configure=_configure_connection,
     open=False,
 )
 
