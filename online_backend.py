@@ -1,5 +1,6 @@
 # online_backend.py
 
+import asyncio
 import datetime
 import hashlib
 import hmac
@@ -692,7 +693,7 @@ def init_db():
     """
     Create the required PostgreSQL tables if they do not exist.
 
-    Serialized with a session-level advisory lock so several
+    Serialized with a transaction-level advisory lock so several
     workers cold-starting at once cannot race on the DDL.
     """
 
@@ -703,36 +704,36 @@ def init_db():
             # Serialize schema initialization.
             #
             # Concurrent CREATE TABLE IF NOT EXISTS on the same
-            # table can deadlock and leave a worker unable to
-            # boot. The lock is held for the duration of the
-            # DDL and released explicitly.
+            # table can deadlock and leave a worker unable to boot.
+            #
+            # TRANSACTION-scoped lock, not session-scoped. The database
+            # is reached through the Supabase pooler in transaction mode,
+            # which assigns each transaction to an arbitrary backend. A
+            # session-scoped pg_advisory_lock() would be taken on one
+            # backend while the DDL it guards could run on another, so it
+            # would not actually serialize anything.
+            #
+            # pg_advisory_xact_lock() is released automatically when the
+            # transaction commits (just below), so no explicit unlock is
+            # needed and the lock cannot be leaked.
             # -------------------------------------------------
 
             cursor.execute(
-                "SELECT pg_advisory_lock(%s)",
+                "SELECT pg_advisory_xact_lock(%s)",
                 (INIT_DB_LOCK_KEY,),
             )
 
-            try:
+            _init_db_schema(cursor)
 
-                _init_db_schema(cursor)
+            init_rate_limit_schema(cursor)
 
-                init_rate_limit_schema(cursor)
+            init_token_schema(cursor)
 
-                init_token_schema(cursor)
+            init_index_schema(cursor)
 
-                init_index_schema(cursor)
+            init_constraint_schema(cursor)
 
-                init_constraint_schema(cursor)
-
-                init_email_index_schema(cursor)
-
-            finally:
-
-                cursor.execute(
-                    "SELECT pg_advisory_unlock(%s)",
-                    (INIT_DB_LOCK_KEY,),
-                )
+            init_email_index_schema(cursor)
 
         conn.commit()
 
@@ -3820,8 +3821,26 @@ def _apply_paystack_entitlement(
             and current_subscription["premium_active"] == 1
         ):
             expiry = existing_expiry + datetime.timedelta(days=30)
+
+            # Renewal stacking: an unexpired term is EXTENDED, not reset.
+            # Logged because this branch has never been exercised with a
+            # real renewal, so its behaviour was previously unobservable.
+            logger.info(
+                "Premium renewal stacked for user_id=%s: %s -> %s",
+                user_id,
+                existing_expiry,
+                expiry,
+            )
+
         else:
             expiry = now + datetime.timedelta(days=30)
+
+            logger.info(
+                "Premium term started (no unexpired term) for "
+                "user_id=%s: expiry=%s",
+                user_id,
+                expiry,
+            )
 
         cursor.execute(
             """
@@ -3905,6 +3924,24 @@ def verify_paystack_transaction(reference: str):
         return None
 
 
+async def verify_paystack_transaction_async(reference: str):
+    """
+    Async wrapper around verify_paystack_transaction().
+
+    The underlying call uses the blocking requests library, so running
+    it directly inside an async handler would stall the event loop for
+    up to the 10s timeout - blocking every other request on that worker
+    while it waits. Running it in a worker thread keeps the loop free.
+
+    Behaviour is identical to the synchronous version; that function is
+    left in place, untouched, for the non-async callers.
+    """
+    return await asyncio.to_thread(
+        verify_paystack_transaction,
+        reference,
+    )
+
+
 @app.post("/api/v1/subscriptions/webhook")
 async def paystack_webhook(
     request: Request,
@@ -3972,7 +4009,7 @@ async def paystack_webhook(
     # Verify transaction directly with Paystack
     # -----------------------------------------------------
 
-    verified_transaction = verify_paystack_transaction(reference)
+    verified_transaction = await verify_paystack_transaction_async(reference)
 
     if not verified_transaction:
 
