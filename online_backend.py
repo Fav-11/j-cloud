@@ -4487,9 +4487,15 @@ def verify_subscription_payment(
 
     if not verified_transaction:
 
+        # Paystack could not be reached (or did not answer cleanly).
+        # That is temporary, not a verdict on the payment: answer 503
+        # so the app keeps the reference and the user retries.
         raise HTTPException(
-            status_code=400,
-            detail="We could not confirm that payment.",
+            status_code=503,
+            detail=(
+                "Payment check is temporarily unavailable. "
+                "Try again in a moment."
+            ),
         )
 
     if verified_transaction.get("status") != "success":
@@ -4506,10 +4512,12 @@ def verify_subscription_payment(
             detail="We could not confirm that payment.",
         )
 
-    verified_metadata = verified_transaction.get("metadata", {}) or {}
+    verified_metadata = _paystack_metadata_dict(
+        verified_transaction.get("metadata")
+    )
 
     plan_name = (
-        str(verified_metadata.get("plan_name", ""))
+        str(verified_metadata.get("plan_name") or "")
         .strip()
         .lower()
     )
@@ -4533,7 +4541,7 @@ def verify_subscription_payment(
             detail="We could not confirm that payment.",
         )
 
-    if verified_transaction.get("amount") != expected_amount:
+    if _coerce_int(verified_transaction.get("amount")) != expected_amount:
 
         logger.warning(
             "Verify reference %s amount %s does not match expected %s.",
@@ -4555,7 +4563,7 @@ def verify_subscription_payment(
     paystack_customer = verified_transaction.get("customer", {})
 
     paystack_email = (
-        paystack_customer.get("email", "")
+        str(paystack_customer.get("email") or "")
         if isinstance(paystack_customer, dict)
         else ""
     )
