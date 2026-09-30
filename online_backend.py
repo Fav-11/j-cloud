@@ -4,6 +4,7 @@ import asyncio
 import datetime
 import hashlib
 import hmac
+import json
 import logging
 import math
 import os
@@ -735,6 +736,8 @@ def init_db():
 
             init_email_index_schema(cursor)
 
+            init_payment_rejection_schema(cursor)
+
         conn.commit()
 
 
@@ -1052,6 +1055,53 @@ def init_email_index_schema(cursor) -> None:
             "reboot to apply the index. Error: %s",
             e,
         )
+
+
+def init_payment_rejection_schema(cursor) -> None:
+    """
+    Create the table of PAID-but-REFUSED Paystack payments.
+
+    A row is written when Paystack confirms a successful charge but
+    the backend refuses to grant a plan for it (amount, currency,
+    plan, user or email mismatch). Without this, such a payment left
+    only a log line and the customer was silently not served.
+
+    Keyed on (reference, reason) so Paystack's webhook retries bump
+    attempts / last_seen_at instead of adding duplicate rows.
+
+    No foreign key on user_id: the user may be unknown - that is one
+    of the reasons a payment lands here.
+
+    resolved_at is for the owner to set after a refund or a manual
+    grant; the application never writes it.
+
+    Interim: this becomes a migration when a migration framework
+    lands.
+    """
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS paystack_rejected_payments (
+            id              BIGSERIAL PRIMARY KEY,
+            reference       TEXT NOT NULL,
+            reason          TEXT NOT NULL,
+            user_id         BIGINT,
+            plan_name       TEXT,
+            amount_received BIGINT,
+            amount_expected BIGINT,
+            currency        TEXT,
+            attempts        INTEGER NOT NULL DEFAULT 1,
+            first_seen_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            last_seen_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            resolved_at     TIMESTAMP,
+            UNIQUE (reference, reason)
+        )
+        """)
+
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS paystack_rejected_payments_open
+        ON paystack_rejected_payments (first_seen_at)
+        WHERE resolved_at IS NULL
+        """)
 
 
 def init_constraint_schema(cursor) -> None:
@@ -3942,6 +3992,124 @@ async def verify_paystack_transaction_async(reference: str):
     )
 
 
+# =========================================================
+# Webhook helpers (paid-but-refused payments)
+# =========================================================
+
+
+def _paystack_metadata_dict(raw) -> dict:
+    """
+    Normalise Paystack transaction metadata to a dict.
+
+    Paystack returns whatever was sent at initialize time, and in
+    practice that can arrive as an object, a JSON string, an empty
+    string or null. Anything unusable becomes {}.
+    """
+
+    if isinstance(raw, dict):
+        return raw
+
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    return {}
+
+
+def _coerce_int(value) -> Optional[int]:
+    """int(value), or None when it is missing or not a whole number."""
+
+    if value is None or isinstance(value, bool):
+        return None
+
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _refuse_paid_payment(
+    reference: str,
+    reason: str,
+    *,
+    user_id: Optional[int] = None,
+    plan_name: Optional[str] = None,
+    amount_received=None,
+    amount_expected: Optional[int] = None,
+    currency=None,
+) -> None:
+    """
+    Record a payment Paystack CONFIRMED but we refuse to honour,
+    then raise a non-2xx so the webhook shows as failed in Paystack.
+
+    Always raises. Recording is best-effort: if the database write
+    itself fails, the error is logged and the non-2xx is still
+    returned, so Paystack redelivers and the write is retried.
+
+    No email is stored - the reference is enough to find the
+    customer in the Paystack dashboard.
+    """
+
+    logger.error(
+        "PAID BUT REFUSED: Paystack reference %s reason=%s user_id=%s "
+        "plan=%r amount=%s expected=%s currency=%s. Needs refund or "
+        "manual grant.",
+        reference,
+        reason,
+        user_id,
+        plan_name,
+        amount_received,
+        amount_expected,
+        currency,
+    )
+
+    try:
+        with get_db() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO paystack_rejected_payments (
+                        reference,
+                        reason,
+                        user_id,
+                        plan_name,
+                        amount_received,
+                        amount_expected,
+                        currency
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (reference, reason)
+                    DO UPDATE SET
+                        attempts = paystack_rejected_payments.attempts + 1,
+                        last_seen_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        reference,
+                        reason,
+                        user_id,
+                        plan_name or None,
+                        _coerce_int(amount_received),
+                        amount_expected,
+                        str(currency) if currency is not None else None,
+                    ),
+                )
+            conn.commit()
+    except Exception:
+        logger.exception(
+            "Could not record refused Paystack payment %s (%s).",
+            reference,
+            reason,
+        )
+
+    raise HTTPException(
+        status_code=422,
+        detail="Payment could not be applied; recorded for review.",
+    )
+
+
 @app.post("/api/v1/subscriptions/webhook")
 async def paystack_webhook(
     request: Request,
@@ -3980,6 +4148,14 @@ async def paystack_webhook(
 
     data = await request.json()
 
+    if not isinstance(data, dict):
+
+        logger.warning("Paystack webhook body was not a JSON object; ignored.")
+
+        return {
+            "status": "success",
+        }
+
     event = data.get("event")
 
     if event != "charge.success":
@@ -3990,10 +4166,10 @@ async def paystack_webhook(
             "status": "success",
         }
 
-    tx_data = data.get(
-        "data",
-        {},
-    )
+    tx_data = data.get("data")
+
+    if not isinstance(tx_data, dict):
+        tx_data = {}
 
     reference = tx_data.get("reference")
 
@@ -4013,18 +4189,24 @@ async def paystack_webhook(
 
     if not verified_transaction:
 
+        # (A) We could not confirm the payment with Paystack - a
+        # network error, a timeout or a Paystack outage. That is
+        # TEMPORARY, so answer non-2xx: Paystack will redeliver the
+        # webhook later instead of treating it as handled.
         logger.warning(
             "Paystack verification returned nothing for reference %s; "
-            "no entitlement applied.",
+            "answering 503 so Paystack retries.",
             reference,
         )
 
-        return {
-            "status": "success",
-        }
+        raise HTTPException(
+            status_code=503,
+            detail="Payment verification temporarily unavailable.",
+        )
 
     if verified_transaction.get("status") != "success":
 
+        # Not paid - nothing to grant and nothing to refund.
         logger.warning(
             "Paystack reference %s is not successful (status=%s); "
             "no entitlement applied.",
@@ -4036,37 +4218,36 @@ async def paystack_webhook(
             "status": "success",
         }
 
-    if verified_transaction.get("currency") != "NGN":
+    # -----------------------------------------------------
+    # From here on Paystack has CONFIRMED money was taken.
+    # Every refusal below is recorded (B) and answered non-2xx
+    # so it also shows as a failed delivery in Paystack.
+    # -----------------------------------------------------
 
-        logger.warning(
-            "Paystack reference %s has currency %s, expected NGN.",
+    received_amount = verified_transaction.get("amount")
+    received_currency = verified_transaction.get("currency")
+
+    # (C) Paystack can return metadata as an object, a JSON string,
+    # an empty string or null. Normalise to a dict.
+    verified_metadata = _paystack_metadata_dict(
+        verified_transaction.get("metadata")
+    )
+
+    raw_user_id = verified_metadata.get("user_id")
+    user_id = _coerce_int(raw_user_id)
+
+    plan_name = str(verified_metadata.get("plan_name") or "").strip().lower()
+
+    if received_currency != "NGN":
+
+        _refuse_paid_payment(
             reference,
-            verified_transaction.get("currency"),
+            "currency_mismatch",
+            user_id=user_id,
+            plan_name=plan_name,
+            amount_received=received_amount,
+            currency=received_currency,
         )
-
-        return {
-            "status": "success",
-        }
-
-    # -----------------------------------------------------
-    # Use metadata from the verified Paystack transaction
-    # -----------------------------------------------------
-
-    verified_metadata = verified_transaction.get(
-        "metadata",
-        {},
-    )
-
-    user_id = verified_metadata.get("user_id")
-
-    plan_name = (
-        verified_metadata.get(
-            "plan_name",
-            "",
-        )
-        .strip()
-        .lower()
-    )
 
     # -----------------------------------------------------
     # Validate subscription plan
@@ -4082,72 +4263,61 @@ async def paystack_webhook(
 
     else:
 
-        logger.warning(
-            "Paystack reference %s has unknown plan %r; ignored.",
+        _refuse_paid_payment(
             reference,
-            plan_name,
+            "unknown_plan",
+            user_id=user_id,
+            plan_name=plan_name,
+            amount_received=received_amount,
+            currency=received_currency,
         )
-
-        return {
-            "status": "success",
-        }
 
     # -----------------------------------------------------
-    # Validate exact payment amount
+    # Validate exact payment amount (kept exact on purpose)
     # -----------------------------------------------------
 
-    if verified_transaction.get("amount") != expected_amount:
+    if received_amount != expected_amount:
 
-        logger.warning(
-            "Paystack reference %s amount %s does not match expected %s "
-            "for plan %s.",
+        _refuse_paid_payment(
             reference,
-            verified_transaction.get("amount"),
-            expected_amount,
-            plan_name,
+            "amount_mismatch",
+            user_id=user_id,
+            plan_name=plan_name,
+            amount_received=received_amount,
+            amount_expected=expected_amount,
+            currency=received_currency,
         )
 
-        return {
-            "status": "success",
-        }
+    if raw_user_id in (None, ""):
 
-    if not user_id:
-
-        logger.warning(
-            "Paystack reference %s has no user_id in metadata.", reference
+        _refuse_paid_payment(
+            reference,
+            "missing_user_id",
+            plan_name=plan_name,
+            amount_received=received_amount,
+            amount_expected=expected_amount,
+            currency=received_currency,
         )
 
-        return {
-            "status": "success",
-        }
+    if user_id is None:
 
-    # Paystack metadata may return user_id
-    # as a string.
-    try:
-
-        user_id = int(user_id)
-
-    except (
-        TypeError,
-        ValueError,
-    ):
-
-        logger.warning(
-            "Paystack reference %s has a non-numeric user_id.", reference
+        _refuse_paid_payment(
+            reference,
+            "non_numeric_user_id",
+            plan_name=plan_name,
+            amount_received=received_amount,
+            amount_expected=expected_amount,
+            currency=received_currency,
         )
-
-        return {
-            "status": "success",
-        }
 
     # -----------------------------------------------------
     # Verify Paystack customer email
     # -----------------------------------------------------
 
-    paystack_customer = verified_transaction.get("customer", {})
+    paystack_customer = verified_transaction.get("customer")
 
     paystack_email = (
-        paystack_customer.get("email", "")
+        str(paystack_customer.get("email") or "")
         if isinstance(paystack_customer, dict)
         else ""
     )
@@ -4156,14 +4326,15 @@ async def paystack_webhook(
 
     if not paystack_email:
 
-        logger.warning(
-            "Paystack transaction %s has no customer email.",
+        _refuse_paid_payment(
             reference,
+            "missing_customer_email",
+            user_id=user_id,
+            plan_name=plan_name,
+            amount_received=received_amount,
+            amount_expected=expected_amount,
+            currency=received_currency,
         )
-
-        return {
-            "status": "success",
-        }
 
     with get_db() as email_conn:
 
@@ -4182,29 +4353,29 @@ async def paystack_webhook(
 
     if not user_row:
 
-        logger.warning(
-            "Paystack transaction %s references unknown user_id=%s.",
+        _refuse_paid_payment(
             reference,
-            user_id,
+            "unknown_user",
+            user_id=user_id,
+            plan_name=plan_name,
+            amount_received=received_amount,
+            amount_expected=expected_amount,
+            currency=received_currency,
         )
 
-        return {
-            "status": "success",
-        }
-
-    registered_email = user_row["email"].strip().lower()
+    registered_email = str(user_row["email"] or "").strip().lower()
 
     if paystack_email != registered_email:
 
-        logger.warning(
-            "Paystack email mismatch for reference %s: " "user_id=%s",
+        _refuse_paid_payment(
             reference,
-            user_id,
+            "email_mismatch",
+            user_id=user_id,
+            plan_name=plan_name,
+            amount_received=received_amount,
+            amount_expected=expected_amount,
+            currency=received_currency,
         )
-
-        return {
-            "status": "success",
-        }
 
     # -----------------------------------------------------
     # Process payment atomically
