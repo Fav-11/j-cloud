@@ -1797,6 +1797,48 @@ def subscription_status(
 
 
 # =========================================================
+# Plans (F8 / D26)
+# =========================================================
+#
+# The app shows prices and limits from here, never from its own
+# code. Built from the same constants that payment initialize,
+# the webhook, /subscriptions/verify and the usage limits use, so
+# the price shown and the amount charged cannot disagree.
+# Public on purpose: a user must see prices before buying. No
+# database access, nothing account-specific.
+
+
+@app.get("/api/v1/plans")
+def list_plans():
+    return {
+        "currency": "NGN",
+        "plans": [
+            {
+                "id": "basic",
+                "name": "Basic",
+                "price_ngn": BASIC_PRICE_NGN,
+                "amount_kobo": BASIC_PRICE_NGN * 100,
+                "billing": "one_time",
+                "upload_limit_per_day": BASIC_UPLOAD_LIMIT,
+                "download_limit_per_day": BASIC_DOWNLOAD_LIMIT,
+                "laptop_limit": BASIC_LAPTOP_LIMIT,
+            },
+            {
+                "id": "premium",
+                "name": "Premium",
+                "price_ngn": PREMIUM_PRICE_NGN,
+                "amount_kobo": PREMIUM_PRICE_NGN * 100,
+                "billing": "monthly",
+                # None means no limit.
+                "upload_limit_per_day": None,
+                "download_limit_per_day": None,
+                "laptop_limit": None,
+            },
+        ],
+    }
+
+
+# =========================================================
 # Usage Status
 # =========================================================
 
