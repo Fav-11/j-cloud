@@ -9,6 +9,8 @@ import logging
 import math
 import os
 import secrets
+import threading
+import time
 from typing import Optional
 
 import jwt
@@ -25,6 +27,7 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg.rows import dict_row
 from pydantic import BaseModel, EmailStr
@@ -1836,6 +1839,81 @@ def list_plans():
             },
         ],
     }
+
+
+# =========================================================
+# Health (F9)
+# =========================================================
+#
+# Public, so uptime monitors and the app can call it without a
+# token. Reports whether the service is up and whether the
+# database answers. Nothing account-specific.
+#
+# The database result is reused for HEALTH_DB_CACHE_SECONDS so
+# repeated anonymous calls cannot put load on Supabase. The lock
+# makes concurrent callers share one check instead of each
+# borrowing a pooled connection.
+
+HEALTH_DB_CACHE_SECONDS = 10
+HEALTH_DB_TIMEOUT_SECONDS = 3
+
+_health_lock = threading.Lock()
+_health_db_ok = False
+_health_checked_at = 0.0
+
+
+def _check_database_health() -> bool:
+    global _health_db_ok, _health_checked_at
+
+    with _health_lock:
+        now = time.monotonic()
+
+        if (
+            _health_checked_at
+            and now - _health_checked_at < HEALTH_DB_CACHE_SECONDS
+        ):
+            return _health_db_ok
+
+        ok = False
+
+        try:
+            with db_pool.connection(
+                timeout=HEALTH_DB_TIMEOUT_SECONDS
+            ) as conn:
+                conn.execute(
+                    "SET LOCAL statement_timeout = %s"
+                    % (HEALTH_DB_TIMEOUT_SECONDS * 1000)
+                )
+                conn.execute("SELECT 1")
+            ok = True
+        except Exception as e:
+            # Type only: connection errors can include the host.
+            logger.warning(
+                "Health check: database unavailable (%s).",
+                type(e).__name__,
+            )
+
+        _health_db_ok = ok
+        _health_checked_at = time.monotonic()
+
+        return ok
+
+
+@app.api_route("/api/v1/health", methods=["GET", "HEAD"])
+def health():
+    database_ok = _check_database_health()
+
+    body = {
+        "status": "ok" if database_ok else "degraded",
+        "service": "j-cloud-online",
+        "version": app.version,
+        "database": "ok" if database_ok else "unavailable",
+    }
+
+    return JSONResponse(
+        status_code=200 if database_ok else 503,
+        content=body,
+    )
 
 
 # =========================================================
