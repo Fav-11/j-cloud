@@ -9,3 +9,13 @@ logs/
 
 cloudflared.exe
 device_id.txt
+
+# local laptop state and secrets
+.online_refresh_token*
+.device_id
+.pairing_state
+sandbox_root.txt
+export_sessions/
+*.cred
+*.jks
+key.properties

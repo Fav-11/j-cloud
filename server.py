@@ -1,132 +1,234 @@
-import os
-import shutil
-import socket
-import hashlib
-import secrets
-import subprocess
-import threading
-import re
-import uuid
+# server.py
 import atexit
+import ctypes
+import hashlib
+import ipaddress
+import json
 import logging
 import logging.handlers
+import os
+import time
+import re
+import secrets
+import shutil
+import socket
+import subprocess
 import sys
 import threading
-
+import uuid
 from datetime import datetime, timedelta
 from typing import List, Optional
 
+import pystray
 import requests
-
 from fastapi import (
-    FastAPI,
-    HTTPException,
-    UploadFile,
-    File,
-    Query,
     Depends,
+    FastAPI,
+    File,
     Header,
+    HTTPException,
+    Query,
     Request,
+    UploadFile,
 )
-
-from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
-
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
+from PIL import Image, ImageDraw
 from pydantic import BaseModel
-
 from sqlalchemy import (
-    create_engine,
-    Column,
-    Integer,
-    String,
     Boolean,
+    Column,
     DateTime,
     ForeignKey,
+    Integer,
+    String,
+    create_engine,
 )
-
 from sqlalchemy.orm import (
-    declarative_base,
-    sessionmaker,
     Session,
+    declarative_base,
     relationship,
+    sessionmaker,
 )
-
-from PIL import Image, ImageDraw
-
-import pystray
-
 
 # =========================================================
 # App Directory Resolution
 # =========================================================
+
 
 # Works both as a script and a packaged executable.
 def _get_app_dir() -> str:
     if getattr(sys, "frozen", False):
         return os.path.dirname(sys.executable)
 
-    return os.path.dirname(
-        os.path.abspath(__file__)
-    )
+    return os.path.dirname(os.path.abspath(__file__))
 
 
 APP_DIR = _get_app_dir()
 
 
 # =========================================================
+# Upload Limits
+# =========================================================
+#
+# Default maximum upload size: 2 GB.
+#
+# Override with MY_CLOUD_MAX_UPLOAD_MB. If the variable is
+# absent or invalid, the default is used.
+
+DEFAULT_MAX_UPLOAD_MB = 2048
+
+
+def _max_upload_bytes() -> int:
+    """Resolve the upload size cap, falling back to the default."""
+
+    raw = os.getenv("MY_CLOUD_MAX_UPLOAD_MB")
+
+    if raw:
+        try:
+            value = int(str(raw).strip())
+            if value > 0:
+                return value * 1024 * 1024
+        except (TypeError, ValueError):
+            logger.warning("Invalid MY_CLOUD_MAX_UPLOAD_MB=%r; using default.", raw)
+
+    return DEFAULT_MAX_UPLOAD_MB * 1024 * 1024
+
+
+MAX_UPLOAD_BYTES = _max_upload_bytes()
+
+# Copy chunk size for bounded streaming.
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+# Windows device names that cannot be used as file or folder names.
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+}
+
+
+def _max_upload_bytes() -> int:
+    """Resolve the upload size cap, falling back to the default."""
+
+    raw = os.getenv("MY_CLOUD_MAX_UPLOAD_MB")
+
+    if raw:
+        try:
+            value = int(str(raw).strip())
+            if value > 0:
+                return value * 1024 * 1024
+        except (TypeError, ValueError):
+            logger.warning("Invalid MY_CLOUD_MAX_UPLOAD_MB=%r; using default.", raw)
+
+    return DEFAULT_MAX_UPLOAD_MB * 1024 * 1024
+
+
+MAX_UPLOAD_BYTES = _max_upload_bytes()
+
+# Copy chunk size for bounded streaming.
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+# Windows device names that cannot be used as file or folder names.
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+}
+
+
+def _is_reserved_windows_name(name: str) -> bool:
+    """
+    True when the name cannot exist on Windows.
+
+    Covers reserved device names (CON, PRN, ... LPT9), including the
+    common extension form (CON.txt), and names ending in a dot or a
+    space, which Windows silently strips.
+    """
+
+    if not name:
+        return True
+
+    if name.endswith(".") or name.endswith(" "):
+        return True
+
+    stem = name.split(".")[0].strip().upper()
+
+    return stem in _WINDOWS_RESERVED_NAMES
+
+
+# =========================================================
 # Logging Setup
 # =========================================================
 
-LOG_DIR = os.path.join(
-    APP_DIR,
-    "logs"
-)
+LOG_DIR = os.path.join(APP_DIR, "logs")
 
-os.makedirs(
-    LOG_DIR,
-    exist_ok=True
-)
+os.makedirs(LOG_DIR, exist_ok=True)
 
-LOG_FILE = os.path.join(
-    LOG_DIR,
-    "j_cloud_server.log"
-)
+LOG_FILE = os.path.join(LOG_DIR, "j_cloud_server.log")
 
 logger = logging.getLogger("j_cloud")
 
-logger.setLevel(
-    logging.INFO
-)
+logger.setLevel(logging.INFO)
 
 _console_handler = logging.StreamHandler()
 
 _console_handler.setFormatter(
-    logging.Formatter(
-        "%(asctime)s [%(levelname)s] %(message)s",
-        "%H:%M:%S"
-    )
+    logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S")
 )
 
 _file_handler = logging.handlers.RotatingFileHandler(
-    LOG_FILE,
-    maxBytes=5 * 1024 * 1024,
-    backupCount=3,
-    encoding="utf-8"
+    LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
 )
 
-_file_handler.setFormatter(
-    logging.Formatter(
-        "%(asctime)s [%(levelname)s] %(message)s"
-    )
-)
+_file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
 
-logger.addHandler(
-    _console_handler
-)
+logger.addHandler(_console_handler)
 
-logger.addHandler(
-    _file_handler
-)
+logger.addHandler(_file_handler)
 
 logger.propagate = False
 
@@ -135,40 +237,22 @@ logger.propagate = False
 # Pairing Code
 # =========================================================
 
-PAIRING_CODE_TTL = timedelta(
-    minutes=5
-)
+PAIRING_CODE_TTL = timedelta(minutes=5)
 
-_pairing_code = (
-    f"{secrets.randbelow(1_000_000):06d}"
-)
+_pairing_code = f"{secrets.randbelow(1_000_000):06d}"
 
-_pairing_code_expires_at = (
-    datetime.utcnow()
-    + PAIRING_CODE_TTL
-)
+_pairing_code_expires_at = datetime.utcnow() + PAIRING_CODE_TTL
 
 
 # =========================================================
 # Database Setup
 # =========================================================
 
-DATABASE_URL = (
-    f"sqlite:///{os.path.join(APP_DIR, 'j_cloud.db')}"
-)
+DATABASE_URL = f"sqlite:///{os.path.join(APP_DIR, 'j_cloud.db')}"
 
-engine = create_engine(
-    DATABASE_URL,
-    connect_args={
-        "check_same_thread": False
-    }
-)
+engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 
-SessionLocal = sessionmaker(
-    autocommit=False,
-    autoflush=False,
-    bind=engine
-)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 Base = declarative_base()
 
@@ -177,162 +261,351 @@ Base = declarative_base()
 # Database Models
 # =========================================================
 
+
+# =========================================================
+# Sandbox Root
+# =========================================================
+#
+# The single folder My Cloud is allowed to serve.
+#
+# Every path the phone can browse, download, upload,
+# rename, delete or create must resolve inside this
+# folder. "Allowed folders" are sub-scopes WITHIN it.
+#
+# Resolution order:
+#
+#   1. MY_CLOUD_ROOT environment variable (services /
+#      managed deployments).
+#   2. "sandbox_root.txt" next to the server, written by
+#      the local setup step.
+#   3. First run: C:\\Users\\<current Windows user>\\MyCloud
+#      is created and used as the safe default.
+#
+# The root is never chosen by, or changed from, the phone.
+
+SANDBOX_ROOT_FILENAME = "sandbox_root.txt"
+
+DEFAULT_ROOT_FOLDER_NAME = "MyCloud"
+
+
+def _normalise_root(path: str) -> str:
+    """Canonical form of a candidate sandbox root."""
+
+    expanded = os.path.expanduser(str(path).strip().strip('"').strip("'"))
+
+    return os.path.normcase(os.path.realpath(os.path.abspath(expanded)))
+
+
+def default_sandbox_root() -> str:
+    r"""The safe first-run default: <user home>\MyCloud.
+
+    Never the whole user profile.
+    """
+
+    return os.path.join(os.path.expanduser("~"), DEFAULT_ROOT_FOLDER_NAME)
+
+
+def _load_sandbox_root():
+    """Read the configured sandbox root, without creating anything."""
+
+    env_root = os.getenv("MY_CLOUD_ROOT")
+
+    if env_root and env_root.strip():
+        return _normalise_root(env_root)
+
+    stored = os.path.join(APP_DIR, SANDBOX_ROOT_FILENAME)
+
+    if os.path.exists(stored):
+
+        try:
+            with open(stored, "r", encoding="utf-8") as handle:
+                value = handle.read().strip()
+
+        except OSError as exc:
+
+            logger.error("Could not read sandbox root file: %s", exc)
+
+            return None
+
+        if value:
+            return _normalise_root(value)
+
+    return None
+
+
+def _persist_sandbox_root(normalised: str) -> None:
+    """Write the resolved root to disk and cache it in-process."""
+
+    global SANDBOX_ROOT
+
+    stored = os.path.join(APP_DIR, SANDBOX_ROOT_FILENAME)
+
+    with open(stored, "w", encoding="utf-8") as handle:
+        handle.write(normalised)
+
+    SANDBOX_ROOT = normalised
+
+
+def set_sandbox_root(path: str) -> str:
+    """Set and persist the sandbox root. Local owner action only.
+
+    Raises ValueError so callers can render a plain message.
+    Never reachable from an HTTP endpoint the phone can call.
+    """
+
+    if not path or not str(path).strip():
+        raise ValueError("A folder path is required.")
+
+    expanded = os.path.expanduser(str(path).strip().strip('"').strip("'"))
+
+    if not os.path.isdir(expanded):
+        raise ValueError("That folder does not exist on this laptop.")
+
+    normalised = _normalise_root(expanded)
+
+    _persist_sandbox_root(normalised)
+
+    logger.info("My Cloud folder set to: %s", normalised)
+
+    return normalised
+
+
+class CodedHTTPException(HTTPException):
+    """D05: an HTTPException with a stable, machine-readable code.
+
+    The reply keeps the same "detail" text the app already shows and
+    adds "code" beside it (and an X-JCloud-Error header, for HEAD
+    replies that carry no body). Codes are part of the contract with
+    the app: rename one only together with the app.
+    """
+
+    def __init__(self, status_code: int, code: str, detail=None, headers=None):
+        super().__init__(status_code=status_code, detail=detail, headers=headers)
+        self.code = code
+
+
+def ensure_sandbox_root() -> str:
+    r"""Return the root, creating the safe default on first run.
+
+    The default is <user home>\MyCloud - a dedicated folder,
+    never the profile itself. Local (owner-side) call only.
+    """
+
+    global SANDBOX_ROOT
+
+    if SANDBOX_ROOT and os.path.isdir(SANDBOX_ROOT):
+        return SANDBOX_ROOT
+
+    candidate = default_sandbox_root()
+
+    try:
+        os.makedirs(candidate, exist_ok=True)
+
+    except OSError as exc:
+
+        logger.error("Could not create the default My Cloud folder: %s", exc)
+
+        raise CodedHTTPException(
+            status_code=503,
+            code="folder_setup_failed",
+            detail=(
+                "My Cloud could not set up its folder on this laptop. "
+                "Choose a folder in My Cloud Server to continue."
+            ),
+        )
+
+    normalised = _normalise_root(candidate)
+
+    _persist_sandbox_root(normalised)
+
+    logger.info("Created default My Cloud folder: %s", normalised)
+
+    return normalised
+
+
+SANDBOX_ROOT = _load_sandbox_root()
+
+
+def require_sandbox_root() -> str:
+    """Return the configured root, or refuse the request.
+
+    Never creates anything. If no root is configured the
+    caller is told the server is not set up yet.
+    """
+
+    if not SANDBOX_ROOT:
+
+        raise CodedHTTPException(
+            status_code=503,
+            code="folder_not_set",
+            detail=(
+                "My Cloud is not set up yet. Open My Cloud Server "
+                "on your laptop and choose the folder you want to share."
+            ),
+        )
+
+    if not os.path.isdir(SANDBOX_ROOT):
+
+        raise CodedHTTPException(
+            status_code=503,
+            code="folder_missing",
+            detail=(
+                "The folder My Cloud shares is no longer on this laptop. Open "
+                "My Cloud Server and choose the folder again."
+            ),
+        )
+
+    return SANDBOX_ROOT
+
+
+def is_inside_sandbox(path: str) -> bool:
+    """True when the resolved path stays inside the sandbox root."""
+
+    if not SANDBOX_ROOT:
+        return False
+
+    resolved = _canonical_path(path)
+
+    root = _normalise_root(SANDBOX_ROOT)
+
+    return resolved == root or resolved.startswith(root + os.sep)
+
+
+# =========================================================
+# Logging Setup
+# =========================================================
+
+LOG_DIR = os.path.join(APP_DIR, "logs")
+
+os.makedirs(LOG_DIR, exist_ok=True)
+
+LOG_FILE = os.path.join(LOG_DIR, "j_cloud_server.log")
+
+logger = logging.getLogger("j_cloud")
+
+logger.setLevel(logging.INFO)
+
+# This logging setup appears twice in this file (owner decision
+# 3 Oct: keep the repeated section). Attach the handlers only if
+# the first copy has not, so each line is logged once and the log
+# file is opened by one handler only.
+if not logger.handlers:
+
+    _console_handler = logging.StreamHandler()
+
+    _console_handler.setFormatter(
+        logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S")
+    )
+
+    _file_handler = logging.handlers.RotatingFileHandler(
+        LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+    )
+
+    _file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+
+    logger.addHandler(_console_handler)
+
+    logger.addHandler(_file_handler)
+
+logger.propagate = False
+
+
+# =========================================================
+# Pairing Code
+# =========================================================
+
+PAIRING_CODE_TTL = timedelta(minutes=5)
+
+_pairing_code = f"{secrets.randbelow(1_000_000):06d}"
+
+_pairing_code_expires_at = datetime.utcnow() + PAIRING_CODE_TTL
+
+
+# =========================================================
+# Database Setup
+# =========================================================
+
+DATABASE_URL = f"sqlite:///{os.path.join(APP_DIR, 'j_cloud.db')}"
+
+engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+Base = declarative_base()
+
+
+# =========================================================
+# Database Models
+# =========================================================
+
+
 class UserModel(Base):
     __tablename__ = "users"
 
-    id = Column(
-        Integer,
-        primary_key=True,
-        index=True
-    )
+    id = Column(Integer, primary_key=True, index=True)
 
-    username = Column(
-        String,
-        unique=True,
-        index=True,
-        nullable=False
-    )
+    username = Column(String, unique=True, index=True, nullable=False)
 
-    password_hash = Column(
-        String,
-        nullable=False
-    )
+    password_hash = Column(String, nullable=False)
 
-    password_salt = Column(
-        String,
-        nullable=False
-    )
+    password_salt = Column(String, nullable=False)
 
-    created_at = Column(
-        DateTime,
-        default=datetime.utcnow
-    )
+    created_at = Column(DateTime, default=datetime.utcnow)
 
-    devices = relationship(
-        "DeviceModel",
-        back_populates="owner"
-    )
+    devices = relationship("DeviceModel", back_populates="owner")
 
-    sessions = relationship(
-        "SessionModel",
-        back_populates="user"
-    )
+    sessions = relationship("SessionModel", back_populates="user")
 
 
 class DeviceModel(Base):
     __tablename__ = "devices"
 
-    id = Column(
-        Integer,
-        primary_key=True,
-        index=True
-    )
+    id = Column(Integer, primary_key=True, index=True)
 
-    device_name = Column(
-        String,
-        nullable=False
-    )
+    device_name = Column(String, nullable=False)
 
-    device_token = Column(
-        String,
-        unique=True,
-        index=True,
-        nullable=False
-    )
+    device_token = Column(String, unique=True, index=True, nullable=False)
 
-    is_active = Column(
-        Boolean,
-        default=True
-    )
+    is_active = Column(Boolean, default=True)
 
-    created_at = Column(
-        DateTime,
-        default=datetime.utcnow
-    )
+    created_at = Column(DateTime, default=datetime.utcnow)
 
-    user_id = Column(
-        Integer,
-        ForeignKey("users.id")
-    )
+    user_id = Column(Integer, ForeignKey("users.id"))
 
-    owner = relationship(
-        "UserModel",
-        back_populates="devices"
-    )
+    owner = relationship("UserModel", back_populates="devices")
 
 
 class SessionModel(Base):
     __tablename__ = "sessions"
 
-    id = Column(
-        Integer,
-        primary_key=True,
-        index=True
-    )
+    id = Column(Integer, primary_key=True, index=True)
 
-    token = Column(
-        String,
-        unique=True,
-        index=True,
-        nullable=False
-    )
+    token = Column(String, unique=True, index=True, nullable=False)
 
-    user_id = Column(
-        Integer,
-        ForeignKey("users.id")
-    )
+    user_id = Column(Integer, ForeignKey("users.id"))
 
-    device_id = Column(
-        Integer,
-        ForeignKey("devices.id"),
-        nullable=True
-    )
+    device_id = Column(Integer, ForeignKey("devices.id"), nullable=True)
 
-    created_at = Column(
-        DateTime,
-        default=datetime.utcnow
-    )
+    created_at = Column(DateTime, default=datetime.utcnow)
 
-    expires_at = Column(
-        DateTime,
-        nullable=False
-    )
+    expires_at = Column(DateTime, nullable=False)
 
-    user = relationship(
-        "UserModel",
-        back_populates="sessions"
-    )
+    user = relationship("UserModel", back_populates="sessions")
 
 
 class AllowedFolderModel(Base):
     __tablename__ = "allowed_folders"
 
-    id = Column(
-        Integer,
-        primary_key=True,
-        index=True
-    )
+    id = Column(Integer, primary_key=True, index=True)
 
-    folder_alias = Column(
-        String,
-        nullable=False
-    )
+    folder_alias = Column(String, nullable=False)
 
-    absolute_path = Column(
-        String,
-        unique=True,
-        nullable=False
-    )
+    absolute_path = Column(String, unique=True, nullable=False)
 
-    is_active = Column(
-        Boolean,
-        default=True
-    )
+    is_active = Column(Boolean, default=True)
 
 
-Base.metadata.create_all(
-    bind=engine
-)
+Base.metadata.create_all(bind=engine)
 
 
 def get_db():
@@ -355,8 +628,20 @@ app = FastAPI(
         "Local self-hosted server with database "
         "management for personal cloud storage"
     ),
-    version="0.7.0"
+    version="0.7.0",
 )
+
+
+@app.exception_handler(CodedHTTPException)
+async def coded_http_exception_handler(request: Request, exc: CodedHTTPException):
+    headers = dict(exc.headers or {})
+    headers["X-JCloud-Error"] = exc.code
+
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail, "code": exc.code},
+        headers=headers,
+    )
 
 app.add_middleware(
     CORSMiddleware,
@@ -371,16 +656,12 @@ app.add_middleware(
 # Local IP
 # =========================================================
 
+
 def get_local_ip() -> str:
     try:
-        s = socket.socket(
-            socket.AF_INET,
-            socket.SOCK_DGRAM
-        )
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
-        s.connect(
-            ("8.8.8.8", 80)
-        )
+        s.connect(("8.8.8.8", 80))
 
         ip = s.getsockname()[0]
 
@@ -396,16 +677,11 @@ def get_local_ip() -> str:
 # Password Hashing
 # =========================================================
 
-def _hash_password(
-    password: str,
-    salt: str
-) -> str:
+
+def _hash_password(password: str, salt: str) -> str:
 
     return hashlib.pbkdf2_hmac(
-        "sha256",
-        password.encode("utf-8"),
-        salt.encode("utf-8"),
-        200_000
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), 200_000
     ).hex()
 
 
@@ -413,34 +689,36 @@ def _make_salt() -> str:
     return secrets.token_hex(16)
 
 
-def verify_password(
-    password: str,
-    salt: str,
-    expected_hash: str
-) -> bool:
+def verify_password(password: str, salt: str, expected_hash: str) -> bool:
 
-    return secrets.compare_digest(
-        _hash_password(
-            password,
-            salt
-        ),
-        expected_hash
-    )
+    return secrets.compare_digest(_hash_password(password, salt), expected_hash)
 
 
 # =========================================================
 # Pairing Code Management
 # =========================================================
 
-PAIRING_MAX_ATTEMPTS = 5
+# S4: wrong codes are limited per source (phone address, or the
+# real client address for tunnel requests), so one guesser can no
+# longer lock everyone out. Separately, every wrong code counts
+# against the CURRENT code: after PAIRING_CODE_MAX_WRONG wrong
+# codes in total the laptop makes a new code, so guessers spread
+# over many addresses still get only a few tries per code.
 
-PAIRING_LOCKOUT_DURATION = timedelta(
-    minutes=2
-)
+PAIRING_MAX_ATTEMPTS = 5  # per source, before that source is locked
 
-_pairing_failed_attempts = 0
+PAIRING_LOCKOUT_DURATION = timedelta(minutes=2)
 
-_pairing_locked_until = None
+PAIRING_CODE_MAX_WRONG = 5  # all sources together, per code
+
+PAIRING_SOURCE_IDLE_RESET = timedelta(minutes=15)
+
+PAIRING_MAX_TRACKED_SOURCES = 1024
+
+# source -> {"fails": int, "last_fail": datetime, "locked_until": datetime | None}
+_pairing_sources = {}
+
+_pairing_code_wrong = 0
 
 _pairing_security_lock = threading.Lock()
 
@@ -453,71 +731,104 @@ def get_pairing_code():
 
     if now >= _pairing_code_expires_at:
 
-        _pairing_code = (
-            f"{secrets.randbelow(1_000_000):06d}"
-        )
+        _pairing_code = f"{secrets.randbelow(1_000_000):06d}"
 
-        _pairing_code_expires_at = (
-            now + PAIRING_CODE_TTL
-        )
+        _pairing_code_expires_at = now + PAIRING_CODE_TTL
 
     return _pairing_code
 
 
-def check_pairing_attempt(
-    pairing_code: str
-):
-    global _pairing_failed_attempts
-    global _pairing_locked_until
+def _rotate_pairing_code(now) -> None:
+    """Make a new pairing code immediately. Caller holds the lock."""
+
+    global _pairing_code
+    global _pairing_code_expires_at
+    global _pairing_code_wrong
+
+    _pairing_code = f"{secrets.randbelow(1_000_000):06d}"
+
+    _pairing_code_expires_at = now + PAIRING_CODE_TTL
+
+    _pairing_code_wrong = 0
+
+
+def pairing_source(request: Request) -> str:
+    """Who is trying to pair, for per-source limits.
+
+    Tunnel requests reach us from cloudflared on loopback, so the
+    real client is CF-Connecting-IP (set by Cloudflare, which a
+    tunnel client cannot override). A LAN client's own address is
+    used as-is; its headers are ignored.
+    """
+
+    peer = getattr(request.client, "host", None) or "unknown"
+
+    try:
+        address = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer[:64]
+
+    if address.is_loopback:
+        forwarded = (request.headers.get("cf-connecting-ip") or "").strip()
+
+        if forwarded:
+            return "tunnel:" + forwarded[:64]
+
+    return peer
+
+
+def _prune_pairing_sources(now) -> None:
+    """Forget idle, unlocked sources and cap memory. Caller holds the lock."""
+
+    for key in list(_pairing_sources):
+        entry = _pairing_sources[key]
+        locked = entry["locked_until"] is not None and now < entry["locked_until"]
+
+        if not locked and now - entry["last_fail"] >= PAIRING_SOURCE_IDLE_RESET:
+            del _pairing_sources[key]
+
+    if len(_pairing_sources) > PAIRING_MAX_TRACKED_SOURCES:
+        oldest = sorted(_pairing_sources, key=lambda k: _pairing_sources[k]["last_fail"])
+
+        for key in oldest[: len(_pairing_sources) - PAIRING_MAX_TRACKED_SOURCES]:
+            del _pairing_sources[key]
+
+
+def check_pairing_attempt(pairing_code: str, source: str = "unknown"):
+    global _pairing_code_wrong
 
     with _pairing_security_lock:
 
         now = datetime.utcnow()
 
+        _prune_pairing_sources(now)
+
+        entry = _pairing_sources.get(source)
+
         # -------------------------------------------------
-        # Check active lockout
+        # This source is locked
         # -------------------------------------------------
 
-        if (
-            _pairing_locked_until is not None
-            and now < _pairing_locked_until
-        ):
+        if entry is not None and entry["locked_until"] is not None:
 
-            remaining_seconds = max(
-                1,
-                int(
-                    (
-                        _pairing_locked_until
-                        - now
-                    ).total_seconds()
+            if now < entry["locked_until"]:
+
+                remaining_seconds = max(
+                    1, int((entry["locked_until"] - now).total_seconds())
                 )
-            )
 
-            raise HTTPException(
-                status_code=429,
-                detail=(
-                    "Too many failed pairing attempts. "
-                    f"Try again in about "
-                    f"{remaining_seconds} seconds."
+                raise CodedHTTPException(
+                    status_code=429,
+                    code="pairing_locked",
+                    detail=(
+                        "Too many wrong pairing codes from this phone. "
+                        f"Try again in about {remaining_seconds} seconds."
+                    ),
                 )
-            )
 
-        # -------------------------------------------------
-        # Reset expired lockout
-        # -------------------------------------------------
-
-        if (
-            _pairing_locked_until is not None
-            and now >= _pairing_locked_until
-        ):
-
-            _pairing_failed_attempts = 0
-
-            _pairing_locked_until = None
-
-        # -------------------------------------------------
-        # Get current pairing code
-        # -------------------------------------------------
+            # Lock expired: start fresh.
+            del _pairing_sources[source]
+            entry = None
 
         current_code = get_pairing_code()
 
@@ -525,78 +836,92 @@ def check_pairing_attempt(
         # Correct code
         # -------------------------------------------------
 
-        if secrets.compare_digest(
-            pairing_code,
-            current_code
-        ):
+        if secrets.compare_digest(pairing_code, current_code):
 
-            _pairing_failed_attempts = 0
+            _pairing_sources.pop(source, None)
 
-            logger.info(
-                "Valid pairing code submitted."
-            )
+            logger.info("Valid pairing code submitted.")
 
             return
 
         # -------------------------------------------------
-        # Wrong code
+        # Wrong code: count it for this source and this code
         # -------------------------------------------------
 
-        _pairing_failed_attempts += 1
+        if entry is None:
+            entry = {"fails": 0, "last_fail": now, "locked_until": None}
+            _pairing_sources[source] = entry
+
+        entry["fails"] += 1
+        entry["last_fail"] = now
+
+        _pairing_code_wrong += 1
 
         logger.warning(
-            "Failed pairing-code attempt (%s/%s).",
-            _pairing_failed_attempts,
-            PAIRING_MAX_ATTEMPTS
+            "Failed pairing-code attempt (source %s/%s, code %s/%s).",
+            entry["fails"],
+            PAIRING_MAX_ATTEMPTS,
+            _pairing_code_wrong,
+            PAIRING_CODE_MAX_WRONG,
         )
 
-        # -------------------------------------------------
-        # Lock after too many failures
-        # -------------------------------------------------
+        source_locked = entry["fails"] >= PAIRING_MAX_ATTEMPTS
 
-        if (
-            _pairing_failed_attempts
-            >= PAIRING_MAX_ATTEMPTS
-        ):
+        if source_locked:
+            entry["locked_until"] = now + PAIRING_LOCKOUT_DURATION
+            entry["fails"] = 0
 
-            _pairing_locked_until = (
-                now
-                + PAIRING_LOCKOUT_DURATION
-            )
+            logger.warning("Pairing locked for one source for 2 minutes.")
 
-            _pairing_failed_attempts = 0
+        code_changed = _pairing_code_wrong >= PAIRING_CODE_MAX_WRONG
+
+        if code_changed:
+            _rotate_pairing_code(now)
 
             logger.warning(
-                "Pairing temporarily locked after "
-                "too many failed attempts."
+                "Pairing code changed after %s wrong attempts.",
+                PAIRING_CODE_MAX_WRONG,
             )
 
-            raise HTTPException(
+        if source_locked:
+            raise CodedHTTPException(
                 status_code=429,
+                code="pairing_locked",
                 detail=(
-                    "Too many failed pairing attempts. "
-                    "Pairing is temporarily locked "
-                    "for 2 minutes."
-                )
+                    "Too many wrong pairing codes from this phone. "
+                    "Pairing is locked on this phone for 2 minutes."
+                    + (
+                        " The laptop has also made a new code."
+                        if code_changed
+                        else ""
+                    )
+                ),
             )
 
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid pairing code"
-        )
+        if code_changed:
+            raise CodedHTTPException(
+                status_code=429,
+                code="pairing_code_changed",
+                detail=(
+                    "Too many wrong pairing codes. The laptop has made a "
+                    "new code: open Show pairing code in My Cloud Server "
+                    "on the laptop and enter the new one."
+                ),
+            )
 
+        raise HTTPException(status_code=400, detail="Invalid pairing code")
 
 # =========================================================
 # Device Pairing
 # =========================================================
 
+
 def try_pair_device(
     db: Session,
     user: UserModel,
     device_name: Optional[str],
-    device_token: Optional[str]
+    device_token: Optional[str],
 ) -> Optional[DeviceModel]:
-
     """
     Binds a device token to a user.
 
@@ -608,12 +933,7 @@ def try_pair_device(
         return None
 
     existing = (
-        db.query(DeviceModel)
-        .filter(
-            DeviceModel.device_token
-            == device_token
-        )
-        .first()
+        db.query(DeviceModel).filter(DeviceModel.device_token == device_token).first()
     )
 
     # -----------------------------------------------------
@@ -623,28 +943,21 @@ def try_pair_device(
     if existing is None:
 
         new_device = DeviceModel(
-            device_name=(
-                device_name
-                or "Unnamed device"
-            ),
+            device_name=(device_name or "Unnamed device"),
             device_token=device_token,
             user_id=user.id,
         )
 
-        db.add(
-            new_device
-        )
+        db.add(new_device)
 
         db.commit()
 
-        db.refresh(
-            new_device
-        )
+        db.refresh(new_device)
 
         logger.info(
             "New device paired: '%s' for user '%s'",
             new_device.device_name,
-            user.username
+            user.username,
         )
 
         return new_device
@@ -656,48 +969,46 @@ def try_pair_device(
     if existing.user_id != user.id:
 
         logger.warning(
-            "Device token reuse across accounts blocked "
-            "(device_id=%s).",
-            existing.id
+            "Device token reuse across accounts blocked " "(device_id=%s).", existing.id
         )
 
         raise HTTPException(
             status_code=403,
-            detail=(
-                "This device is already paired "
-                "to a different account."
-            )
+            detail=("This device is already paired " "to a different account."),
         )
 
     # -----------------------------------------------------
     # Device was revoked
     # -----------------------------------------------------
 
+    # -----------------------------------------------------
+    # Previously revoked locally
+    # -----------------------------------------------------
+
     if not existing.is_active:
 
-        logger.warning(
-            "Login blocked for revoked device_id=%s, "
-            "user='%s'",
+        logger.info(
+            "Reactivating previously revoked local "
+            "device_id=%s for user='%s' after "
+            "successful online verification.",
             existing.id,
-            user.username
+            user.username,
         )
 
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "This device has been removed "
-                "and can no longer sign in."
-            )
-        )
+        existing.is_active = True
+
+        existing.device_name = device_name or existing.device_name or "Unnamed device"
+
+        db.commit()
+        db.refresh(existing)
+
+        return existing
 
     # -----------------------------------------------------
     # Update device name if necessary
     # -----------------------------------------------------
 
-    if (
-        device_name
-        and existing.device_name != device_name
-    ):
+    if device_name and existing.device_name != device_name:
 
         existing.device_name = device_name
 
@@ -710,16 +1021,10 @@ def try_pair_device(
 # Session Tokens
 # =========================================================
 
-SESSION_LIFETIME = timedelta(
-    days=30
-)
+SESSION_LIFETIME = timedelta(days=30)
 
 
-def issue_session(
-    db: Session,
-    user_id: int,
-    device_id: Optional[int] = None
-) -> str:
+def issue_session(db: Session, user_id: int, device_id: Optional[int] = None) -> str:
 
     token = secrets.token_urlsafe(32)
 
@@ -727,15 +1032,10 @@ def issue_session(
         token=token,
         user_id=user_id,
         device_id=device_id,
-        expires_at=(
-            datetime.utcnow()
-            + SESSION_LIFETIME
-        ),
+        expires_at=(datetime.utcnow() + SESSION_LIFETIME),
     )
 
-    db.add(
-        session
-    )
+    db.add(session)
 
     db.commit()
 
@@ -743,154 +1043,382 @@ def issue_session(
 
 
 def require_auth(
-    authorization: Optional[str] = Header(None),
-    db: Session = Depends(get_db)
+    authorization: Optional[str] = Header(None), db: Session = Depends(get_db)
 ) -> UserModel:
 
-    if (
-        not authorization
-        or not authorization.startswith("Bearer ")
-    ):
+    # -----------------------------------------------------
+    # Local session authentication
+    # -----------------------------------------------------
+
+    if not authorization or not authorization.startswith("Bearer "):
 
         raise HTTPException(
-            status_code=401,
-            detail=(
-                "Missing or malformed "
-                "Authorization header."
-            )
+            status_code=401, detail=("Missing or malformed " "Authorization header.")
         )
 
-    token = (
-        authorization
-        .removeprefix("Bearer ")
-        .strip()
-    )
+    token = authorization.removeprefix("Bearer ").strip()
 
-    session = (
-        db.query(SessionModel)
-        .filter(
-            SessionModel.token == token
-        )
-        .first()
-    )
+    session = db.query(SessionModel).filter(SessionModel.token == token).first()
 
     if not session:
 
-        logger.warning(
-            "Rejected request with "
-            "invalid/unknown token."
-        )
+        logger.warning("Rejected request with " "invalid/unknown token.")
 
         raise HTTPException(
-            status_code=401,
-            detail=(
-                "Invalid or expired "
-                "session token."
-            )
+            status_code=401, detail=("Invalid or expired " "session token.")
         )
 
     # -----------------------------------------------------
     # Session expiration
     # -----------------------------------------------------
 
-    if (
-        session.expires_at
-        < datetime.utcnow()
-    ):
+    if session.expires_at < datetime.utcnow():
 
-        db.delete(
-            session
-        )
-
+        db.delete(session)
         db.commit()
 
-        logger.info(
-            "Session expired for user_id=%s",
-            session.user_id
-        )
+        logger.info("Session expired for user_id=%s", session.user_id)
 
         raise HTTPException(
-            status_code=401,
-            detail=(
-                "Session expired. "
-                "Please log in again."
-            )
+            status_code=401, detail=("Session expired. " "Please log in again.")
         )
 
     # -----------------------------------------------------
-    # Device revocation check
+    # Device authentication + online revocation check
     # -----------------------------------------------------
 
     if session.device_id is not None:
 
         device = (
-            db.query(DeviceModel)
-            .filter(
-                DeviceModel.id
-                == session.device_id
-            )
-            .first()
+            db.query(DeviceModel).filter(DeviceModel.id == session.device_id).first()
         )
 
-        if (
-            device is None
-            or not device.is_active
-        ):
+        # Local device must exist and be active.
+        if device is None or not device.is_active:
 
             logger.warning(
-                "Rejected session for revoked "
-                "or missing device_id=%s",
-                session.device_id
+                "Rejected session for revoked " "or missing device_id=%s",
+                session.device_id,
             )
 
-            db.delete(
-                session
-            )
-
+            db.delete(session)
             db.commit()
 
             raise HTTPException(
                 status_code=401,
                 detail=(
-                    "This device has been revoked. "
-                    "Please pair the laptop again."
+                    "This device has been revoked. " "Please pair the laptop again."
+                ),
+            )
+
+        # -------------------------------------------------
+        # Check device status with Online Backend
+        # -------------------------------------------------
+
+        device_id = device.device_token
+
+        if not _online_user_token:
+
+            logger.warning(
+                "Cannot verify online device status: " "no online access token."
+            )
+
+            raise CodedHTTPException(
+                status_code=503,
+                code="laptop_signin_missing",
+                detail=(
+                    "This laptop isn't signed in to your My Cloud account. Pair "
+                    "it again from the app."
+                ),
+            )
+
+        try:
+
+            status_response = requests.get(
+                f"{ONLINE_BACKEND_URL}/api/v1/devices/" f"{device_id}/status",
+                headers={"Authorization": f"Bearer {_online_user_token}"},
+                timeout=10,
+            )
+
+            # -------------------------------------------------
+            # Access token expired → refresh and retry
+            # -------------------------------------------------
+
+            if status_response.status_code == 401:
+
+                logger.info(
+                    "Online access token expired while "
+                    "checking device status. Refreshing..."
                 )
+
+                if not refresh_online_access_token():
+
+                    logger.warning(
+                        "Unable to refresh online access "
+                        "token while checking device status."
+                    )
+
+                    raise CodedHTTPException(
+                        status_code=503,
+                        code="laptop_signin_renew_failed",
+                        detail=(
+                            "This laptop couldn't renew its sign-in to your My Cloud "
+                            "account. Check the laptop's internet connection. If this "
+                            "keeps happening, pair the laptop again."
+                        ),
+                    )
+
+                status_response = requests.get(
+                    f"{ONLINE_BACKEND_URL}/api/v1/devices/" f"{device_id}/status",
+                    headers={"Authorization": f"Bearer {_online_user_token}"},
+                    timeout=10,
+                )
+
+            # -------------------------------------------------
+            # Online backend must successfully verify device
+            # -------------------------------------------------
+
+            if status_response.status_code != 200:
+
+                logger.warning(
+                    "Online device status check failed: " "%s - %s",
+                    status_response.status_code,
+                    status_response.text,
+                )
+
+                raise CodedHTTPException(
+                    status_code=503,
+                    code="online_error",
+                    detail=(
+                        "My Cloud online couldn't confirm this phone right now. Try "
+                        "again in a moment."
+                    ),
+                )
+
+            online_device = status_response.json()
+
+            online_status = online_device.get("status")
+
+            # -------------------------------------------------
+            # Device has been revoked online
+            # -------------------------------------------------
+
+            if online_status != "active":
+
+                # ---------------------------------------------
+                # Explicit non-active verdict: drop any cached
+                # ACTIVE for this device so a later outage can
+                # never resurrect it.
+                # ---------------------------------------------
+
+                _clear_device_status(device_id)
+
+                logger.warning(
+                    "ONLINE DEVICE REVOCATION DETECTED: " "device_id=%s status=%s",
+                    device_id,
+                    online_status,
+                )
+
+                # Disable the local device.
+                device.is_active = False
+
+                # Delete all local sessions for this device.
+                db.query(SessionModel).filter(
+                    SessionModel.device_id == device.id
+                ).delete(synchronize_session=False)
+
+                db.commit()
+
+                raise HTTPException(
+                    status_code=401,
+                    detail=(
+                        "This device has been revoked. " "Please pair the laptop again."
+                    ),
+                )
+
+            # ---------------------------------------------
+            # Explicit ACTIVE: remember it so a subsequent
+            # transient outage can be bridged for LAN access.
+            # ---------------------------------------------
+
+            if online_status == "active":
+
+                _cache_device_status(device_id, online_status)
+
+        except requests.RequestException as e:
+
+            logger.warning(
+                "Could not reach Online Control Backend "
+                "while verifying device status: %s",
+                e,
+            )
+
+            # ---------------------------------------------
+            # Network failure only.
+            #
+            # A remote request never receives grace: it must be
+            # verified against the online backend every time.
+            #
+            # A local request may continue while a fresh cached
+            # ACTIVE verdict exists for THIS device.
+            # ---------------------------------------------
+
+            if (
+                not is_remote_cloudflare_request(request)
+                and _cached_device_status(device_id) == "active"
+            ):
+
+                logger.info(
+                    "Online backend unreachable; allowing LAN access "
+                    "on cached device status for device_id=%s.",
+                    device_id,
+                )
+
+                user = (
+                    db.query(UserModel).filter(UserModel.id == session.user_id).first()
+                )
+
+                if user:
+
+                    return user
+
+            # Fail closed.
+            raise CodedHTTPException(
+                status_code=503,
+                code="online_unreachable",
+                detail=(
+                    "The laptop couldn't reach My Cloud online to confirm this "
+                    "phone. Check the laptop's internet connection and try again."
+                ),
             )
 
     # -----------------------------------------------------
     # Find session user
     # -----------------------------------------------------
 
-    user = (
-        db.query(UserModel)
-        .filter(
-            UserModel.id
-            == session.user_id
-        )
-        .first()
-    )
+    user = db.query(UserModel).filter(UserModel.id == session.user_id).first()
 
     if not user:
+
+        db.delete(session)
+        db.commit()
+
+        raise HTTPException(status_code=401, detail=("Session user no longer exists."))
+
+    # -----------------------------------------------------
+    # Single-account enforcement.
+    #
+    # This laptop serves ONE paired online account at a time.
+    # A session belonging to a superseded account must not run
+    # under the currently paired account's online token, or one
+    # user's files and daily quota would be evaluated and metered
+    # against another's account.
+    #
+    # The active pairing is recorded at pair time. When it exists
+    # and disagrees with this session, refuse the request and drop
+    # the stale session so the phone is prompted to pair again.
+    #
+    # If no pairing state exists (older installs, or a failed
+    # write at pair time), we do NOT block: we fall back to the
+    # previous behaviour rather than locking the user out.
+    # -----------------------------------------------------
+
+    active_paired_user_id = load_active_pairing()
+
+    if active_paired_user_id is not None and active_paired_user_id != user.id:
+
+        logger.warning(
+            "Rejected session for superseded account: "
+            "session user_id=%s, active paired user_id=%s.",
+            user.id,
+            active_paired_user_id,
+        )
+
+        db.delete(session)
+        db.commit()
 
         raise HTTPException(
             status_code=401,
             detail=(
-                "Session user no longer exists."
-            )
+                "This laptop is now paired to a different account. "
+                "Please pair again."
+            ),
         )
 
     return user
 
+
 def is_remote_cloudflare_request(request: Request) -> bool:
     """
-    Returns True when the request appears to have come
-    through the Cloudflare Quick Tunnel.
+    Decide whether a request should be treated as REMOTE access.
+
+    The socket peer is the authoritative signal; Cloudflare
+    headers are only consulted for loopback traffic, because
+    cloudflared forwards genuine Quick Tunnel requests to this
+    process over loopback.
+
+        loopback peer  -> remote ONLY with a Cloudflare header
+        private peer   -> local, headers ignored entirely
+        anything else  -> remote (directly reachable client)
+
+    A LAN client can therefore never promote itself to remote by
+    injecting CF-Ray or CF-Connecting-IP: private peers are
+    classified before the headers are even read.
+
+    The peer is resolved with the standard-library ipaddress
+    module so IPv4 and IPv6 are handled uniformly.
+
+    If the peer cannot be determined or parsed, the request is
+    treated as REMOTE. Failing closed here means an unreadable
+    peer keeps the Premium requirement in place rather than
+    silently granting local access.
     """
 
-    return bool(
+    peer = getattr(request.client, "host", None)
+
+    if not peer:
+        return True
+
+    try:
+        address = ipaddress.ip_address(peer)
+
+    except ValueError:
+        # Not a parseable address. Fail closed.
+        return True
+
+    # -----------------------------------------------------
+    # Case-insensitive header lookup: HTTP header names are
+    # case-insensitive, and a client may send any casing.
+    # -----------------------------------------------------
+
+    has_cloudflare_header = bool(
         request.headers.get("CF-Ray")
         or request.headers.get("CF-Connecting-IP")
+        or request.headers.get("cf-ray")
+        or request.headers.get("cf-connecting-ip")
     )
+
+    # -----------------------------------------------------
+    # Loopback: the cloudflared forwarding path.
+    # -----------------------------------------------------
+
+    if address.is_loopback:
+        return has_cloudflare_header
+
+    # -----------------------------------------------------
+    # Private / LAN range: always local, whatever headers
+    # the client supplied.
+    # -----------------------------------------------------
+
+    if address.is_private:
+        return False
+
+    # -----------------------------------------------------
+    # Anything else is a directly reachable client.
+    # -----------------------------------------------------
+
+    return True
+
 
 # =========================================================
 # Cloudflare Quick Tunnel Manager
@@ -898,66 +1426,664 @@ def is_remote_cloudflare_request(request: Request) -> bool:
 
 CLOUDFLARED_BINARY = "cloudflared"
 
+# Set when cloudflared is absent, so the tray can say WHY remote
+# access is unavailable rather than showing a vague status.
+_cloudflared_missing = False
+
 _tunnel_process: subprocess.Popen | None = None
 
 _tunnel_url: str | None = None
+
+# ---------------------------------------------------------
+# Device-status grace cache (M4-A3).
+#
+# In-memory only: it bridges a transient online-backend outage
+# for LAN access. It is deliberately NOT persisted, so a process
+# restart starts with no grace at all and fails closed until the
+# backend can be reached once.
+#
+# Keyed by device_token. A device's successful verification must
+# never authorize a different device.
+#
+# Only successful "active" verdicts are stored. No tokens, no
+# user records, no subscription data.
+# ---------------------------------------------------------
+
+DEVICE_STATUS_GRACE_SECONDS = 120
+
+_device_status_cache = {}
+
+_device_status_cache_lock = threading.Lock()
+
+
+def _cache_device_status(device_token: str, status: str) -> None:
+    """Record a successful ACTIVE verdict for this device."""
+
+    if status != "active":
+        return
+
+    with _device_status_cache_lock:
+        _device_status_cache[device_token] = {
+            "status": "active",
+            "checked_at": time.time(),
+        }
+
+
+def _cached_device_status(device_token: str):
+    """
+    Return "active" while a fresh cached verdict exists, else None.
+
+    An entry older than DEVICE_STATUS_GRACE_SECONDS is treated as
+    absent and dropped.
+    """
+
+    with _device_status_cache_lock:
+
+        entry = _device_status_cache.get(device_token)
+
+        if not entry:
+            return None
+
+        if time.time() - entry["checked_at"] >= DEVICE_STATUS_GRACE_SECONDS:
+
+            _device_status_cache.pop(device_token, None)
+
+            return None
+
+        return "active" if entry["status"] == "active" else None
+
+
+def _clear_device_status(device_token: str) -> None:
+    """Drop any cached verdict for this device."""
+
+    with _device_status_cache_lock:
+        _device_status_cache.pop(device_token, None)
+
+
 _online_user_token: str | None = None
+_online_refresh_token: str | None = None
+
+# D54: why the most recent online registration failed, as
+# (kind, detail). kind is one of: limit, removed, auth,
+# unreachable, other. None after a successful registration.
+_last_registration_failure: tuple[str, str] | None = None
+# P2/P3: why the last laptop token refresh failed: (status, retry_after).
+# status 0 means the online backend could not be reached.
+_last_refresh_failure: tuple[int, int] | None = None
+
+# ---------------------------------------------------------
+# Reactivation state.
+#
+# True when the Online Backend has told us this laptop was
+# removed from the account and must be explicitly reactivated
+# before it can register again (the backend answers normal
+# registration with 409 in that case). The Flutter app reads
+# this from GET /api/v1/system/info and offers the reactivate
+# action, which calls POST /api/v1/system/reactivate below.
+# ---------------------------------------------------------
+
+_reactivation_required: bool = False
+
+
+def set_reactivation_required(value: bool) -> None:
+    global _reactivation_required
+
+    _reactivation_required = bool(value)
+
+
+def is_reactivation_required() -> bool:
+    return _reactivation_required
+
+
+# ---------------------------------------------------------
+# State files.
+#
+# Resolved from APP_DIR so they follow the same rule as the
+# database and the log directory. In script mode APP_DIR is
+# __file__'s directory, so behaviour is unchanged; under a
+# packaged executable APP_DIR resolves beside the .exe and
+# these no longer land in the temporary bundle directory.
+# ---------------------------------------------------------
 
 ONLINE_TOKEN_FILE = os.path.join(
-    os.path.dirname(__file__),
-    ".online_user_token"
+    APP_DIR,
+    ".online_user_token",
 )
+
+REFRESH_TOKEN_FILE = os.path.join(
+    APP_DIR,
+    ".online_refresh_token",
+)
+
+DEVICE_ID_FILE = os.path.join(
+    APP_DIR,
+    ".device_id",
+)
+
+# ---------------------------------------------------------
+# Pairing state.
+#
+# Records WHICH local user the laptop is currently paired to.
+# This laptop serves ONE online account at a time; when a
+# different account pairs, the previous account's sessions are
+# invalidated and this file is rewritten. It lets require_auth
+# refuse a stale session belonging to a superseded account,
+# closing the cross-account metering defect WITHOUT any change
+# to the database schema.
+#
+# Stored beside the token/device files, following the identical
+# frozen-aware APP_DIR rule (Batch 4A).
+# ---------------------------------------------------------
+
+PAIRING_STATE_FILE = os.path.join(
+    APP_DIR,
+    ".pairing_state",
+)
+
+
+def save_active_pairing(local_user_id: int, online_user_id: int | None = None):
+    """Persist which local user the laptop is paired to, and the online
+    account id that local user corresponds to.
+
+    The on-disk record is JSON: {"local_user_id": N, "online_user_id": M}.
+    The online id lets get_or_create_local_user link an online account to
+    its local user by a STABLE identifier instead of by username (which is
+    not unique online), closing the identity-collision defect with no
+    change to the database schema.
+
+    A bare legacy value (a lone integer) is still read by
+    load_active_pairing() for backward compatibility.
+    """
+    try:
+        payload = {"local_user_id": int(local_user_id)}
+
+        if online_user_id is not None:
+            payload["online_user_id"] = int(online_user_id)
+
+        _write_secret(PAIRING_STATE_FILE, json.dumps(payload))
+
+        logger.info(
+            "Active pairing saved: local user_id=%s, online id=%s.",
+            payload["local_user_id"],
+            payload.get("online_user_id"),
+        )
+
+    except Exception as e:
+        logger.error("Failed to save active pairing: %s", e)
+
+
+def load_active_pairing() -> int | None:
+    """Return the paired LOCAL user id, or None if unpaired/unreadable.
+
+    Accepts both the current JSON record and a legacy bare integer.
+    """
+    record = load_pairing_record()
+
+    if record is None:
+        return None
+
+    return record.get("local_user_id")
+
+
+def load_pairing_record() -> dict | None:
+    """Return the full pairing record, or None if unpaired/unreadable.
+
+    Shape: {"local_user_id": int, "online_user_id": int | None}.
+    A legacy bare-integer file is upgraded to this shape on read.
+    """
+    try:
+        raw = _read_secret(PAIRING_STATE_FILE)
+
+        if raw is not None:
+
+            raw = raw.strip()
+
+            if not raw:
+                return None
+
+            # Current format: a JSON object.
+            try:
+                data = json.loads(raw)
+
+                if isinstance(data, dict):
+
+                    local_id = data.get("local_user_id")
+
+                    if local_id is None:
+                        return None
+
+                    return {
+                        "local_user_id": int(local_id),
+                        "online_user_id": (
+                            int(data["online_user_id"])
+                            if data.get("online_user_id") is not None
+                            else None
+                        ),
+                    }
+
+            except (ValueError, TypeError):
+                pass
+
+            # Legacy format: a bare integer local user id.
+            return {"local_user_id": int(raw), "online_user_id": None}
+
+    except Exception as e:
+        logger.error("Failed to load pairing record: %s", e)
+
+    return None
+
+
+# ---------------------------------------------------------
+# Secret storage (Windows DPAPI).
+#
+# Tokens, device id and pairing state are encrypted at rest
+# with DPAPI so a copied file is useless on another machine
+# or under another Windows account. CryptProtectData ties the
+# ciphertext to the CURRENT Windows user.
+#
+# Cryptography is done with ctypes against crypt32.dll - no
+# new dependency. On other systems see S10 below (owner-only file).
+#
+# Every file that predates this change is still read: the
+# loader tries DPAPI first and falls back to plaintext, so the
+# upgrade is seamless and no saved session is lost.
+# ---------------------------------------------------------
+
+DPAPI_MAGIC = b"DPAPI1:"
+
+
+class _DataBlob(ctypes.Structure):
+    _fields_ = [
+        ("cbData", ctypes.c_uint32),
+        ("pbData", ctypes.POINTER(ctypes.c_char)),
+    ]
+
+
+def _dpapi_available() -> bool:
+    return os.name == "nt"
+
+
+def _dpapi_encrypt(plaintext: str) -> bytes | None:
+    """Encrypt a UTF-8 string with DPAPI. None if unavailable/failed."""
+    if not _dpapi_available():
+        return None
+
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+
+        data = plaintext.encode("utf-8")
+
+        blob_in = _DataBlob(
+            len(data),
+            ctypes.cast(
+                ctypes.create_string_buffer(data, len(data)),
+                ctypes.POINTER(ctypes.c_char),
+            ),
+        )
+        blob_out = _DataBlob()
+
+        if not crypt32.CryptProtectData(
+            ctypes.byref(blob_in),
+            None,
+            None,
+            None,
+            None,
+            0,
+            ctypes.byref(blob_out),
+        ):
+            return None
+
+        try:
+            encrypted = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            kernel32.LocalFree(blob_out.pbData)
+
+        return encrypted
+
+    except Exception as e:
+        logger.warning("DPAPI encrypt unavailable: %s", e)
+        return None
+
+
+def _dpapi_decrypt(ciphertext: bytes) -> str | None:
+    """Decrypt DPAPI ciphertext. None if unavailable/failed."""
+    if not _dpapi_available():
+        return None
+
+    try:
+        import ctypes
+
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+
+        blob_in = _DataBlob(
+            len(ciphertext),
+            ctypes.cast(
+                ctypes.create_string_buffer(ciphertext, len(ciphertext)),
+                ctypes.POINTER(ctypes.c_char),
+            ),
+        )
+        blob_out = _DataBlob()
+
+        if not crypt32.CryptUnprotectData(
+            ctypes.byref(blob_in),
+            None,
+            None,
+            None,
+            None,
+            0,
+            ctypes.byref(blob_out),
+        ):
+            return None
+
+        try:
+            plain = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            kernel32.LocalFree(blob_out.pbData)
+
+        return plain.decode("utf-8")
+
+    except Exception as e:
+        logger.warning("DPAPI decrypt unavailable: %s", e)
+        return None
+
+
+# S10 (4 Oct, owner decisions): a token or the pairing record is
+# never written unprotected. If protection fails, the save is
+# refused with a warning, and any older copy of that file is
+# removed so a stale secret is not left behind. Only the device id
+# (an identifier, not a secret) may still fall back to a plain file,
+# because a lost id would register this laptop again as a new one.
+#
+# Protection by platform:
+#   Windows : DPAPI (tied to this Windows account), as before.
+#   Others  : a file readable by this OS user only (mode 0600),
+#             the standard for secrets on Linux and macOS.
+# _secret_protection() is the single place to add an OS keychain
+# later for full cross-platform support.
+
+SECRET_FILE_MODE = 0o600
+
+
+class SecretStorageError(Exception):
+    """A secret could not be saved with protection."""
+
+
+def _secret_protection() -> str:
+    """'dpapi' on Windows, 'owner_only' on other systems."""
+    return "dpapi" if _dpapi_available() else "owner_only"
+
+
+def _write_owner_only(path: str, data: bytes) -> bool:
+    """Write data readable by this OS user only. False if not possible."""
+    tmp = path + ".tmp"
+
+    try:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+        # Created with 0600 from the start: never briefly readable
+        # by others.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, SECRET_FILE_MODE)
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+        finally:
+            os.close(fd)
+
+        os.chmod(tmp, SECRET_FILE_MODE)
+
+        if os.stat(tmp).st_mode & 0o077:
+            # The file system ignores permissions (e.g. FAT/exFAT).
+            os.remove(tmp)
+            return False
+
+        os.replace(tmp, path)
+        return True
+
+    except OSError as e:
+        logger.warning("Owner-only secret write failed for %s: %s", path, e)
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def _store_protected(path: str, value: str) -> bool:
+    """Save value with this platform's protection. False if not possible.
+
+    Leaves an existing file untouched on failure.
+    """
+    if _secret_protection() == "dpapi":
+        encrypted = _dpapi_encrypt(value)
+
+        if encrypted is None:
+            return False
+
+        with open(path, "wb") as f:
+            f.write(DPAPI_MAGIC + encrypted)
+        return True
+
+    return _write_owner_only(path, value.encode("utf-8"))
+
+
+def _write_secret(path: str, value: str, *, allow_unprotected: bool = False) -> None:
+    """Write a secret with this platform's protection.
+
+    If protection is not possible:
+      - allow_unprotected=True (device id only): plain file, as before.
+      - otherwise: any older copy is removed and SecretStorageError
+        is raised. Callers already catch and log it; the value stays
+        in memory for this run only.
+    """
+    if _store_protected(path, value):
+        return
+
+    name = os.path.basename(path)
+
+    if allow_unprotected:
+        logger.warning(
+            "Could not protect %s; saved it as a plain file (not a secret).",
+            name,
+        )
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(value)
+        return
+
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError as e:
+        logger.warning("Could not remove old %s: %s", name, e)
+
+    logger.warning(
+        "SECURITY: %s was NOT saved because it could not be protected "
+        "(%s). It is kept in memory until the server stops; you may need "
+        "to sign in or pair again after a restart.",
+        name,
+        _secret_protection(),
+    )
+    raise SecretStorageError(f"Could not protect {name}")
+
+
+def _upgrade_plain_secret(path: str, value: str) -> None:
+    """S10: re-save an older plain-text secret file with protection.
+
+    Best effort: on failure the existing file is kept so nothing is
+    lost, and a warning is logged.
+    """
+    name = os.path.basename(path)
+
+    try:
+        if _store_protected(path, value):
+            logger.info("Re-saved %s with protection (%s).", name, _secret_protection())
+        else:
+            logger.warning("%s is still a plain file: protection unavailable.", name)
+    except Exception as e:
+        logger.warning("Could not re-save %s with protection: %s", name, e)
+
+
+def _read_secret(path: str) -> str | None:
+    """Read a secret written by _write_secret.
+
+    DPAPI files (magic-prefixed) are decrypted. Any other file is read
+    as text; an older plain-text file is re-saved with protection
+    (on Windows: DPAPI; elsewhere: tightened to owner-only).
+    """
+    if not os.path.exists(path):
+        return None
+
+    with open(path, "rb") as f:
+        raw = f.read()
+
+    if raw.startswith(DPAPI_MAGIC):
+        plain = _dpapi_decrypt(raw[len(DPAPI_MAGIC) :])
+        if plain is not None:
+            return plain
+        logger.error("Could not decrypt %s (DPAPI)", path)
+        return None
+
+    try:
+        value = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+
+    if value:
+        if _secret_protection() == "dpapi":
+            _upgrade_plain_secret(path, value)
+        else:
+            try:
+                loose = os.stat(path).st_mode & 0o077
+            except OSError:
+                loose = 0
+            if loose:
+                _upgrade_plain_secret(path, value)
+
+    return value
+
 
 def save_online_user_token(token: str):
     try:
-        with open(ONLINE_TOKEN_FILE, "w", encoding="utf-8") as f:
-            f.write(token)
+        _write_secret(ONLINE_TOKEN_FILE, token)
 
         logger.info("Online user token saved successfully.")
 
     except Exception as e:
-        logger.error(
-            "Failed to save online user token: %s",
-            e
+        logger.error("Failed to save online user token: %s", e)
+
+
+def save_online_refresh_token(token: str):
+    try:
+        _write_secret(REFRESH_TOKEN_FILE, token)
+
+        logger.info("Online refresh token saved successfully.")
+
+    except Exception as e:
+        logger.error("Failed to save online refresh token: %s", e)
+
+
+def request_online_refresh_token(
+    user_token: str,
+    device_id: str,
+) -> str | None:
+
+    try:
+        response = requests.post(
+            f"{ONLINE_BACKEND_URL}/api/v1/auth/device-session",
+            headers={
+                "Authorization": f"Bearer {user_token}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "device_id": device_id,
+            },
+            timeout=10,
         )
+
+        if response.status_code != 200:
+
+            logger.warning(
+                "Failed to create online refresh session: %s - %s",
+                response.status_code,
+                response.text,
+            )
+
+            return None
+
+        data = response.json()
+
+        refresh_token = data.get("refresh_token")
+
+        if not refresh_token:
+
+            logger.warning("Online backend did not return " "a refresh token.")
+
+            return None
+
+        logger.info("Online refresh session created successfully.")
+
+        return refresh_token
+
+    except requests.RequestException as e:
+
+        logger.warning(
+            "Could not create online refresh session: %s",
+            e,
+        )
+
+        return None
 
 
 def load_online_user_token():
     global _online_user_token
 
     try:
-        if os.path.exists(ONLINE_TOKEN_FILE):
+        token = _read_secret(ONLINE_TOKEN_FILE)
 
-            with open(
-                ONLINE_TOKEN_FILE,
-                "r",
-                encoding="utf-8"
-            ) as f:
-                token = f.read().strip()
+        if token:
+            _online_user_token = token
 
-            if token:
-                _online_user_token = token
+            logger.info("Online user token restored successfully.")
 
-                logger.info(
-                    "Online user token restored successfully."
-                )
-
-                return True
+            return True
 
     except Exception as e:
-        logger.error(
-            "Failed to load online user token: %s",
-            e
-        )
+        logger.error("Failed to load online user token: %s", e)
 
     return False
+
 
 _tunnel_url_lock = threading.Lock()
 
 # Correct Cloudflare Quick Tunnel URL pattern.
-TUNNEL_URL_PATTERN = re.compile(
-    r"https://[a-zA-Z0-9-]+\.trycloudflare\.com"
-)
+TUNNEL_URL_PATTERN = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+
+
+def load_online_refresh_token():
+    global _online_refresh_token
+
+    try:
+        token = _read_secret(REFRESH_TOKEN_FILE)
+
+        if token:
+            _online_refresh_token = token
+
+            logger.info("Online refresh token restored successfully.")
+
+            return True
+
+    except Exception as e:
+        logger.error("Failed to load online refresh token: %s", e)
+
+    return False
 
 
 def get_tunnel_url() -> str | None:
@@ -965,19 +2091,26 @@ def get_tunnel_url() -> str | None:
     with _tunnel_url_lock:
         return _tunnel_url
 
-def _set_tunnel_url(
-    url: str
-):
+
+def _set_tunnel_url(url: str):
 
     global _tunnel_url
 
     with _tunnel_url_lock:
         _tunnel_url = url
 
-    logger.info(
-        "Cloudflare Quick Tunnel active: %s",
-        url
-    )
+    # -----------------------------------------------------
+    # A None url means the tunnel is being cleared, not
+    # published. Do not register anything in that case.
+    # -----------------------------------------------------
+
+    if not url:
+
+        logger.info("Cloudflare Quick Tunnel URL cleared.")
+
+        return
+
+    logger.info("Cloudflare Quick Tunnel active: %s", url)
 
     # -----------------------------------------------------
     # Automatically register the new tunnel URL online
@@ -988,12 +2121,10 @@ def _set_tunnel_url(
         threading.Thread(
             target=register_with_online_backend,
             args=(_online_user_token, url),
-            daemon=True
+            daemon=True,
         ).start()
 
-        logger.info(
-            "Tunnel URL sent to Online Control Backend."
-        )
+        logger.info("Tunnel URL sent to Online Control Backend.")
 
     else:
 
@@ -1003,64 +2134,85 @@ def _set_tunnel_url(
         )
 
 
-def _read_cloudflared_output(
-    process: subprocess.Popen
-):
+def _read_cloudflared_output(process: subprocess.Popen):
 
     if process.stderr is None:
         return
 
-    for line in iter(
-        process.stderr.readline,
-        ""
-    ):
+    try:
 
-        if not line:
-            break
+        for line in iter(process.stderr.readline, ""):
 
-        line = line.strip()
+            if not line:
+                break
 
-        if line:
+            line = line.strip()
 
-            logger.debug(
-                "[cloudflared] %s",
-                line
-            )
+            if line:
 
-        if get_tunnel_url() is None:
+                logger.debug("[cloudflared] %s", line)
 
-            match = (
-                TUNNEL_URL_PATTERN.search(
-                    line
-                )
-            )
+            if get_tunnel_url() is None:
 
-            if match:
+                match = TUNNEL_URL_PATTERN.search(line)
 
-                _set_tunnel_url(
-                    match.group(0)
-                )
+                if match:
+
+                    _set_tunnel_url(match.group(0))
+
+    finally:
+
+        # -------------------------------------------------
+        # The stderr stream closed: this process has exited.
+        #
+        # Clear the global ONLY when it still points at THIS
+        # process. If a replacement tunnel already started,
+        # the identity check leaves the newer process alone -
+        # an old reader thread can never clear its successor.
+        # -------------------------------------------------
+
+        global _tunnel_process
+
+        if _tunnel_process is process:
+
+            _tunnel_process = None
+
+            logger.warning("cloudflared process exited; tunnel reference cleared.")
 
 
-def start_cloudflare_tunnel(
-    local_port: int,
-    binary_path: str = CLOUDFLARED_BINARY
-):
+def start_cloudflare_tunnel(local_port: int, binary_path: str = CLOUDFLARED_BINARY):
 
     global _tunnel_process
 
-    if _tunnel_process is not None:
+    # -----------------------------------------------------
+    # A LIVE process means the tunnel is already running.
+    #
+    # A process object that exists but has exited is stale:
+    # cloudflared died, and nothing restarted it. Treat that
+    # as absent so a replacement can be started.
+    # -----------------------------------------------------
+
+    if _tunnel_process is not None and _tunnel_process.poll() is None:
         return
+
+    # -----------------------------------------------------
+    # Clear the stale URL so the replacement process can
+    # publish its own. Without this, _read_cloudflared_output
+    # would see a non-None URL and never record the new one.
+    #
+    # Passing None does NOT trigger a backend registration.
+    # -----------------------------------------------------
+
+    if _tunnel_process is not None:
+
+        logger.info("Replacing an exited cloudflared process.")
+
+        _set_tunnel_url(None)
 
     try:
 
         _tunnel_process = subprocess.Popen(
-            [
-                binary_path,
-                "tunnel",
-                "--url",
-                f"http://localhost:{local_port}"
-            ],
+            [binary_path, "tunnel", "--url", f"http://localhost:{local_port}"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1068,6 +2220,10 @@ def start_cloudflare_tunnel(
         )
 
     except FileNotFoundError:
+
+        global _cloudflared_missing
+
+        _cloudflared_missing = True
 
         logger.warning(
             "cloudflared binary not found on PATH. "
@@ -1078,36 +2234,23 @@ def start_cloudflare_tunnel(
         return
 
     threading.Thread(
-        target=_read_cloudflared_output,
-        args=(_tunnel_process,),
-        daemon=True
+        target=_read_cloudflared_output, args=(_tunnel_process,), daemon=True
     ).start()
 
-    atexit.register(
-        stop_cloudflare_tunnel
-    )
+    atexit.register(stop_cloudflare_tunnel)
 
-    logger.info(
-        "cloudflared tunnel process started "
-        "(pid=%s)",
-        _tunnel_process.pid
-    )
+    logger.info("cloudflared tunnel process started " "(pid=%s)", _tunnel_process.pid)
 
 
 def stop_cloudflare_tunnel():
 
     global _tunnel_process
 
-    if (
-        _tunnel_process is not None
-        and _tunnel_process.poll() is None
-    ):
+    if _tunnel_process is not None and _tunnel_process.poll() is None:
 
         _tunnel_process.terminate()
 
-        logger.info(
-            "cloudflared tunnel process terminated."
-        )
+        logger.info("cloudflared tunnel process terminated.")
 
     _tunnel_process = None
 
@@ -1123,30 +2266,11 @@ def _make_tray_image() -> Image.Image:
 
     size = 64
 
-    image = Image.new(
-        "RGBA",
-        (size, size),
-        (0, 0, 0, 0)
-    )
+    image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
 
-    draw = ImageDraw.Draw(
-        image
-    )
+    draw = ImageDraw.Draw(image)
 
-    draw.ellipse(
-        (
-            4,
-            4,
-            size - 4,
-            size - 4
-        ),
-        fill=(
-            255,
-            214,
-            10,
-            255
-        )
-    )
+    draw.ellipse((4, 4, size - 4, size - 4), fill=(255, 214, 10, 255))
 
     return image
 
@@ -1155,46 +2279,35 @@ def _tray_status_text() -> str:
 
     tunnel = get_tunnel_url()
 
-    lines = [
-        f"Local: http://{get_local_ip()}:8000"
-    ]
+    lines = [f"Local: http://{get_local_ip()}:8000"]
 
-    lines.append(
-        (
-            f"Remote: {tunnel}"
-            if tunnel
-            else "Remote: not ready yet"
-        )
-    )
+    if tunnel:
 
-    return "\n".join(
-        lines
-    )
+        lines.append(f"Remote: {tunnel}")
+
+    elif _cloudflared_missing:
+
+        lines.append("Remote: unavailable (cloudflared not installed)")
+
+    else:
+
+        lines.append("Remote: not ready yet")
+
+    return "\n".join(lines)
 
 
-def _on_tray_open_logs(
-    icon,
-    item
-):
+def _on_tray_open_logs(icon, item):
 
     try:
 
-        os.startfile(
-            LOG_DIR
-        )
+        os.startfile(LOG_DIR)
 
     except Exception as e:
 
-        logger.error(
-            "Could not open log folder: %s",
-            e
-        )
+        logger.error("Could not open log folder: %s", e)
 
 
-def _on_tray_copy_tunnel_url(
-    icon,
-    item
-):
+def _on_tray_copy_tunnel_url(icon, item):
 
     tunnel = get_tunnel_url()
 
@@ -1204,35 +2317,18 @@ def _on_tray_copy_tunnel_url(
 
             import subprocess as sp
 
-            sp.run(
-                ["clip"],
-                input=tunnel.encode(
-                    "utf-8"
-                ),
-                check=True
-            )
+            sp.run(["clip"], input=tunnel.encode("utf-8"), check=True)
 
-            logger.info(
-                "Tunnel URL copied to clipboard."
-            )
+            logger.info("Tunnel URL copied to clipboard.")
 
         except Exception as e:
 
-            logger.error(
-                "Could not copy tunnel URL "
-                "to clipboard: %s",
-                e
-            )
+            logger.error("Could not copy tunnel URL " "to clipboard: %s", e)
 
 
-def _on_tray_quit(
-    icon,
-    item
-):
+def _on_tray_quit(icon, item):
 
-    logger.info(
-        "Quit requested from system tray."
-    )
+    logger.info("Quit requested from system tray.")
 
     stop_cloudflare_tunnel()
 
@@ -1241,102 +2337,129 @@ def _on_tray_quit(
     os._exit(0)
 
 
+def _on_tray_show_pairing_code(icon, item):
+    """
+    Show the current pairing code in a native Windows message box.
+
+    The code is displayed only, never logged. get_pairing_code()
+    is called fresh, so an expired code has already been replaced
+    by the time it is shown.
+    """
+
+    code = get_pairing_code()
+
+    remaining = max(
+        0,
+        int((_pairing_code_expires_at - datetime.utcnow()).total_seconds()),
+    )
+
+    minutes = remaining // 60
+    seconds = remaining % 60
+
+    if remaining > 0:
+        expiry_text = f"Expires in {minutes}m {seconds}s."
+    else:
+        expiry_text = (
+            "Refreshing automatically - reopen this window to see the new code."
+        )
+
+    message = (
+        "Enter this code in the My Cloud app to pair this laptop:\n\n"
+        f"    {code}\n\n"
+        f"{expiry_text}"
+    )
+
+    try:
+
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(
+            0,
+            message,
+            "My Cloud - Pairing Code",
+            0x00000040,
+        )
+
+    except Exception as e:
+
+        # Never log the code itself.
+        logger.error("Could not display the pairing code: %s", e)
+
+
 def start_tray_icon():
 
     global _tray_icon
 
     menu = pystray.Menu(
-
-        pystray.MenuItem(
-            lambda item:
-                _tray_status_text(),
-            None,
-            enabled=False
-        ),
-
+        pystray.MenuItem(lambda item: _tray_status_text(), None, enabled=False),
         pystray.Menu.SEPARATOR,
-
-        pystray.MenuItem(
-            "Copy remote URL",
-            _on_tray_copy_tunnel_url
-        ),
-
-        pystray.MenuItem(
-            "Open logs folder",
-            _on_tray_open_logs
-        ),
-
+        pystray.MenuItem("Show pairing code", _on_tray_show_pairing_code),
+        pystray.MenuItem("Copy remote URL", _on_tray_copy_tunnel_url),
+        pystray.MenuItem("Open logs folder", _on_tray_open_logs),
         pystray.Menu.SEPARATOR,
-
-        pystray.MenuItem(
-            "Quit J-Cloud Server",
-            _on_tray_quit
-        ),
+        pystray.MenuItem("Quit J-Cloud Server", _on_tray_quit),
     )
 
-    _tray_icon = pystray.Icon(
-        "j_cloud",
-        _make_tray_image(),
-        "J-Cloud Server",
-        menu
-    )
+    _tray_icon = pystray.Icon("j_cloud", _make_tray_image(), "J-Cloud Server", menu)
 
-    threading.Thread(
-        target=_tray_icon.run,
-        daemon=True
-    ).start()
+    threading.Thread(target=_tray_icon.run, daemon=True).start()
 
-    logger.info(
-        "System tray icon started."
-    )
+    logger.info("System tray icon started.")
 
 
 # =========================================================
 # Startup
 # =========================================================
 
+
 @app.on_event("startup")
 def startup_db_seed():
+
+    # -----------------------------------------------------
+    # My Cloud no longer exposes the user's home profile.
+    #
+    # On first run it creates and uses a dedicated folder:
+    #
+    #     C:\\Users\\<current user>\\MyCloud
+    #
+    # The path still goes through the same sandbox
+    # validation as every other request. The owner can
+    # point My Cloud at a different folder later through
+    # the local setup step.
+    # -----------------------------------------------------
 
     db = SessionLocal()
 
     try:
 
-        existing_folders = (
-            db.query(
-                AllowedFolderModel
-            ).count()
-        )
+        root = SANDBOX_ROOT or ensure_sandbox_root()
+
+        if not os.path.isdir(root):
+
+            logger.warning("Configured My Cloud folder is missing: %s", root)
+
+            return
+
+        if not is_inside_sandbox(root):
+
+            logger.error("Configured My Cloud folder failed validation: %s", root)
+
+            return
+
+        existing_folders = db.query(AllowedFolderModel).count()
 
         if existing_folders == 0:
 
-            user_home = (
-                os.path.expanduser("~")
+            default_folder = AllowedFolderModel(
+                folder_alias="My Cloud",
+                absolute_path=os.path.normpath(root),
             )
 
-            if os.path.exists(
-                user_home
-            ):
+            db.add(default_folder)
 
-                default_folder = (
-                    AllowedFolderModel(
-                        folder_alias="Home Directory",
-                        absolute_path=os.path.realpath(
-                            user_home
-                        )
-                    )
-                )
+            db.commit()
 
-                db.add(
-                    default_folder
-                )
-
-                db.commit()
-
-                logger.info(
-                    "Seeded default allowed folder: %s",
-                    default_folder.absolute_path
-                )
+            logger.info("Seeded My Cloud folder: %s", default_folder.absolute_path)
 
     finally:
 
@@ -1346,35 +2469,26 @@ def startup_db_seed():
 @app.on_event("startup")
 def startup_cloudflare_tunnel():
 
-    start_cloudflare_tunnel(
-        local_port=8000
-    )
+    start_cloudflare_tunnel(local_port=8000)
 
 
 @app.on_event("startup")
 def startup_log_banner():
 
-    logger.info(
-        "=" * 50
-    )
+    logger.info("=" * 50)
+
+    logger.info("J-Cloud Server starting — version 0.7.0")
+
+    logger.info("Local network address: http://%s:8000", get_local_ip())
 
     logger.info(
-        "J-Cloud Server starting — version 0.7.0"
+        "My Cloud folder: %s",
+        SANDBOX_ROOT if SANDBOX_ROOT else "(not set)",
     )
 
-    logger.info(
-        "Local network address: http://%s:8000",
-        get_local_ip()
-    )
+    logger.info("Log file: %s", LOG_FILE)
 
-    logger.info(
-        "Log file: %s",
-        LOG_FILE
-    )
-
-    logger.info(
-        "=" * 50
-    )
+    logger.info("=" * 50)
 
     start_tray_icon()
 
@@ -1382,6 +2496,7 @@ def startup_log_banner():
 # =========================================================
 # Pydantic Schemas
 # =========================================================
+
 
 class UserCreate(BaseModel):
 
@@ -1450,52 +2565,51 @@ class CreateFolderRequest(BaseModel):
 # =========================================================
 # System & Setup Endpoints
 # =========================================================
+
+
+# F9: public health check.
+#
+# No sign-in, so the app can find this laptop on the network and
+# check the tunnel before it has a session. It says only that a
+# J-Cloud laptop server is running and which version: no paths,
+# account, pairing or device details.
+@app.api_route("/api/v1/health", methods=["GET", "HEAD"])
+def health():
+
+    return {
+        "status": "ok",
+        "service": "j-cloud-laptop",
+        "version": app.version,
+        # F10: the app shows cloud saves only when this is listed.
+        "features": ["exports"],
+    }
+
+
 @app.get("/")
-def root(
-    current_user: dict = Depends(require_auth)
-):
+def root(current_user: dict = Depends(require_auth)):
 
-    return {
-        "status": "online"
-    }
+    return {"status": "online"}
+
+
 @app.get("/api/v1/system/tunnel-url")
-def get_tunnel_url_endpoint(
-    current_user: dict = Depends(require_auth)
-):
+def get_tunnel_url_endpoint(current_user: dict = Depends(require_auth)):
 
-    return {
-        "tunnel_url": get_tunnel_url()
-    }
+    return {"tunnel_url": get_tunnel_url()}
+
 
 @app.get("/api/v1/storage")
-def get_storage_info(
-    current_user: UserModel = Depends(
-        require_auth
-    )
-):
+def get_storage_info(current_user: UserModel = Depends(require_auth)):
 
-    root_drive = (
-        "C:\\"
-        if os.name == "nt"
-        else "/"
-    )
+    root_drive = "C:\\" if os.name == "nt" else "/"
 
-    total, used, free = shutil.disk_usage(
-        root_drive
-    )
+    total, used, free = shutil.disk_usage(root_drive)
 
     return {
         "used_bytes": used,
         "total_bytes": total,
         "free_bytes": free,
-        "used_gb": round(
-            used / (1024 ** 3),
-            2
-        ),
-        "total_gb": round(
-            total / (1024 ** 3),
-            2
-        )
+        "used_gb": round(used / (1024**3), 2),
+        "total_gb": round(total / (1024**3), 2),
     }
 
 
@@ -1504,8 +2618,7 @@ def get_storage_info(
 # =========================================================
 
 ONLINE_BACKEND_URL = os.getenv(
-    "ONLINE_BACKEND_URL",
-    "http://localhost:9000"
+    "ONLINE_BACKEND_URL", "https://j-cloud-online.fastapicloud.dev"
 )
 
 _subscription_cache = {
@@ -1514,7 +2627,23 @@ _subscription_cache = {
     "checked_at": 0,
 }
 
-        
+
+def reset_subscription_cache():
+    """Reset the cached subscription to its unloaded state.
+
+    Called when the laptop is re-paired to a different account so the
+    previous account's plan cannot be served to the new account (or
+    vice versa) while the cache is still within its 5-minute window.
+    """
+    global _subscription_cache
+
+    _subscription_cache = {
+        "plan": "LOCKED",
+        "status": "inactive",
+        "checked_at": 0,
+    }
+
+    logger.info("Subscription cache reset (account changed).")
 
 
 def get_online_subscription_status(force=False, fail_closed=False):
@@ -1532,36 +2661,73 @@ def get_online_subscription_status(force=False, fail_closed=False):
 
     now = time.time()
 
-    if (
-        not force
-        and now - _subscription_cache["checked_at"] < 300
-    ):
+    if not force and now - _subscription_cache["checked_at"] < 300:
         if fail_closed:
-           return {
-        "plan": "LOCKED",
-        "status": "inactive",
-    }    
+            return {
+                "plan": "LOCKED",
+                "status": "inactive",
+            }
         return {
             "plan": _subscription_cache["plan"],
             "status": _subscription_cache["status"],
         }
 
     try:
+
         response = requests.get(
             f"{ONLINE_BACKEND_URL}/api/v1/subscriptions/status",
-            headers={
-                "Authorization": f"Bearer {_online_user_token}"
-            },
+            headers={"Authorization": f"Bearer {_online_user_token}"},
             timeout=5,
         )
 
+        # -------------------------------------------------
+        # Access token expired → refresh and retry
+        # -------------------------------------------------
+
+        if response.status_code == 401:
+
+            logger.info(
+                "Online access token expired while "
+                "checking subscription. Refreshing..."
+            )
+
+            if refresh_online_access_token():
+
+                logger.info(
+                    "Online access token refreshed. " "Retrying subscription check..."
+                )
+
+                response = requests.get(
+                    f"{ONLINE_BACKEND_URL}/api/v1/subscriptions/status",
+                    headers={"Authorization": f"Bearer {_online_user_token}"},
+                    timeout=5,
+                )
+
+            else:
+
+                logger.warning(
+                    "Unable to refresh online access token "
+                    "while checking subscription."
+                )
+
+                if fail_closed:
+                    return {
+                        "plan": "LOCKED",
+                        "status": "inactive",
+                    }
+
+                return {
+                    "plan": _subscription_cache["plan"],
+                    "status": _subscription_cache["status"],
+                }
+
         if response.status_code != 200:
+
             logger.warning(
                 "Subscription check failed: HTTP %s",
                 response.status_code,
             )
 
-            # Keep the last known subscription
             return {
                 "plan": _subscription_cache["plan"],
                 "status": _subscription_cache["status"],
@@ -1569,13 +2735,9 @@ def get_online_subscription_status(force=False, fail_closed=False):
 
         data = response.json()
 
-        plan = str(
-            data.get("plan", "LOCKED")
-        ).upper()
+        plan = str(data.get("plan", "LOCKED")).upper()
 
-        status = str(
-            data.get("status", "inactive")
-        ).lower()
+        status = str(data.get("status", "inactive")).lower()
 
         _subscription_cache = {
             "plan": plan,
@@ -1599,23 +2761,21 @@ def get_online_subscription_status(force=False, fail_closed=False):
             "Subscription check unavailable: %s",
             e,
         )
-        
-        if fail_closed:
-          return {
-        "plan": "LOCKED",
-        "status": "inactive",
-    }
 
-        # Keep last known entitlement so Basic local
-        # access doesn't suddenly stop because of internet issues.
+        if fail_closed:
+            return {
+                "plan": "LOCKED",
+                "status": "inactive",
+            }
+
         return {
             "plan": _subscription_cache["plan"],
             "status": _subscription_cache["status"],
         }
 
+
 def require_subscription_access(
-    request: Request,
-    current_user: UserModel = Depends(require_auth)
+    request: Request, current_user: UserModel = Depends(require_auth)
 ) -> UserModel:
 
     # Normal check:
@@ -1632,10 +2792,7 @@ def require_subscription_access(
             fail_closed=True,
         )
 
-        if (
-            subscription["plan"] != "PREMIUM"
-            or subscription["status"] != "active"
-        ):
+        if subscription["plan"] != "PREMIUM" or subscription["status"] != "active":
             logger.warning(
                 "Blocked remote access for user '%s': subscription=%s/%s",
                 current_user.username,
@@ -1645,22 +2802,15 @@ def require_subscription_access(
 
             raise HTTPException(
                 status_code=403,
-                detail=(
-                    "Premium subscription is required "
-                    "for remote access."
-                ),
+                detail=("Premium subscription is required " "for remote access."),
             )
 
     plan = subscription["plan"]
     status = subscription["status"]
 
-    if (
-        plan not in ("BASIC", "PREMIUM")
-        or status != "active"
-    ):
+    if plan not in ("BASIC", "PREMIUM") or status != "active":
         logger.warning(
-            "Blocked file access for user '%s': "
-            "subscription=%s/%s",
+            "Blocked file access for user '%s': " "subscription=%s/%s",
             current_user.username,
             plan,
             status,
@@ -1676,13 +2826,13 @@ def require_subscription_access(
 
     return current_user
 
-def require_premium_access(current_user: UserModel = Depends(require_auth)) -> UserModel:
+
+def require_premium_access(
+    current_user: UserModel = Depends(require_auth),
+) -> UserModel:
     subscription = get_online_subscription_status()
 
-    if (
-        subscription["plan"] != "PREMIUM"
-        or subscription["status"] != "active"
-    ):
+    if subscription["plan"] != "PREMIUM" or subscription["status"] != "active":
         logger.warning(
             "Blocked folder creation for user '%s': subscription=%s/%s",
             current_user.username,
@@ -1697,11 +2847,6 @@ def require_premium_access(current_user: UserModel = Depends(require_auth)) -> U
 
     return current_user
 
-@app.get("/api/v1/test/usage")
-def test_usage(
-    current_user: UserModel = Depends(require_auth)
-):
-    return consume_online_usage("upload")
 
 def consume_online_usage(operation: str):
     """
@@ -1723,14 +2868,14 @@ def consume_online_usage(operation: str):
     if operation not in ("upload", "download"):
         raise HTTPException(
             status_code=400,
-            detail="Invalid usage operation."
+            detail="Invalid usage operation.",
         )
 
     # No online account/token
     if not _online_user_token:
         raise HTTPException(
             status_code=403,
-            detail="Online account authentication required."
+            detail="Online account authentication required.",
         )
 
     # Check current subscription
@@ -1743,7 +2888,7 @@ def consume_online_usage(operation: str):
     if plan == "LOCKED" or status != "active":
         raise HTTPException(
             status_code=403,
-            detail="An active subscription is required."
+            detail="An active subscription is required.",
         )
 
     # Premium is unlimited
@@ -1769,7 +2914,54 @@ def consume_online_usage(operation: str):
                 timeout=5,
             )
 
+            # -------------------------------------------------
+            # Access token expired → refresh and retry
+            # -------------------------------------------------
+
+            if response.status_code == 401:
+
+                logger.info(
+                    "Online access token expired while "
+                    "consuming usage. Refreshing..."
+                )
+
+                if refresh_online_access_token():
+
+                    logger.info(
+                        "Online access token refreshed. " "Retrying usage check..."
+                    )
+
+                    response = requests.post(
+                        f"{ONLINE_BACKEND_URL}/api/v1/usage/consume",
+                        headers={
+                            "Authorization": f"Bearer {_online_user_token}",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "operation": operation,
+                        },
+                        timeout=5,
+                    )
+
+                else:
+
+                    logger.warning(
+                        "Unable to refresh online access token "
+                        "while consuming usage."
+                    )
+
+                    raise CodedHTTPException(
+                        status_code=503,
+                        code="laptop_signin_renew_failed",
+                        detail=(
+                            "This laptop couldn't renew its sign-in to your My Cloud "
+                            "account. Check the laptop's internet connection. If this "
+                            "keeps happening, pair the laptop again."
+                        ),
+                    )
+
         except requests.RequestException as e:
+
             logger.error(
                 "Usage check unavailable: %s",
                 e,
@@ -1777,15 +2969,17 @@ def consume_online_usage(operation: str):
 
             # Fail closed so Basic users cannot bypass
             # the daily limit if the Online Backend is down.
-            raise HTTPException(
+            raise CodedHTTPException(
                 status_code=503,
+                code="online_unreachable",
                 detail=(
-                    "Unable to verify usage limit. "
-                    "Please try again later."
+                    "The laptop couldn't reach My Cloud online to check your "
+                    "daily limit. Check its internet connection and try again."
                 ),
             )
 
         if response.status_code == 200:
+
             data = response.json()
 
             logger.info(
@@ -1797,12 +2991,21 @@ def consume_online_usage(operation: str):
             return data
 
         if response.status_code == 429:
+
             try:
                 detail = response.json().get(
                     "detail",
                     "Daily usage limit reached.",
                 )
             except Exception:
+                detail = "Daily usage limit reached."
+
+            # S6. The Online Backend sends a structured detail
+            # ({"message", "operation", "used", "limit"}). The app
+            # only reads a plain-text detail, so pass the message on.
+            if isinstance(detail, dict):
+                detail = str(detail.get("message") or "Daily usage limit reached.")
+            elif not isinstance(detail, str) or not detail.strip():
                 detail = "Daily usage limit reached."
 
             logger.warning(
@@ -1816,6 +3019,7 @@ def consume_online_usage(operation: str):
             )
 
         if response.status_code == 403:
+
             try:
                 detail = response.json().get(
                     "detail",
@@ -1834,52 +3038,179 @@ def consume_online_usage(operation: str):
             response.status_code,
         )
 
-        raise HTTPException(
+        raise CodedHTTPException(
             status_code=503,
-            detail="Unable to verify usage limit.",
+            code="usage_check_failed",
+            detail=(
+                "My Cloud online couldn't check your daily limit right now. "
+                "Try again in a moment."
+            ),
         )
 
     raise HTTPException(
         status_code=403,
-        detail="Invalid subscription plan."
+        detail="Invalid subscription plan.",
     )
-# =========================================================
-# Unique Device Identifier
-# =========================================================
 
-DEVICE_ID_FILE = os.path.join(
-    APP_DIR,
-    "device_id.txt"
-)
+
+def check_online_usage_allowance(operation: str) -> None:
+    """
+    S6. Read-only pre-check, run BEFORE an upload is saved.
+
+    Premium:
+        Unlimited - returns immediately, no network call.
+
+    Basic:
+        Asks the Online Backend how much allowance is left
+        (GET /api/v1/usage/status). Raises 429 when none is
+        left. Consumes nothing.
+
+    Locked / inactive:
+        403, same as consume_online_usage.
+
+    Fails closed (503) if the Online Backend cannot be
+    reached. Nothing has been saved at that point, so a
+    refusal here never loses a file.
+    """
+
+    operation = operation.strip().lower()
+
+    if operation not in ("upload", "download"):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid usage operation.",
+        )
+
+    if not _online_user_token:
+        raise HTTPException(
+            status_code=403,
+            detail="Online account authentication required.",
+        )
+
+    subscription = get_online_subscription_status()
+
+    plan = subscription["plan"]
+    status = subscription["status"]
+
+    if plan == "LOCKED" or status != "active":
+        raise HTTPException(
+            status_code=403,
+            detail="An active subscription is required.",
+        )
+
+    if plan == "PREMIUM":
+        return
+
+    if plan != "BASIC":
+        raise HTTPException(
+            status_code=403,
+            detail="Invalid subscription plan.",
+        )
+
+    unavailable = CodedHTTPException(
+        status_code=503,
+        code="usage_check_unavailable",
+        detail=(
+            "Your daily limit couldn't be checked right now. Try again in "
+            "a moment."
+        ),
+    )
+
+    def _get_usage_status():
+        # Reads the global at call time, so a refreshed
+        # token is picked up on the retry.
+        return requests.get(
+            f"{ONLINE_BACKEND_URL}/api/v1/usage/status",
+            headers={"Authorization": f"Bearer {_online_user_token}"},
+            timeout=5,
+        )
+
+    try:
+        response = _get_usage_status()
+
+        if response.status_code == 401:
+
+            logger.info(
+                "Online access token expired while "
+                "checking usage allowance. Refreshing..."
+            )
+
+            if refresh_online_access_token():
+                response = _get_usage_status()
+            else:
+                logger.warning(
+                    "Unable to refresh online access token "
+                    "while checking usage allowance."
+                )
+                raise unavailable
+
+    except requests.RequestException as e:
+
+        logger.error("Usage allowance check unavailable: %s", e)
+
+        raise unavailable
+
+    if response.status_code != 200:
+
+        logger.error(
+            "Usage allowance check failed: HTTP %s",
+            response.status_code,
+        )
+
+        raise unavailable
+
+    try:
+        data = response.json()
+        online_plan = str(data.get("plan") or "").upper()
+        used = int(data.get(f"{operation}s_used") or 0)
+        limit = data.get(f"{operation}s_limit")
+        limit = None if limit is None else int(limit)
+    except (ValueError, TypeError, AttributeError) as e:
+
+        logger.error("Usage allowance response unreadable: %s", e)
+
+        raise unavailable
+
+    # The laptop's plan cache can be up to 5 minutes old; the
+    # Online Backend's answer is fresher.
+    if online_plan == "LOCKED":
+        raise HTTPException(
+            status_code=403,
+            detail="An active subscription is required.",
+        )
+
+    # No limit reported (e.g. Premium online). The post-save
+    # consume still makes the final decision.
+    if limit is None:
+        return
+
+    if used >= limit:
+
+        logger.warning(
+            "MY CLOUD USAGE LIMIT REACHED (pre-check): %s %s/%s",
+            operation,
+            used,
+            limit,
+        )
+
+        raise HTTPException(
+            status_code=429,
+            detail=f"Daily {operation} limit reached.",
+        )
 
 
 def get_or_create_device_id() -> str:
 
-    if os.path.exists(
-        DEVICE_ID_FILE
-    ):
+    existing = _read_secret(DEVICE_ID_FILE)
 
-        with open(
-            DEVICE_ID_FILE,
-            "r",
-            encoding="utf-8"
-        ) as f:
+    if existing:
 
-            return f.read().strip()
+        return existing
 
-    new_id = (
-        f"laptop-{uuid.uuid4().hex[:8]}"
-    )
+    new_id = f"laptop-{uuid.uuid4().hex[:8]}"
 
-    with open(
-        DEVICE_ID_FILE,
-        "w",
-        encoding="utf-8"
-    ) as f:
-
-        f.write(
-            new_id
-        )
+    # S10: an identifier, not a secret - may fall back to a plain file.
+    _write_secret(DEVICE_ID_FILE, new_id, allow_unprotected=True)
 
     return new_id
 
@@ -1888,55 +3219,242 @@ def get_or_create_device_id() -> str:
 # Online Backend Registration
 # =========================================================
 
-def register_with_online_backend(
-    user_token: str,
-    tunnel_url: str | None = None
-):
 
+def _registration_detail(res) -> str:
+    try:
+        body = res.json()
+        if isinstance(body, dict) and isinstance(body.get("detail"), str):
+            return body["detail"]
+    except Exception:
+        pass
+    return (res.text or "")[:200]
+
+
+def _record_registration_failure(res) -> None:
+    # D54: remember why the online backend refused registration so
+    # pair_device() can tell the phone the real reason.
+    global _last_registration_failure
+
+    detail = _registration_detail(res)
+
+    if res.status_code == 403:
+        kind = "limit"
+    elif res.status_code == 409:
+        kind = "removed"
+    elif res.status_code == 401:
+        kind = "auth"
+    elif res.status_code >= 500:
+        kind = "unreachable"
+    else:
+        kind = "other"
+
+    _last_registration_failure = (kind, f"{res.status_code}: {detail}" if kind == "other" else detail)
+
+
+def _refresh_rate_limited_message() -> str | None:
+    # P3: a 429 from the laptop's own token refresh is a wait, not an
+    # expired sign-in.
+    if _last_refresh_failure and _last_refresh_failure[0] == 429:
+        wait = _last_refresh_failure[1]
+        when = f"Wait {wait} seconds" if wait > 0 else "Wait a few minutes"
+        return f"Too many sign-in attempts from this laptop. {when}, then try again."
+    return None
+
+
+def reactivate_removed_laptop(user_token: str) -> None:
+    """
+    D60: the user confirmed on the phone that they want this removed
+    laptop back. Ask the online backend to reactivate it for the
+    account that owns user_token (the token pairing just checked).
+
+    Returns only when the device is active again. Any refusal raises an
+    HTTPException with a message the phone can show. The backend checks
+    that the laptop belongs to this account and applies the Basic
+    one-laptop limit, so neither is decided here.
+    """
+    device_id = get_or_create_device_id()
+    url = f"{ONLINE_BACKEND_URL}/api/v1/devices/{device_id}/reactivate"
+
+    try:
+        res = requests.post(
+            url,
+            headers={"Authorization": f"Bearer {user_token}"},
+            timeout=15,
+        )
+    except requests.RequestException as e:
+        logger.warning(
+            "Could not reach Online Backend to reactivate during pairing: %s", e
+        )
+        raise CodedHTTPException(
+            status_code=503,
+            code="online_unreachable",
+            detail=(
+                "The laptop couldn't reach My Cloud online. Check its "
+                "internet connection and try again."
+            ),
+        )
+
+    if res.status_code == 200:
+        set_reactivation_required(False)
+        logger.info("Laptop reactivated during pairing: device_id=%s", device_id)
+        return
+
+    detail = _registration_detail(res)
+    logger.warning(
+        "Reactivation during pairing refused (%s): %s", res.status_code, detail
+    )
+
+    if res.status_code == 403:
+        base = detail.strip() or "Your plan does not allow another active laptop."
+        if not base.endswith("."):
+            base += "."
+        raise HTTPException(
+            status_code=403,
+            detail=f"{base} Remove your other laptop from your account, then pair again.",
+        )
+
+    if res.status_code == 404:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                "This laptop isn't on the account you're signed in to, so it "
+                "can't be reactivated. Sign in with the account it was paired to."
+            ),
+        )
+
+    if res.status_code == 401:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Your sign-in expired. Sign out of the app and back in, "
+                "then pair again."
+            ),
+        )
+
+    if res.status_code == 429:
+        message = "Too many attempts. Wait a moment, then try again."
+        try:
+            body = res.json()
+            inner = body.get("detail") if isinstance(body, dict) else None
+            if isinstance(inner, dict) and isinstance(inner.get("message"), str):
+                message = inner["message"]
+            elif isinstance(inner, str):
+                message = inner
+        except Exception:
+            pass
+        raise HTTPException(status_code=429, detail=message)
+
+    raise HTTPException(
+        status_code=502,
+        detail=(
+            f"The laptop couldn't be reactivated (error {res.status_code}). "
+            "Please try again."
+        ),
+    )
+
+
+def raise_registration_error() -> None:
+    """
+    D54: stop pairing with a message the phone can show, instead of
+    carrying on to a refresh-session request that cannot succeed.
+    """
+    kind, detail = _last_registration_failure or ("other", "unknown error")
+
+    if kind == "limit":
+        base = detail.strip() or "Your plan does not allow another laptop."
+        if not base.endswith("."):
+            base += "."
+        raise HTTPException(
+            status_code=403,
+            detail=f"{base} Remove your old laptop from your account, then pair again.",
+        )
+
+    if kind == "removed":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This laptop was removed from your account. "
+                "Reactivate it, then pair again."
+            ),
+        )
+
+    if kind == "rate_limited":
+        raise HTTPException(status_code=429, detail=detail)
+
+    if kind == "auth":
+        # 400, not 401: the phone's laptop session is not the problem.
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Your sign-in expired. Sign out of the app and back in, "
+                "then pair again."
+            ),
+        )
+
+    if kind == "unreachable":
+        raise CodedHTTPException(
+            status_code=503,
+            code="online_unreachable",
+            detail=(
+                "The laptop couldn't reach My Cloud online. Check its "
+                "internet connection and try again."
+            ),
+        )
+
+    raise HTTPException(
+        status_code=502,
+        detail=(
+            f"The laptop couldn't register with your account ({detail}). "
+            "Please try again."
+        ),
+    )
+
+
+def register_with_online_backend(user_token: str, tunnel_url: str | None = None):
     """
     Registers this local server instance
     with the central online backend.
     """
 
-    device_id = (
-        get_or_create_device_id()
-    )
+    global _last_registration_failure
+    _last_registration_failure = None
 
-    device_name = (
-        socket.gethostname()
-    )
+    device_id = get_or_create_device_id()
 
-    local_ip = (
-        get_local_ip()
-    )
+    device_name = socket.gethostname()
 
-    url = (
-        f"{ONLINE_BACKEND_URL}"
-        "/api/v1/devices/register"
-    )
+    local_ip = get_local_ip()
 
-    headers = {
-        "Authorization":
-            f"Bearer {user_token}"
-    }
+    url = f"{ONLINE_BACKEND_URL}" "/api/v1/devices/register"
 
     payload = {
         "device_id": device_id,
         "device_name": device_name,
         "local_ip": local_ip,
-        "tunnel_url": tunnel_url
+        "tunnel_url": tunnel_url,
     }
+
+    logger.info("REGISTERING ONLINE: tunnel_url=%s", tunnel_url)
+
+    def send_registration(token: str):
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # 15 s: the online backend can take several seconds to wake up.
+        return requests.post(url, json=payload, headers=headers, timeout=15)
 
     try:
 
-        res = requests.post(
-            url,
-            json=payload,
-            headers=headers,
-            timeout=5
-        )
+        # -------------------------------------------------
+        # First registration attempt
+        # -------------------------------------------------
+
+        res = send_registration(user_token)
 
         if res.status_code == 200:
+
+            # A successful registration clears any prior
+            # reactivation-required state.
+            set_reactivation_required(False)
 
             logger.info(
                 "Successfully registered device "
@@ -1944,74 +3462,258 @@ def register_with_online_backend(
                 "Control Backend.",
                 device_name,
                 device_id,
-                local_ip
+                local_ip,
             )
 
-        else:
+            return True
+
+        # -------------------------------------------------
+        # Online JWT expired
+        # -------------------------------------------------
+
+        if res.status_code == 401:
+
+            logger.warning("Online registration token expired. " "Trying refresh...")
+
+            refreshed_token = refresh_online_access_token()
+
+            if refreshed_token:
+
+                logger.info(
+                    "Online access token refreshed. " "Retrying registration..."
+                )
+
+                res = send_registration(refreshed_token)
+
+                if res.status_code == 200:
+
+                    set_reactivation_required(False)
+
+                    logger.info(
+                        "Successfully registered device "
+                        "'%s' (%s) at %s after token refresh.",
+                        device_name,
+                        device_id,
+                        local_ip,
+                    )
+
+                    return True
+
+                logger.warning(
+                    "Registration retry failed: " "%s - %s", res.status_code, res.text
+                )
+
+                _record_registration_failure(res)
+
+                return False
+
+            logger.warning("Could not refresh online access token.")
+
+            limited = _refresh_rate_limited_message()
+            if limited:
+                _last_registration_failure = ("rate_limited", limited)
+            else:
+                _last_registration_failure = ("auth", "online sign-in expired")
+
+            return False
+
+        # -------------------------------------------------
+        # Device removed from the account -> reactivation
+        # required. The backend answers normal registration
+        # with 409 in exactly this case.
+        # -------------------------------------------------
+
+        if res.status_code == 409:
+
+            set_reactivation_required(True)
 
             logger.warning(
-                "Failed to register device: "
-                "%s - %s",
-                res.status_code,
-                res.text
+                "Device registration refused (409): this laptop was "
+                "removed from the account and must be reactivated."
             )
+
+            _record_registration_failure(res)
+
+            return False
+
+        # -------------------------------------------------
+        # Other registration failure
+        # -------------------------------------------------
+
+        logger.warning(
+            "Failed to register device: " "%s - %s", res.status_code, res.text
+        )
+
+        _record_registration_failure(res)
+
+        return False
 
     except Exception as e:
 
         logger.warning(
-            "Could not reach Online Control "
-            "Backend at %s: %s",
-            ONLINE_BACKEND_URL,
-            e
+            "Could not reach Online Control " "Backend at %s: %s", ONLINE_BACKEND_URL, e
         )
+
+        _last_registration_failure = ("unreachable", str(e))
+
+        return False
 
 
 # =========================================================
 # Get Online User
 # =========================================================
 
-def get_online_user(
-    user_token
-):
 
+def refresh_online_access_token() -> bool:
+    global _online_user_token, _online_refresh_token, _last_refresh_failure
+
+    _last_refresh_failure = None
+
+    if not _online_refresh_token:
+        logger.warning("No online refresh token available.")
+        return False
+
+    try:
+        response = requests.post(
+            f"{ONLINE_BACKEND_URL}/api/v1/auth/refresh",
+            json={"refresh_token": _online_refresh_token},
+            timeout=10,
+        )
+
+        if response.status_code != 200:
+            logger.warning(
+                "Online token refresh failed: %s - %s",
+                response.status_code,
+                response.text,
+            )
+
+            retry_after = 0
+            if response.status_code == 429:
+                try:
+                    retry_after = int(response.json()["detail"]["retry_after"])
+                except Exception:
+                    try:
+                        retry_after = int(response.headers.get("Retry-After", "0"))
+                    except ValueError:
+                        retry_after = 0
+
+            _last_refresh_failure = (response.status_code, retry_after)
+
+            # P2: 401 (revoked, invalid, expired) and 403 (device
+            # revoked) mean this refresh token can never work again.
+            # Delete it so it is not retried at every start, which only
+            # builds up the online backend's lockout. The next
+            # successful pairing creates a new refresh session.
+            if response.status_code in (401, 403):
+                _online_refresh_token = None
+                try:
+                    if os.path.exists(REFRESH_TOKEN_FILE):
+                        os.remove(REFRESH_TOKEN_FILE)
+                except OSError as e:
+                    logger.error("Failed to delete online refresh token: %s", e)
+                logger.warning(
+                    "Online refresh token is no longer valid and was deleted. "
+                    "Pair the phone again to create a new one."
+                )
+
+            return False
+
+        data = response.json()
+
+        new_token = data.get("token")
+
+        if not new_token:
+            logger.warning("Online backend did not return " "a new access token.")
+            return False
+
+        _online_user_token = new_token
+
+        save_online_user_token(new_token)
+
+        logger.info("Online access token refreshed successfully.")
+
+        return True
+
+    except requests.RequestException as e:
+        logger.warning(
+            "Could not reach Online Backend " "for token refresh: %s",
+            e,
+        )
+        _last_refresh_failure = (0, 0)
+        return False
+
+
+def get_online_user(user_token):
     """
     Gets the online account associated
     with the JWT.
+
+    If the access token has expired,
+    automatically refresh it and retry.
     """
+
+    global _online_user_token
 
     try:
 
         response = requests.get(
-            f"{ONLINE_BACKEND_URL}"
-            "/api/v1/auth/me",
-
-            headers={
-                "Authorization":
-                    f"Bearer {user_token}"
-            },
-
+            f"{ONLINE_BACKEND_URL}" "/api/v1/auth/me",
+            headers={"Authorization": f"Bearer {user_token}"},
             timeout=10,
         )
+
+        # -------------------------------------------------
+        # Access token expired/invalid
+        # -------------------------------------------------
+
+        if response.status_code == 401:
+
+            logger.info("Online access token expired. " "Attempting automatic refresh.")
+
+            if refresh_online_access_token():
+
+                response = requests.get(
+                    f"{ONLINE_BACKEND_URL}" "/api/v1/auth/me",
+                    headers={"Authorization": f"Bearer {_online_user_token}"},
+                    timeout=10,
+                )
+
+            else:
+
+                limited = _refresh_rate_limited_message()
+                if limited:
+                    raise HTTPException(status_code=429, detail=limited)
+                raise HTTPException(
+                    status_code=401,
+                    detail=("Online account session " "has expired."),
+                )
+
+        # -------------------------------------------------
+        # Final authentication check
+        # -------------------------------------------------
 
         if response.status_code != 200:
 
             raise HTTPException(
                 status_code=401,
-                detail=(
-                    "Invalid online "
-                    "account token"
-                ),
+                detail=("Invalid online " "account token"),
             )
 
-        return response.json()
+        data = response.json()
+
+        if "user" in data:
+            return data["user"]
+
+        return data
 
     except requests.RequestException:
 
-        raise HTTPException(
+        raise CodedHTTPException(
             status_code=503,
+            code="online_unreachable",
             detail=(
-                "Could not reach "
-                "Online Backend"
+                "The laptop couldn't reach My Cloud online. Check its "
+                "internet connection and try again."
             ),
         )
 
@@ -2023,47 +3725,31 @@ def get_online_user(
 def register_user():
     raise HTTPException(
         status_code=410,
-        detail="Legacy local registration is disabled. Use online account registration and laptop pairing."
+        detail="Legacy local registration is disabled. Use online account registration and laptop pairing.",
     )
+
+
 # =========================================================
 # Device Registration
 # =========================================================
 
+
 @app.post("/api/v1/devices/register")
 def register_device(
-
     device: DeviceRegister,
-
-    current_user: UserModel = Depends(
-        require_auth
-    ),
-
-    db: Session = Depends(
-        get_db
-    ),
-
+    current_user: UserModel = Depends(require_auth),
+    db: Session = Depends(get_db),
 ):
-
     """
     Manual re-registration/rename for an
     already-authenticated user.
     """
 
-    paired = try_pair_device(
-        db,
-        current_user,
-        device.device_name,
-        device.device_token
-    )
+    paired = try_pair_device(db, current_user, device.device_name, device.device_token)
 
     return {
-        "message":
-            "Device registered successfully.",
-
-        "device_id":
-            paired.id
-            if paired
-            else None
+        "message": "Device registered successfully.",
+        "device_id": paired.id if paired else None,
     }
 
 
@@ -2071,32 +3757,27 @@ def register_device(
 # Startup Online Registration
 # =========================================================
 
+
 @app.on_event("startup")
 def on_startup():
 
-    logger.info(
-        "My Cloud Local File Server "
-        "is starting..."
-    )
-    
+    logger.info("My Cloud Local File Server " "is starting...")
+
     load_online_user_token()
+    load_online_refresh_token()
 
-    online_token = os.getenv(
-        "ONLINE_USER_TOKEN"
-    )
-    
-    
+    if _online_user_token:
 
-    if online_token:
-
-        register_with_online_backend(
-            online_token
+        logger.info(
+            "Online user token restored. "
+            "Waiting for Cloudflare tunnel URL "
+            "before registering device."
         )
 
     else:
 
         logger.info(
-            "ONLINE_USER_TOKEN not set. "
+            "Online user token not available. "
             "Skipping automatic online "
             "registration on boot."
         )
@@ -2106,62 +3787,127 @@ def on_startup():
 # Pairing
 # =========================================================
 
+
 class PairRequest(BaseModel):
 
     pairing_code: str
 
     user_token: str
 
+    # D60: set by the phone only after the user confirmed they want
+    # this removed laptop reactivated. Defaults to False, so older
+    # app versions behave exactly as before.
+    reactivate: bool = False
 
-def get_or_create_local_user(
-    db: Session,
-    online_user
-):
 
+def get_or_create_local_user(db: Session, online_user):
     """
-    Find or create the local user
-    for an online account.
+    Find or create the local user for an online account.
+
+    Identity is resolved by the STABLE online account id, never by
+    username: online usernames are not unique, so matching on them could
+    collapse two different accounts onto one local user (and thus one
+    set of files, sessions and quota).
+
+    The online id -> local user link is remembered in the pairing record
+    (a small on-disk file), so no change to the database schema and no
+    data migration are needed.
+
+    Rules, in order:
+
+      1. If the pairing record already links THIS online id to a local
+         user that still exists, reuse it.
+      2. Otherwise create a NEW local user for this online id — never
+         adopt a different account's local user.
+      3. Only if there is no usable online id (a legacy/defensive path)
+         do we fall back to the previous username match, so existing
+         installs keep working.
     """
 
-    user = (
-        db.query(UserModel)
-        .filter(
-            UserModel.username
-            == online_user["username"]
+    import secrets as _secrets
+
+    online_id = None
+
+    try:
+        raw_id = online_user.get("id") if isinstance(online_user, dict) else None
+
+        if raw_id is not None:
+            online_id = int(raw_id)
+
+    except (TypeError, ValueError):
+        online_id = None
+
+    # ---- 1. Reuse the local user this online id is already linked to ----
+
+    if online_id is not None:
+
+        record = load_pairing_record()
+
+        if record and record.get("online_user_id") == online_id:
+
+            linked_local_id = record.get("local_user_id")
+
+            if linked_local_id is not None:
+
+                linked_user = (
+                    db.query(UserModel).filter(UserModel.id == linked_local_id).first()
+                )
+
+                if linked_user:
+                    return linked_user
+
+    # ---- 2/3. Create a new local user, or fall back to username ----
+
+    username = None
+
+    if isinstance(online_user, dict):
+        username = online_user.get("username")
+
+    if online_id is None:
+
+        # Legacy/defensive path: no stable id available, keep the old
+        # username-based behaviour so we never lock an existing user out.
+        if username:
+            user = db.query(UserModel).filter(UserModel.username == username).first()
+
+            if user:
+                return user
+
+    if not username:
+        # Build a deterministic, collision-resistant local username so we
+        # always have a value for the NOT NULL column. Stored locally only;
+        # never shown as the account identity.
+        username = (
+            f"account-{online_id}"
+            if online_id is not None
+            else ("account-" + _secrets.token_hex(8))
         )
-        .first()
+
+    # If a local row already holds this exact username (e.g. a re-pair
+    # before the pairing record was written), reuse it only when the
+    # online id genuinely matches — otherwise make the name unique.
+    existing_by_name = (
+        db.query(UserModel).filter(UserModel.username == username).first()
     )
 
-    if user:
+    if existing_by_name:
+        username = f"{username}-{_secrets.token_hex(4)}"
 
-        return user
-
-    random_password = (
-        secrets.token_urlsafe(32)
-    )
+    random_password = _secrets.token_urlsafe(32)
 
     salt = _make_salt()
 
     user = UserModel(
-        username=online_user["username"],
-
-        password_hash=_hash_password(
-            random_password,
-            salt
-        ),
-
+        username=username,
+        password_hash=_hash_password(random_password, salt),
         password_salt=salt,
     )
 
-    db.add(
-        user
-    )
+    db.add(user)
 
     db.commit()
 
-    db.refresh(
-        user
-    )
+    db.refresh(user)
 
     return user
 
@@ -2170,17 +3916,13 @@ def get_or_create_local_user(
 # Pair Device Endpoint
 # =========================================================
 
+
 @app.post("/api/v1/system/pair")
 def pair_device(
-
     pair_req: PairRequest,
-
-    db: Session = Depends(
-        get_db
-    ),
-
+    request: Request,
+    db: Session = Depends(get_db),
 ):
-
     """
     Pairs this laptop with the user's
     online account.
@@ -2195,49 +3937,149 @@ def pair_device(
     Failed pairing-code attempts are
     rate-limited to prevent brute-force
     guessing.
+
+    If the supplied online access token
+    has expired, get_online_user() refreshes
+    it automatically. The refreshed token is
+    then used for the remainder of pairing.
     """
 
     # -----------------------------------------------------
     # 1. Validate pairing code
     # -----------------------------------------------------
 
-    check_pairing_attempt(
-        pair_req.pairing_code
-    )
+    check_pairing_attempt(pair_req.pairing_code, pairing_source(request))
 
     # -----------------------------------------------------
     # 2. Identify online account
     # -----------------------------------------------------
 
-    online_user = get_online_user(
-        pair_req.user_token
-    )
-
     global _online_user_token
-    _online_user_token = pair_req.user_token
-    
-    save_online_user_token(
-    pair_req.user_token
-)
+
+    # P1: remember the laptop's saved token before checking the
+    # phone's. get_online_user() only changes it when the phone's
+    # token was rejected and a refresh succeeded.
+    token_before_check = _online_user_token
+
+    online_user = get_online_user(pair_req.user_token)
+
+    # P1: the phone's token proves who is pairing right now, so use it
+    # whenever it was accepted. Before this fix, a stale token loaded
+    # at startup also "differed" from the phone's and was wrongly kept,
+    # so registration ran with an expired token and pairing failed.
+    if _online_user_token is not None and _online_user_token != token_before_check:
+        active_online_token = _online_user_token  # refreshed just now
+    else:
+        active_online_token = pair_req.user_token
+
+    _online_user_token = active_online_token
+
+    save_online_user_token(active_online_token)
 
     # -----------------------------------------------------
     # 3. Register laptop online
     # -----------------------------------------------------
 
-    register_with_online_backend(
-      pair_req.user_token,
-      get_tunnel_url()
-)
+    # D54: pairing cannot work if the laptop is not registered to
+    # this account, so stop here and tell the phone why.
+    registered = register_with_online_backend(
+        active_online_token,
+        get_tunnel_url(),
+    )
+
+    # D60: this laptop was removed from the account. Reactivate it only
+    # when the phone says the user confirmed it, then register again.
+    # Without that confirmation the phone gets the 409 below and asks.
+    if (
+        not registered
+        and pair_req.reactivate
+        and _last_registration_failure is not None
+        and _last_registration_failure[0] == "removed"
+    ):
+        reactivate_removed_laptop(active_online_token)
+        registered = register_with_online_backend(
+            active_online_token,
+            get_tunnel_url(),
+        )
+
+    if not registered:
+        raise_registration_error()
+
     # -----------------------------------------------------
     # 4. Create/find local user
     # -----------------------------------------------------
 
-    local_user = (
-        get_or_create_local_user(
-            db,
-            online_user
-        )
+    local_user = get_or_create_local_user(
+        db,
+        online_user,
     )
+
+    # -----------------------------------------------------
+    # Single-account enforcement.
+    #
+    # This laptop serves ONE online account at a time. If this
+    # pairing is for a DIFFERENT account than the one currently
+    # recorded, the previous account has been superseded: drop its
+    # local sessions so no stale session can run under this
+    # account's online token, and reset the shared subscription
+    # cache so the previous account's plan cannot bleed through.
+    #
+    # A same-account re-pair is a no-op here (idempotent), so the
+    # existing device/session refresh flow is unchanged.
+    # -----------------------------------------------------
+
+    # The stable ONLINE account id for this pairing. Used both to detect a
+    # genuine account change and to remember the online-id -> local-user
+    # link so the same account always resolves to the same local user.
+    try:
+        online_account_id = int(online_user.get("id"))
+    except (TypeError, ValueError, AttributeError):
+        online_account_id = None
+
+    previous_record = load_pairing_record()
+
+    previous_paired_user_id = (
+        previous_record.get("local_user_id") if previous_record else None
+    )
+
+    previous_online_id = (
+        previous_record.get("online_user_id") if previous_record else None
+    )
+
+    # A change of ACCOUNT is judged on the stable online id when both are
+    # known: two online accounts may share a username, so username must
+    # never be the basis for "same account". If either side lacks an
+    # online id, fall back to the local-user comparison.
+    account_changed = False
+
+    if previous_record is not None:
+
+        if previous_online_id is not None and online_account_id is not None:
+            account_changed = previous_online_id != online_account_id
+
+        elif previous_paired_user_id is not None:
+            account_changed = previous_paired_user_id != local_user.id
+
+    if account_changed and previous_paired_user_id is not None:
+
+        removed = (
+            db.query(SessionModel)
+            .filter(SessionModel.user_id == previous_paired_user_id)
+            .delete(synchronize_session=False)
+        )
+
+        db.commit()
+
+        reset_subscription_cache()
+
+        logger.warning(
+            "Laptop re-paired to a different account: "
+            "previous user_id=%s superseded, %s session(s) revoked.",
+            previous_paired_user_id,
+            removed,
+        )
+
+    save_active_pairing(local_user.id, online_account_id)
 
     # -----------------------------------------------------
     # 5. Create/find local DeviceModel
@@ -2251,19 +4093,37 @@ def pair_device(
     # to the device and therefore revoked.
     # -----------------------------------------------------
 
-    local_device_id = (
-        get_or_create_device_id()
+    local_device_id = get_or_create_device_id()
+
+    local_device_name = socket.gethostname()
+
+    # -----------------------------------------------------
+    # Create long-lived online refresh session
+    # -----------------------------------------------------
+
+    refresh_token = request_online_refresh_token(
+        active_online_token,
+        local_device_id,
     )
 
-    local_device_name = (
-        socket.gethostname()
-    )
+    if not refresh_token:
+
+        raise CodedHTTPException(
+            status_code=503,
+            code="refresh_session_failed",
+            detail=(
+                "Pairing couldn't finish: the laptop couldn't set up its "
+                "sign-in with My Cloud online. Try pairing again."
+            ),
+        )
+
+    save_online_refresh_token(refresh_token)
 
     device = try_pair_device(
         db,
         local_user,
         local_device_name,
-        local_device_id
+        local_device_id,
     )
 
     # -----------------------------------------------------
@@ -2273,32 +4133,10 @@ def pair_device(
     local_token = issue_session(
         db,
         local_user.id,
-        device_id=device.id
+        device_id=device.id,
     )
-
-    logger.info(
-        "Laptop successfully paired with "
-        "online user '%s'.",
-        online_user["username"]
-    )
-
-    # -----------------------------------------------------
-    # 7. Return local session token
-    # -----------------------------------------------------
-
     return {
-
-        "status":
-            "success",
-
-        "message":
-            "Laptop paired successfully",
-
-        "local_token":
-            local_token,
-
-        "user":
-            online_user,
+        "local_token": local_token,
     }
 
 
@@ -2306,46 +4144,21 @@ def pair_device(
 # Devices
 # =========================================================
 
+
 @app.get("/api/v1/devices")
 def list_devices(
-
-    current_user: UserModel = Depends(
-        require_auth
-    ),
-
-    db: Session = Depends(
-        get_db
-    )
-
+    current_user: UserModel = Depends(require_auth), db: Session = Depends(get_db)
 ):
 
-    devices = (
-        db.query(DeviceModel)
-        .filter(
-            DeviceModel.user_id
-            == current_user.id
-        )
-        .all()
-    )
+    devices = db.query(DeviceModel).filter(DeviceModel.user_id == current_user.id).all()
 
     return [
-
         {
             "id": d.id,
-
-            "device_name":
-                d.device_name,
-
-            "is_active":
-                d.is_active,
-
-            "paired_at": (
-                d.created_at.isoformat()
-                if d.created_at
-                else None
-            ),
+            "device_name": d.device_name,
+            "is_active": d.is_active,
+            "paired_at": (d.created_at.isoformat() if d.created_at else None),
         }
-
         for d in devices
     ]
 
@@ -2354,41 +4167,23 @@ def list_devices(
 # Revoke Device
 # =========================================================
 
-@app.delete(
-    "/api/v1/devices/{device_id}"
-)
+
+@app.delete("/api/v1/devices/{device_id}")
 def revoke_device(
-
     device_id: int,
-
-    current_user: UserModel = Depends(
-        require_auth
-    ),
-
-    db: Session = Depends(
-        get_db
-    )
-
+    current_user: UserModel = Depends(require_auth),
+    db: Session = Depends(get_db),
 ):
 
     device = (
         db.query(DeviceModel)
-        .filter(
-            DeviceModel.id
-            == device_id,
-
-            DeviceModel.user_id
-            == current_user.id
-        )
+        .filter(DeviceModel.id == device_id, DeviceModel.user_id == current_user.id)
         .first()
     )
 
     if not device:
 
-        raise HTTPException(
-            status_code=404,
-            detail="Device not found."
-        )
+        raise HTTPException(status_code=404, detail="Device not found.")
 
     # -----------------------------------------------------
     # Disable device
@@ -2403,34 +4198,24 @@ def revoke_device(
 
     (
         db.query(SessionModel)
-        .filter(
-            SessionModel.device_id
-            == device.id
-        )
-        .delete(
-            synchronize_session=False
-        )
+        .filter(SessionModel.device_id == device.id)
+        .delete(synchronize_session=False)
     )
 
     db.commit()
 
     logger.info(
-        "Device revoked: '%s' (id=%s) "
-        "for user '%s'",
+        "Device revoked: '%s' (id=%s) " "for user '%s'",
         device.device_name,
         device.id,
-        current_user.username
+        current_user.username,
     )
 
     return {
-
-        "status":
-            "success",
-
+        "status": "success",
         "message": (
-            f"Device '{device.device_name}' "
-            "has been signed out and blocked."
-        )
+            f"Device '{device.device_name}' " "has been signed out and blocked."
+        ),
     }
 
 
@@ -2438,10 +4223,8 @@ def revoke_device(
 # Canonical Path Security
 # =========================================================
 
-def _canonical_path(
-    path: str
-) -> str:
 
+def _canonical_path(path: str) -> str:
     """
     Converts a path into its canonical form.
 
@@ -2453,187 +4236,242 @@ def _canonical_path(
     case-insensitive on Windows.
     """
 
-    return os.path.normcase(
-        os.path.realpath(
-            os.path.abspath(
-                path
-            )
-        )
-    )
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
 
 
 # =========================================================
 # Allowed Folders
 # =========================================================
 
+
 @app.post("/api/v1/folders/allow")
 def allow_folder(
-
     folder: FolderAdd,
-
-    current_user: UserModel = Depends(
-        require_auth
-    ),
-
-    db: Session = Depends(
-        get_db
-    )
-
+    current_user: UserModel = Depends(require_auth),
+    db: Session = Depends(get_db),
 ):
+
+    # -----------------------------------------------------
+    # Validate alias
+    # -----------------------------------------------------
+
+    alias = (folder.folder_alias or "").strip()
+
+    if not alias:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Give this folder a name.",
+        )
+
+    if len(alias) > 64:
+
+        raise HTTPException(
+            status_code=400,
+            detail="That folder name is too long.",
+        )
 
     # -----------------------------------------------------
     # Validate path exists
     # -----------------------------------------------------
 
-    if (
-        not os.path.exists(
-            folder.absolute_path
-        )
-        or not os.path.isdir(
-            folder.absolute_path
-        )
+    if not os.path.exists(folder.absolute_path) or not os.path.isdir(
+        folder.absolute_path
     ):
 
         raise HTTPException(
-            status_code=400,
-            detail=(
-                "Invalid absolute path "
-                "on server."
-            )
+            status_code=400, detail=("Invalid absolute path " "on server.")
         )
 
     # -----------------------------------------------------
     # Store canonical path
     # -----------------------------------------------------
 
-    canonical_path = _canonical_path(
-        folder.absolute_path
-    )
+    canonical_path = _canonical_path(folder.absolute_path)
+
+    # -----------------------------------------------------
+    # The folder must live inside the My Cloud root.
+    #
+    # This is what stops a paired phone from adding
+    # C:\\ or any other arbitrary Windows directory.
+    # -----------------------------------------------------
+
+    if not is_inside_sandbox(canonical_path):
+
+        logger.warning(
+            "Rejected allowed-folder request outside the " "My Cloud root: %s",
+            canonical_path,
+        )
+
+        raise HTTPException(
+            status_code=403,
+            detail=("That folder is outside the My Cloud folder on " "your laptop."),
+        )
+
+    canonical_path = os.path.normpath(canonical_path)
 
     existing = (
         db.query(AllowedFolderModel)
-        .filter(
-            AllowedFolderModel.absolute_path
-            == canonical_path
-        )
+        .filter(AllowedFolderModel.absolute_path == canonical_path)
         .first()
     )
 
     if existing:
 
-        return {
-            "message":
-                "Folder is already allowed.",
-
-            "folder_id":
-                existing.id
-        }
+        return {"message": "Folder is already allowed.", "folder_id": existing.id}
 
     new_folder = AllowedFolderModel(
-
-        folder_alias=
-            folder.folder_alias,
-
-        absolute_path=
-            canonical_path
+        folder_alias=folder.folder_alias, absolute_path=canonical_path
     )
 
-    db.add(
-        new_folder
-    )
+    db.add(new_folder)
 
     db.commit()
 
-    db.refresh(
-        new_folder
-    )
+    db.refresh(new_folder)
 
     logger.info(
-        "Folder allowed: '%s' -> %s",
-        folder.folder_alias,
-        new_folder.absolute_path
+        "Folder allowed: '%s' -> %s", folder.folder_alias, new_folder.absolute_path
     )
 
-    return {
-
-        "message":
-            "Folder added to allowed list.",
-
-        "folder_id":
-            new_folder.id
-    }
+    return {"message": "Folder added to allowed list.", "folder_id": new_folder.id}
 
 
 # =========================================================
 # List Allowed Folders
 # =========================================================
 
+
 @app.get("/api/v1/folders/allowed")
 def list_allowed_folders(
-
-    current_user: UserModel = Depends(
-        require_auth
-    ),
-
-    db: Session = Depends(
-        get_db
-    )
-
+    current_user: UserModel = Depends(require_auth), db: Session = Depends(get_db)
 ):
 
     folders = (
-        db.query(AllowedFolderModel)
-        .filter(
-            AllowedFolderModel.is_active
-            == True
-        )
-        .all()
+        db.query(AllowedFolderModel).filter(AllowedFolderModel.is_active == True).all()
     )
 
     return [
-
-        {
-            "id":
-                f.id,
-
-            "alias":
-                f.folder_alias,
-
-            "path":
-                f.absolute_path
-        }
-
-        for f in folders
+        {"id": f.id, "alias": f.folder_alias, "path": f.absolute_path} for f in folders
     ]
+
+
+# =========================================================
+# Remove Allowed Folder
+# =========================================================
+#
+# Soft-deletes a sub-scope. The folder on disk is never
+# touched - My Cloud simply stops serving it.
+
+
+@app.delete("/api/v1/folders/allowed/{folder_id}")
+def remove_allowed_folder(
+    folder_id: int,
+    current_user: UserModel = Depends(require_auth),
+    db: Session = Depends(get_db),
+):
+
+    root = require_sandbox_root()
+
+    folder = (
+        db.query(AllowedFolderModel)
+        .filter(
+            AllowedFolderModel.id == folder_id,
+            AllowedFolderModel.is_active == True,
+        )
+        .first()
+    )
+
+    if not folder:
+
+        raise HTTPException(status_code=404, detail="Folder not found.")
+
+    # -----------------------------------------------------
+    # The My Cloud root is permanent.
+    #
+    # Removing it would leave the account with no scope at
+    # all, which is indistinguishable from a broken server.
+    # -----------------------------------------------------
+
+    if _canonical_path(folder.absolute_path) == root:
+
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Your My Cloud folder is permanent. Remove the "
+                "folders inside it instead."
+            ),
+        )
+
+    folder.is_active = False
+
+    db.commit()
+
+    logger.info(
+        "Folder removed from allowed list: '%s' (%s)",
+        folder.folder_alias,
+        folder.absolute_path,
+    )
+
+    return {"status": "success", "folder_id": folder_id}
 
 
 # =========================================================
 # Restricted File System Access
 # =========================================================
 
-def is_path_allowed(
-    requested_path: str,
-    db: Session
-) -> bool:
+
+def is_path_allowed(requested_path: str, db: Session) -> bool:
+
+    # -----------------------------------------------------
+    # The My Cloud root is the hard boundary.
+    #
+    # This runs before the database lookup, so no row in
+    # allowed_folders can ever authorise a path outside it.
+    #
+    # Fail closed: if no root is configured, nothing is
+    # served. An empty allowed-folder list also serves
+    # nothing - access always requires an explicitly
+    # configured folder that passed validation.
+    # -----------------------------------------------------
+
+    if not SANDBOX_ROOT:
+
+        logger.warning(
+            "Denied request: no My Cloud root is configured (%s)",
+            requested_path,
+        )
+
+        return False
+
+    if not is_inside_sandbox(requested_path):
+
+        logger.warning("Blocked path outside the My Cloud root: %s", requested_path)
+
+        return False
 
     allowed_folders = (
-        db.query(
-            AllowedFolderModel
-        )
-        .filter(
-            AllowedFolderModel.is_active
-            == True
-        )
-        .all()
+        db.query(AllowedFolderModel).filter(AllowedFolderModel.is_active == True).all()
     )
+
+    # -----------------------------------------------------
+    # Strict: no explicitly allowed folder means no access.
+    # -----------------------------------------------------
+
+    if not allowed_folders:
+
+        logger.warning(
+            "Denied request: no allowed folder is configured (%s)",
+            requested_path,
+        )
+
+        return False
 
     # -----------------------------------------------------
     # Resolve requested path canonically.
     # -----------------------------------------------------
 
-    req_path_abs = _canonical_path(
-        requested_path
-    )
+    req_path_abs = _canonical_path(requested_path)
 
     # -----------------------------------------------------
     # Compare against every allowed root.
@@ -2641,46 +4479,29 @@ def is_path_allowed(
 
     for folder in allowed_folders:
 
-        allowed_abs = _canonical_path(
-            folder.absolute_path
-        )
+        allowed_abs = _canonical_path(folder.absolute_path)
 
-        if (
-            req_path_abs
-            == allowed_abs
-            or req_path_abs.startswith(
-                allowed_abs + os.sep
-            )
-        ):
+        if req_path_abs == allowed_abs or req_path_abs.startswith(allowed_abs + os.sep):
 
             return True
 
     return False
 
 
-def get_default_allowed_path(
-    db: Session
-) -> str:
+def get_default_allowed_path(db: Session) -> str:
+
+    # Refuse cleanly when the server has no root configured.
+    require_sandbox_root()
 
     allowed_folders = (
-        db.query(
-            AllowedFolderModel
-        )
-        .filter(
-            AllowedFolderModel.is_active
-            == True
-        )
-        .all()
+        db.query(AllowedFolderModel).filter(AllowedFolderModel.is_active == True).all()
     )
 
     if not allowed_folders:
 
         raise HTTPException(
             status_code=403,
-            detail=(
-                "No folders have been allowed "
-                "by the server owner yet."
-            )
+            detail=("No folders have been allowed " "by the server owner yet."),
         )
 
     return allowed_folders[0].absolute_path
@@ -2690,122 +4511,66 @@ def get_default_allowed_path(
 # Browse Files
 # =========================================================
 
-@app.get(
-    "/api/v1/files/browse",
-    response_model=DirectoryContents
-)
+
+@app.get("/api/v1/files/browse", response_model=DirectoryContents)
 def browse_files(
-
-    directory_path: Optional[str] = Query(
-        None
-    ),
-
-    current_user: UserModel = Depends(
-        require_subscription_access
-    ),
-    
-    db: Session = Depends(
-        get_db
-    )
-
+    directory_path: Optional[str] = Query(None),
+    current_user: UserModel = Depends(require_subscription_access),
+    db: Session = Depends(get_db),
 ):
 
-    target_path = (
-        directory_path
-        or get_default_allowed_path(
-            db
-        )
-    )
+    target_path = directory_path or get_default_allowed_path(db)
 
     # -----------------------------------------------------
     # Security check
     # -----------------------------------------------------
 
-    if not is_path_allowed(
-        target_path,
-        db
-    ):
+    if not is_path_allowed(target_path, db):
 
         logger.warning(
-            "Blocked browse attempt outside "
-            "allowed folders: %s",
-            target_path
+            "Blocked browse attempt outside " "allowed folders: %s", target_path
         )
 
         raise HTTPException(
             status_code=403,
-            detail=(
-                "Access denied: Directory is "
-                "outside allowed folders."
-            )
+            detail=("Access denied: Directory is " "outside allowed folders."),
         )
 
     # -----------------------------------------------------
     # Validate directory
     # -----------------------------------------------------
 
-    if (
-        not os.path.exists(
-            target_path
-        )
-        or not os.path.isdir(
-            target_path
-        )
-    ):
+    if not os.path.exists(target_path) or not os.path.isdir(target_path):
 
-        raise HTTPException(
-            status_code=404,
-            detail=(
-                "Directory path does not exist."
-            )
-        )
+        raise HTTPException(status_code=404, detail=("Directory path does not exist."))
 
     items = []
 
     try:
 
-        with os.scandir(
-            target_path
-        ) as entries:
+        with os.scandir(target_path) as entries:
 
             for entry in entries:
 
                 try:
 
-                    stat_info = entry.stat(
-                        follow_symlinks=False
-                    )
+                    stat_info = entry.stat(follow_symlinks=False)
 
-                    modified_iso = (
-                        datetime
-                        .fromtimestamp(
-                            stat_info.st_mtime
-                        )
-                        .isoformat()
-                    )
+                    modified_iso = datetime.fromtimestamp(
+                        stat_info.st_mtime
+                    ).isoformat()
 
                     items.append(
                         FileItem(
-
                             name=entry.name,
-
                             path=entry.path,
-
-                            is_directory=
-                                entry.is_dir(
-                                    follow_symlinks=False
-                                ),
-
+                            is_directory=entry.is_dir(follow_symlinks=False),
                             size_bytes=(
                                 stat_info.st_size
-                                if not entry.is_dir(
-                                    follow_symlinks=False
-                                )
+                                if not entry.is_dir(follow_symlinks=False)
                                 else 0
                             ),
-
-                            modified_time=
-                                modified_iso,
+                            modified_time=modified_iso,
                         )
                     )
 
@@ -2816,116 +4581,303 @@ def browse_files(
     except PermissionError:
 
         raise HTTPException(
-            status_code=403,
-            detail=(
-                "Permission denied accessing "
-                "this directory."
-            )
+            status_code=403, detail=("Permission denied accessing " "this directory.")
         )
 
     # -----------------------------------------------------
     # Directories first, then files alphabetically.
     # -----------------------------------------------------
 
-    items.sort(
-        key=lambda x: (
-            not x.is_directory,
-            x.name.lower()
-        )
-    )
+    items.sort(key=lambda x: (not x.is_directory, x.name.lower()))
 
-    return DirectoryContents(
-
-        current_path=target_path,
-
-        items=items
-    )
+    return DirectoryContents(current_path=target_path, items=items)
 
 
 # =========================================================
 # Download File
 # =========================================================
 
-@app.get(
-    "/api/v1/files/download"
-)
+
+@app.get("/api/v1/files/download")
 def download_file(
-
     file_path: str = Query(...),
-
-    current_user: UserModel = Depends(
-        require_subscription_access
-    ),
-   
-
-    db: Session = Depends(
-        get_db
-    )
-
+    current_user: UserModel = Depends(require_subscription_access),
+    db: Session = Depends(get_db),
 ):
 
     # -----------------------------------------------------
     # Security check
     # -----------------------------------------------------
 
-    if not is_path_allowed(
-        file_path,
-        db
-    ):
+    if not is_path_allowed(file_path, db):
 
         logger.warning(
-            "Blocked download attempt outside "
-            "allowed folders: %s",
-            file_path
+            "Blocked download attempt outside " "allowed folders: %s", file_path
         )
 
         raise HTTPException(
             status_code=403,
-            detail=(
-                "Access denied: File is "
-                "outside allowed folders."
-            )
+            detail=("Access denied: File is " "outside allowed folders."),
         )
+
+    # -----------------------------------------------------
+    # Canonicalise.
+    #
+    # is_path_allowed() resolved the path internally; the
+    # operation must use that SAME resolved value, or a
+    # symlink/junction swapped in after the check would be
+    # followed by the filesystem call.
+    # -----------------------------------------------------
+
+    file_path = _canonical_path(file_path)
 
     # -----------------------------------------------------
     # Validate file
     # -----------------------------------------------------
 
-    if (
-        not os.path.exists(
-            file_path
-        )
-        or os.path.isdir(
-            file_path
-        )
-    ):
+    if not os.path.exists(file_path) or os.path.isdir(file_path):
 
-        raise HTTPException(
-            status_code=404,
-            detail="File not found."
-        )
-        
-            # -----------------------------------------------------
+        raise HTTPException(status_code=404, detail="File not found.")
+
+    # -----------------------------------------------------
     # Check download usage
     # -----------------------------------------------------
 
     consume_online_usage("download")
 
-    logger.info(
-        "File downloaded: %s",
-        file_path
-    )
+    logger.info("File downloaded: %s", file_path)
 
     return FileResponse(
-
         path=file_path,
+        filename=os.path.basename(file_path),
+        media_type="application/octet-stream",
+    )
 
-        filename=os.path.basename(
-            file_path
-        ),
 
-        media_type=
-            "application/octet-stream"
+# =========================================================
+# File Preview (F1 + S8)
+# =========================================================
+#
+# Streams a file inline so the phone can show it without saving
+# it. Uses the same allowed-folders check and the same canonical
+# path as download_file(). Previews do NOT count toward the daily
+# download limit.
+#
+# Plans: images, PDFs and text on Basic and Premium; video on
+# Premium only (402 on Basic, which the app turns into the upgrade
+# dialog). Locked accounts are refused by require_subscription_access
+# exactly as downloads are. Other file types answer 415 so the app
+# offers Download instead.
+#
+# Supports HEAD (the app's "may I preview this?" check, which sends
+# no file data) and a single byte range (video seeking, and the
+# capped read for text files).
+
+_PREVIEW_IMAGE_TYPES = {
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "gif": "image/gif",
+    "webp": "image/webp",
+    "bmp": "image/bmp",
+    "heic": "image/heic",
+    "heif": "image/heif",
+}
+
+_PREVIEW_VIDEO_TYPES = {
+    "mp4": "video/mp4",
+    "webm": "video/webm",
+    "mov": "video/quicktime",
+    "m4v": "video/x-m4v",
+    "mkv": "video/x-matroska",
+    "avi": "video/x-msvideo",
+}
+
+# Text files are ALWAYS served as text/plain, whatever the
+# extension, so an .html or .js file is shown, never executed.
+_PREVIEW_TEXT_EXTS = {
+    "txt", "md", "csv", "log", "json", "xml", "yaml", "yml",
+    "ini", "cfg", "conf", "py", "dart", "js", "ts", "html", "css",
+}
+
+_PREVIEW_CHUNK = 64 * 1024
+
+
+def _preview_kind(path: str):
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+
+    if ext in _PREVIEW_IMAGE_TYPES:
+        return "image", _PREVIEW_IMAGE_TYPES[ext]
+
+    if ext in _PREVIEW_VIDEO_TYPES:
+        return "video", _PREVIEW_VIDEO_TYPES[ext]
+
+    if ext == "pdf":
+        return "pdf", "application/pdf"
+
+    if ext in _PREVIEW_TEXT_EXTS:
+        return "text", "text/plain; charset=utf-8"
+
+    return None, None
+
+
+def _parse_byte_range(header: Optional[str], size: int):
+    """
+    Parse a single "bytes=start-end" Range header.
+
+    Returns (start, end) inclusive, or None to send the whole file
+    (no header, multiple ranges, or a header we do not understand).
+    Raises 416 for a well-formed range that lies outside the file.
+    """
+    if not header or size <= 0:
+        return None
+
+    header = header.strip()
+
+    if not header.lower().startswith("bytes="):
+        return None
+
+    spec = header[6:].strip()
+
+    if "," in spec:
+        return None
+
+    start_s, sep, end_s = spec.partition("-")
+
+    if not sep:
+        return None
+
+    try:
+        if start_s.strip() == "":
+            # Suffix range: the last N bytes.
+            suffix = int(end_s)
+            if suffix <= 0:
+                return None
+            start = max(size - suffix, 0)
+            end = size - 1
+        else:
+            start = int(start_s)
+            end = int(end_s) if end_s.strip() else size - 1
+    except ValueError:
+        return None
+
+    if start < 0 or start >= size or end < start:
+        raise HTTPException(
+            status_code=416,
+            detail="Requested range not satisfiable.",
+            headers={"Content-Range": f"bytes */{size}"},
+        )
+
+    return start, min(end, size - 1)
+
+
+def _iter_file_range(path: str, start: int, length: int):
+    with open(path, "rb") as fh:
+        fh.seek(start)
+        remaining = length
+
+        while remaining > 0:
+            chunk = fh.read(min(_PREVIEW_CHUNK, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+
+
+@app.api_route("/api/v1/files/preview", methods=["GET", "HEAD"])
+def preview_file(
+    request: Request,
+    file_path: str = Query(...),
+    current_user: UserModel = Depends(require_subscription_access),
+    db: Session = Depends(get_db),
+):
+
+    # -----------------------------------------------------
+    # Security check (same as download_file)
+    # -----------------------------------------------------
+
+    if not is_path_allowed(file_path, db):
+
+        logger.warning(
+            "Blocked preview attempt outside allowed folders: %s", file_path
+        )
+
+        raise HTTPException(
+            status_code=403,
+            detail=("Access denied: File is " "outside allowed folders."),
+        )
+
+    # Use the SAME resolved path the check used (see download_file).
+    file_path = _canonical_path(file_path)
+
+    if not os.path.exists(file_path) or os.path.isdir(file_path):
+        raise HTTPException(status_code=404, detail="File not found.")
+
+    # -----------------------------------------------------
+    # Type and plan
+    # -----------------------------------------------------
+
+    kind, media_type = _preview_kind(file_path)
+
+    if kind is None:
+        raise HTTPException(
+            status_code=415,
+            detail="No preview for this file type. Download it instead.",
+        )
+
+    if kind == "video":
+        subscription = get_online_subscription_status()
+
+        if subscription["plan"] != "PREMIUM" or subscription["status"] != "active":
+            raise HTTPException(
+                status_code=402,
+                detail="Video preview is part of Premium.",
+            )
+
+    # -----------------------------------------------------
+    # Range and headers
+    # -----------------------------------------------------
+
+    size = os.path.getsize(file_path)
+
+    byte_range = _parse_byte_range(request.headers.get("range"), size)
+
+    from urllib.parse import quote
+
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": "inline; filename*=UTF-8''"
+        + quote(os.path.basename(file_path)),
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+
+    if byte_range is None:
+        start, end, status_code = 0, size - 1, 200
+    else:
+        start, end = byte_range
+        status_code = 206
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+
+    length = max(end - start + 1, 0)
+    headers["Content-Length"] = str(length)
+
+    if request.method == "HEAD":
+        return Response(
+            status_code=status_code,
+            headers=headers,
+            media_type=media_type,
+        )
+
+    # A video sends many range requests; log only the first.
+    if start == 0:
+        logger.info("File preview: %s (%s)", file_path, kind)
+
+    return StreamingResponse(
+        _iter_file_range(file_path, start, length),
+        status_code=status_code,
+        media_type=media_type,
+        headers=headers,
     )
 
 
@@ -2933,75 +4885,40 @@ def download_file(
 # Upload File
 # =========================================================
 
-@app.post(
-    "/api/v1/files/upload"
-)
-async def upload_file(
 
-    destination_directory:
-        Optional[str] = Query(None),
-
+@app.post("/api/v1/files/upload")
+def upload_file(
+    destination_directory: Optional[str] = Query(None),
     file: UploadFile = File(...),
-
-    current_user: UserModel = Depends(
-        require_subscription_access
-    ),
-
-    db: Session = Depends(
-        get_db
-    )
-
+    current_user: UserModel = Depends(require_subscription_access),
+    db: Session = Depends(get_db),
 ):
 
-    target_directory = (
-        destination_directory
-        or get_default_allowed_path(
-            db
-        )
-    )
+    target_directory = destination_directory or get_default_allowed_path(db)
 
     # -----------------------------------------------------
     # Check destination directory
     # -----------------------------------------------------
 
-    if not is_path_allowed(
-        target_directory,
-        db
-    ):
+    if not is_path_allowed(target_directory, db):
 
         logger.warning(
-            "Blocked upload attempt outside "
-            "allowed folders: %s",
-            target_directory
+            "Blocked upload attempt outside " "allowed folders: %s", target_directory
         )
 
         raise HTTPException(
             status_code=403,
-            detail=(
-                "Access denied: Target directory "
-                "is not allowed."
-            )
+            detail=("Access denied: Target directory " "is not allowed."),
         )
 
     # -----------------------------------------------------
     # Validate destination directory exists
     # -----------------------------------------------------
 
-    if (
-        not os.path.exists(
-            target_directory
-        )
-        or not os.path.isdir(
-            target_directory
-        )
-    ):
+    if not os.path.exists(target_directory) or not os.path.isdir(target_directory):
 
         raise HTTPException(
-            status_code=400,
-            detail=(
-                "Invalid destination "
-                "directory path."
-            )
+            status_code=400, detail=("Invalid destination " "directory path.")
         )
 
     # -----------------------------------------------------
@@ -3010,28 +4927,34 @@ async def upload_file(
     # uploaded filename.
     # -----------------------------------------------------
 
-    filename = os.path.basename(
-        file.filename or ""
-    )
+    filename = os.path.basename(file.filename or "")
 
-    if (
-        not filename
-        or filename in (".", "..")
-    ):
+    if not filename or filename in (".", ".."):
+
+        raise HTTPException(status_code=400, detail="Invalid file name.")
+
+    # -----------------------------------------------------
+    # Validate the name the same way Windows will.
+    # -----------------------------------------------------
+
+    if _is_reserved_windows_name(filename):
+
+        logger.warning("Rejected reserved/invalid upload name: %r", filename)
 
         raise HTTPException(
             status_code=400,
-            detail="Invalid file name."
+            detail="That file name is not allowed.",
         )
 
     # -----------------------------------------------------
-    # Build final destination
+    # Build final destination, then CANONICALISE it.
+    #
+    # The canonical value is what actually gets written, so the
+    # path that passed validation is the path used by the
+    # filesystem call.
     # -----------------------------------------------------
 
-    target_file_path = os.path.join(
-        target_directory,
-        filename
-    )
+    target_file_path = _canonical_path(os.path.join(target_directory, filename))
 
     # -----------------------------------------------------
     # SECURITY:
@@ -3039,73 +4962,225 @@ async def upload_file(
     # canonical path resolution.
     # -----------------------------------------------------
 
-    if not is_path_allowed(
-        target_file_path,
-        db
-    ):
+    if not is_path_allowed(target_file_path, db):
 
         logger.warning(
-            "Blocked upload attempt outside "
-            "allowed folders: %s",
-            target_file_path
+            "Blocked upload attempt outside " "allowed folders: %s", target_file_path
         )
 
         raise HTTPException(
             status_code=403,
-            detail=(
-                "Access denied: File path is "
-                "outside allowed folders."
-            )
+            detail=("Access denied: File path is " "outside allowed folders."),
         )
-        
-    consume_online_usage("upload")
 
     # -----------------------------------------------------
-    # Save uploaded file
+    # Prevent overwrite.
+    #
+    # os.replace() would silently clobber an existing file, so
+    # an upload named the same as an existing item would destroy
+    # it with no warning. Refuse instead, matching the rename
+    # handler's behaviour (409 Conflict).
     # -----------------------------------------------------
 
-    try:
+    if os.path.exists(target_file_path):
 
-        with open(
+        logger.warning(
+            "Refused upload that would overwrite an existing item: %s",
             target_file_path,
-            "wb"
-        ) as buffer:
-
-            shutil.copyfileobj(
-                file.file,
-                buffer
-            )
-
-    except Exception as e:
-
-        logger.error(
-            "Upload failed for '%s': %s",
-            target_file_path,
-            e
         )
 
         raise HTTPException(
-            status_code=500,
-            detail=(
-                f"Upload failed: {str(e)}"
-            )
+            status_code=409,
+            detail="An item with that name already exists.",
         )
 
-    logger.info(
-        "File uploaded: %s",
-        target_file_path
+    # -----------------------------------------------------
+    # S6. Check the daily allowance BEFORE saving anything.
+    #
+    # A Basic user at the limit is refused here and nothing
+    # is written. Premium makes no network call. Counting
+    # still happens only after the file is saved (below).
+    # -----------------------------------------------------
+
+    check_online_usage_allowance("upload")
+
+    # -----------------------------------------------------
+    # Write to a temporary file in the SAME directory, then
+    # commit atomically with os.replace.
+    #
+    # The destination is therefore never visible in a partial
+    # state, and a failure never leaves a truncated file.
+    # -----------------------------------------------------
+
+    temp_path = os.path.join(
+        os.path.dirname(target_file_path),
+        f".part-{uuid.uuid4().hex}-{filename}",
     )
 
+    limit = MAX_UPLOAD_BYTES
+
+    written = 0
+
+    committed = False
+
+    try:
+
+        with open(temp_path, "wb") as buffer:
+
+            while True:
+
+                chunk = file.file.read(UPLOAD_CHUNK_BYTES)
+
+                if not chunk:
+
+                    break
+
+                written += len(chunk)
+
+                if written > limit:
+
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            "File is too large. The maximum upload size is "
+                            f"{limit // (1024 * 1024)} MB."
+                        ),
+                    )
+
+                buffer.write(chunk)
+
+        # -------------------------------------------------
+        # Free-space check before committing.
+        #
+        # If the disk cannot hold the file, fail without
+        # touching the destination.
+        # -------------------------------------------------
+
+        free_bytes = shutil.disk_usage(os.path.dirname(target_file_path)).free
+
+        if free_bytes < written:
+
+            logger.error(
+                "Insufficient disk space for upload: need %s, free %s",
+                written,
+                free_bytes,
+            )
+
+            raise HTTPException(
+                status_code=507,
+                detail="Not enough free space on the laptop for this file.",
+            )
+
+        os.replace(temp_path, target_file_path)
+
+        committed = True
+
+    except HTTPException:
+
+        raise
+
+    except OSError as e:
+
+        logger.error("Upload failed for '%s': %s", target_file_path, e)
+
+        if getattr(e, "errno", None) == 28:
+
+            raise HTTPException(
+                status_code=507,
+                detail="Not enough free space on the laptop for this file.",
+            )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Upload failed. Please try again.",
+        )
+
+    except Exception as e:
+
+        logger.error("Upload failed for '%s': %s", target_file_path, e)
+
+        raise HTTPException(
+            status_code=500,
+            detail="Upload failed. Please try again.",
+        )
+
+    finally:
+
+        # -------------------------------------------------
+        # Never leave the temporary file behind.
+        # -------------------------------------------------
+
+        if not committed and os.path.exists(temp_path):
+
+            try:
+                os.remove(temp_path)
+
+            except OSError as cleanup_error:
+
+                logger.error(
+                    "Could not remove temporary upload '%s': %s",
+                    temp_path,
+                    cleanup_error,
+                )
+
+    # -----------------------------------------------------
+    # Consume quota ONLY after the file is durably in place.
+    #
+    # A failed or abandoned upload therefore costs the user
+    # nothing.
+    # -----------------------------------------------------
+
+    #
+    # S6. The file is saved at this point, so the reply is
+    # always success. Two edge cases (owner decision, 30 Sep):
+    #
+    #   429  - the limit was reached by another transfer in the
+    #          seconds since the pre-check. Keep the file, tell
+    #          the user the limit is now reached.
+    #   else - counting could not be recorded (backend down,
+    #          token refresh failed, plan changed). Keep the
+    #          file, report success, log it as NOT COUNTED.
+    # -----------------------------------------------------
+
+    message = "File uploaded successfully."
+    limit_reached = False
+    usage_recorded = True
+
+    try:
+        consume_online_usage("upload")
+
+    except HTTPException as e:
+
+        usage_recorded = False
+
+        if e.status_code == 429:
+
+            limit_reached = True
+            message = "File uploaded. You've now reached today's upload limit."
+
+            logger.warning(
+                "UPLOAD NOT COUNTED (limit reached after pre-check): %s",
+                target_file_path,
+            )
+
+        else:
+
+            logger.warning(
+                "UPLOAD NOT COUNTED (usage could not be recorded, "
+                "HTTP %s: %s): %s",
+                e.status_code,
+                e.detail,
+                target_file_path,
+            )
+
+    logger.info("File uploaded: %s", target_file_path)
+
     return {
-
-        "status":
-            "success",
-
-        "message":
-            "File uploaded successfully.",
-
-        "path":
-            target_file_path
+        "status": "success",
+        "message": message,
+        "path": target_file_path,
+        "limit_reached": limit_reached,
+        "usage_recorded": usage_recorded,
     }
 
 
@@ -3113,48 +5188,34 @@ async def upload_file(
 # Rename File
 # =========================================================
 
-@app.post(
-    "/api/v1/files/rename"
-)
+
+@app.post("/api/v1/files/rename")
 def rename_file(
-
     req: RenameRequest,
-
-    current_user: UserModel = Depends(
-        require_subscription_access
-    ),
-
-    db: Session = Depends(
-        get_db
-    )
-
+    current_user: UserModel = Depends(require_subscription_access),
+    db: Session = Depends(get_db),
 ):
 
     # -----------------------------------------------------
     # Check old path
     # -----------------------------------------------------
 
-    if not is_path_allowed(
-        req.old_path,
-        db
-    ):
+    if not is_path_allowed(req.old_path, db):
 
         raise HTTPException(
             status_code=403,
-            detail=(
-                "Access denied: path is "
-                "outside allowed folders."
-            )
+            detail=("Access denied: path is " "outside allowed folders."),
         )
 
-    if not os.path.exists(
-        req.old_path
-    ):
+    # -----------------------------------------------------
+    # Canonicalise the source before touching it.
+    # -----------------------------------------------------
 
-        raise HTTPException(
-            status_code=404,
-            detail="Item not found."
-        )
+    old_path = _canonical_path(req.old_path)
+
+    if not os.path.exists(old_path):
+
+        raise HTTPException(status_code=404, detail="Item not found.")
 
     # -----------------------------------------------------
     # Validate new name
@@ -3162,175 +5223,115 @@ def rename_file(
 
     if (
         os.sep in req.new_name
-        or (
-            os.altsep
-            and os.altsep in req.new_name
-        )
-        or req.new_name in (
-            "..",
-            "."
-        )
+        or (os.altsep and os.altsep in req.new_name)
+        or req.new_name in ("..", ".")
     ):
 
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid new name."
-        )
+        raise HTTPException(status_code=400, detail="Invalid new name.")
 
     # -----------------------------------------------------
     # Build destination
     # -----------------------------------------------------
 
-    parent_dir = os.path.dirname(
-        req.old_path
-    )
+    parent_dir = os.path.dirname(old_path)
 
-    new_path = os.path.join(
-        parent_dir,
-        req.new_name
-    )
+    new_path = os.path.join(parent_dir, req.new_name)
 
     # -----------------------------------------------------
     # SECURITY:
     # Check final rename destination.
     # -----------------------------------------------------
 
-    if not is_path_allowed(
-        new_path,
-        db
-    ):
+    if not is_path_allowed(new_path, db):
 
         raise HTTPException(
             status_code=403,
-            detail=(
-                "Access denied: destination "
-                "is outside allowed folders."
-            )
+            detail=("Access denied: destination " "is outside allowed folders."),
         )
+
+    # -----------------------------------------------------
+    # Canonicalise the destination too: it passed
+    # is_path_allowed() on the joined value, so the rename
+    # must act on that resolved value.
+    # -----------------------------------------------------
+
+    new_path = _canonical_path(new_path)
 
     # -----------------------------------------------------
     # Prevent overwrite
     # -----------------------------------------------------
 
-    if os.path.exists(
-        new_path
-    ):
+    if os.path.exists(new_path):
 
         raise HTTPException(
-            status_code=409,
-            detail=(
-                "An item with that name "
-                "already exists."
-            )
+            status_code=409, detail=("An item with that name " "already exists.")
         )
 
     # -----------------------------------------------------
-    # Rename
+    # Rename  (canonical source and destination)
     # -----------------------------------------------------
 
     try:
 
-        os.rename(
-            req.old_path,
-            new_path
-        )
+        os.rename(old_path, new_path)
 
-    except Exception as e:
+    except OSError as e:
 
-        logger.error(
-            "Rename failed '%s' -> '%s': %s",
-            req.old_path,
-            new_path,
-            e
-        )
+        logger.error("Rename failed '%s' -> '%s': %s", old_path, new_path, e)
 
         raise HTTPException(
             status_code=500,
-            detail=(
-                f"Rename failed: {str(e)}"
-            )
+            detail="Rename failed. Please try again.",
         )
 
-    logger.info(
-        "Renamed '%s' -> '%s'",
-        req.old_path,
-        new_path
-    )
+    logger.info("Renamed '%s' -> '%s'", old_path, new_path)
 
-    return {
-
-        "status":
-            "success",
-
-        "new_path":
-            new_path
-    }
+    return {"status": "success", "new_path": new_path}
 
 
 # =========================================================
 # Delete File/Folder
 # =========================================================
 
-@app.delete(
-    "/api/v1/files/delete"
-)
+
+@app.delete("/api/v1/files/delete")
 def delete_file(
-
     req: DeleteRequest,
-
-    current_user: UserModel = Depends(
-        require_subscription_access
-    ),
-
-    db: Session = Depends(
-        get_db
-    )
-
+    current_user: UserModel = Depends(require_subscription_access),
+    db: Session = Depends(get_db),
 ):
 
     # -----------------------------------------------------
     # Security check
     # -----------------------------------------------------
 
-    if not is_path_allowed(
-        req.target_path,
-        db
-    ):
+    if not is_path_allowed(req.target_path, db):
 
         raise HTTPException(
             status_code=403,
-            detail=(
-                "Access denied: path is "
-                "outside allowed folders."
-            )
+            detail=("Access denied: path is " "outside allowed folders."),
         )
 
     # -----------------------------------------------------
     # Check target exists
     # -----------------------------------------------------
 
-    if not os.path.exists(
-        req.target_path
-    ):
+    # -----------------------------------------------------
+    # Canonicalise once, and use this value everywhere below.
+    # -----------------------------------------------------
 
-        raise HTTPException(
-            status_code=404,
-            detail="Item not found."
-        )
+    target_path = _canonical_path(req.target_path)
+
+    if not os.path.exists(target_path):
+
+        raise HTTPException(status_code=404, detail="Item not found.")
 
     # -----------------------------------------------------
     # Get allowed folders
     # -----------------------------------------------------
 
     allowed_folders = (
-        db.query(
-            AllowedFolderModel
-        )
-        .filter(
-            AllowedFolderModel.is_active
-            == True
-        )
-        .all()
+        db.query(AllowedFolderModel).filter(AllowedFolderModel.is_active == True).all()
     )
 
     # -----------------------------------------------------
@@ -3339,25 +5340,10 @@ def delete_file(
     # or junction cannot bypass root protection.
     # -----------------------------------------------------
 
-    target_abs = _canonical_path(
-        req.target_path
-    )
-
-    if any(
-        _canonical_path(
-            f.absolute_path
-        )
-        == target_abs
-
-        for f in allowed_folders
-    ):
+    if any(_canonical_path(f.absolute_path) == target_path for f in allowed_folders):
 
         raise HTTPException(
-            status_code=400,
-            detail=(
-                "Cannot delete a root "
-                "allowed folder."
-            )
+            status_code=400, detail=("Cannot delete a root " "allowed folder.")
         )
 
     # -----------------------------------------------------
@@ -3366,114 +5352,62 @@ def delete_file(
 
     try:
 
-        if os.path.isdir(
-            req.target_path
-        ):
+        if os.path.isdir(target_path):
 
-            shutil.rmtree(
-                req.target_path
-            )
+            shutil.rmtree(target_path)
 
         else:
 
-            os.remove(
-                req.target_path
-            )
+            os.remove(target_path)
 
-    except Exception as e:
+    except OSError as e:
 
-        logger.error(
-            "Delete failed for '%s': %s",
-            req.target_path,
-            e
-        )
+        logger.error("Delete failed for '%s': %s", target_path, e)
 
         raise HTTPException(
             status_code=500,
-            detail=(
-                f"Delete failed: {str(e)}"
-            )
+            detail="Delete failed. Please try again.",
         )
 
-    logger.info(
-        "Deleted: %s",
-        req.target_path
-    )
+    logger.info("Deleted: %s", target_path)
 
-    return {
-
-        "status":
-            "success",
-
-        "message": (
-            f"Deleted '{req.target_path}'."
-        )
-    }
+    return {"status": "success", "message": (f"Deleted '{target_path}'.")}
 
 
 # =========================================================
 # Create Folder
 # =========================================================
 
-@app.post(
-    "/api/v1/files/create-folder"
-)
+
+@app.post("/api/v1/files/create-folder")
 def create_folder(
-
     req: CreateFolderRequest,
-
-    current_user: UserModel = Depends(
-        require_premium_access
-    ),
-
-    db: Session = Depends(
-        get_db
-    )
-
+    current_user: UserModel = Depends(require_premium_access),
+    db: Session = Depends(get_db),
 ):
 
-    parent_directory = (
-        req.parent_directory
-        or get_default_allowed_path(
-            db
-        )
-    )
+    parent_directory = req.parent_directory or get_default_allowed_path(db)
 
     # -----------------------------------------------------
     # Check parent directory
     # -----------------------------------------------------
 
-    if not is_path_allowed(
-        parent_directory,
-        db
-    ):
+    if not is_path_allowed(parent_directory, db):
 
         raise HTTPException(
             status_code=403,
             detail=(
-                "Access denied: parent "
-                "directory is outside "
-                "allowed folders."
-            )
+                "Access denied: parent " "directory is outside " "allowed folders."
+            ),
         )
 
     # -----------------------------------------------------
     # Validate parent exists
     # -----------------------------------------------------
 
-    if (
-        not os.path.exists(
-            parent_directory
-        )
-        or not os.path.isdir(
-            parent_directory
-        )
-    ):
+    if not os.path.exists(parent_directory) or not os.path.isdir(parent_directory):
 
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid parent directory."
-        )
+        raise HTTPException(status_code=400, detail="Invalid parent directory.")
 
     # -----------------------------------------------------
     # Validate folder name
@@ -3481,29 +5415,17 @@ def create_folder(
 
     if (
         os.sep in req.folder_name
-        or (
-            os.altsep
-            and os.altsep in req.folder_name
-        )
-        or req.folder_name in (
-            "..",
-            "."
-        )
+        or (os.altsep and os.altsep in req.folder_name)
+        or req.folder_name in ("..", ".")
     ):
 
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid folder name."
-        )
+        raise HTTPException(status_code=400, detail="Invalid folder name.")
 
     # -----------------------------------------------------
     # Build final folder path
     # -----------------------------------------------------
 
-    new_folder_path = os.path.join(
-        parent_directory,
-        req.folder_name
-    )
+    new_folder_path = os.path.join(parent_directory, req.folder_name)
 
     # -----------------------------------------------------
     # SECURITY:
@@ -3511,33 +5433,30 @@ def create_folder(
     # inside an allowed folder.
     # -----------------------------------------------------
 
-    if not is_path_allowed(
-        new_folder_path,
-        db
-    ):
+    if not is_path_allowed(new_folder_path, db):
 
         raise HTTPException(
             status_code=403,
-            detail=(
-                "Access denied: destination "
-                "is outside allowed folders."
-            )
+            detail=("Access denied: destination " "is outside allowed folders."),
         )
+
+    # -----------------------------------------------------
+    # Canonicalise the destination: it passed
+    # is_path_allowed() on the joined value, so creation
+    # must act on that resolved path.
+    # -----------------------------------------------------
+
+    new_folder_path = _canonical_path(new_folder_path)
 
     # -----------------------------------------------------
     # Prevent duplicate
     # -----------------------------------------------------
 
-    if os.path.exists(
-        new_folder_path
-    ):
+    if os.path.exists(new_folder_path):
 
         raise HTTPException(
             status_code=409,
-            detail=(
-                "A file or folder with that "
-                "name already exists."
-            )
+            detail=("A file or folder with that " "name already exists."),
         )
 
     # -----------------------------------------------------
@@ -3546,66 +5465,1175 @@ def create_folder(
 
     try:
 
-        os.makedirs(
-            new_folder_path
-        )
+        os.makedirs(new_folder_path)
 
-    except Exception as e:
+    except OSError as e:
 
-        logger.error(
-            "Create folder failed for '%s': %s",
-            new_folder_path,
-            e
-        )
+        logger.error("Create folder failed for '%s': %s", new_folder_path, e)
 
         raise HTTPException(
             status_code=500,
-            detail=(
-                f"Could not create folder: {str(e)}"
-            )
+            detail="Could not create the folder. Please try again.",
         )
 
-    logger.info(
-        "Folder created: %s",
-        new_folder_path
-    )
+    logger.info("Folder created: %s", new_folder_path)
+
+    return {"status": "success", "path": new_folder_path}
+
+
+# =========================================================
+# F10: Save a laptop file to the user's own cloud (phase 1a)
+# =========================================================
+#
+# The phone signs in to Google Drive / OneDrive and opens a one-file
+# upload session. It gives the laptop only that session address
+# ("session_url"). The laptop streams the file straight to it, with no
+# cloud token. See audit section 35.
+#
+# Rules (owner decisions, 4 Oct):
+#   - Premium only: Basic gets 402 export_premium_required.
+#   - POST /exports must arrive through the HTTPS tunnel, because the
+#     session address works like a password for that one file.
+#   - Counts as one download, charged only when the cloud confirms.
+#   - Same file checks as downloads (is_path_allowed + _canonical_path).
+#
+# Session addresses are never logged, and are saved to disk only with
+# the S10 protection. If protection fails, the job is kept in memory
+# for this run only.
+#
+# Nothing above this section is changed by it, except the health
+# reply, which gains "features": ["exports"].
+
+EXPORT_PROVIDERS = ("google_drive", "onedrive")
+
+EXPORT_GOOGLE_HOST = "www.googleapis.com"
+EXPORT_GOOGLE_PATH_PREFIX = "/upload/drive/"
+
+EXPORT_MICROSOFT_EXACT_HOSTS = {"graph.microsoft.com"}
+EXPORT_MICROSOFT_HOST_SUFFIXES = (
+    ".1drv.com",
+    ".sharepoint.com",
+    ".microsoftpersonalcontent.com",
+)
+
+# Piece sizes. Each is a multiple of 320 KiB (OneDrive) and of
+# 256 KiB (Google). The engine starts at 10 MiB and steps down after
+# a timeout, because phase 0 showed 0.05-0.13 MiB/s on this link.
+EXPORT_CHUNK_SIZES = (
+    10 * 1024 * 1024,
+    5 * 1024 * 1024,
+    5 * 512 * 1024,  # 2.5 MiB
+)
+
+# (connect, read/write) seconds. The second value is per socket
+# operation, not for the whole piece.
+EXPORT_TIMEOUT = (20, 180)
+EXPORT_STATUS_TIMEOUT = (20, 60)
+
+EXPORT_BACKOFF_SECONDS = (2, 4, 8, 16, 32)
+EXPORT_MAX_RETRY_AFTER = 120
+EXPORT_MAX_PARALLEL = 2
+EXPORT_MAX_PENDING_PER_USER = 20
+EXPORT_LIST_LIMIT = 50
+
+EXPORT_ACTIVE_STATES = ("queued", "running")
+
+EXPORT_SESSION_DIR = os.path.join(APP_DIR, "export_sessions")
+
+
+class ExportJobModel(Base):
+    __tablename__ = "export_jobs"
+
+    id = Column(String, primary_key=True, index=True)
+
+    user_id = Column(Integer, ForeignKey("users.id"), index=True)
+
+    provider = Column(String, nullable=False)
+
+    file_path = Column(String, nullable=False)
+
+    file_name = Column(String, nullable=False)
+
+    total_bytes = Column(Integer, nullable=False)
+
+    file_mtime = Column(String, nullable=False)
+
+    sent_bytes = Column(Integer, default=0)
+
+    status = Column(String, default="queued", index=True)
+
+    error_code = Column(String, nullable=True)
+
+    message = Column(String, nullable=True)
+
+    cloud_file_id = Column(String, nullable=True)
+
+    session_saved = Column(Boolean, default=False)
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+# Additive: creates only the new table, leaves every other table as it is.
+ExportJobModel.__table__.create(bind=engine, checkfirst=True)
+
+
+class ExportRequest(BaseModel):
+    path: str
+    provider: str
+    session_url: str
+    total_bytes: int
+    file_name: Optional[str] = None
+
+
+class ExportFailure(Exception):
+    """Ends a job as failed with a stable code and a user message."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class ExportCancelled(Exception):
+    """The user cancelled the job."""
+
+
+class _ExportTransient(Exception):
+    """A network error, 5xx, 408 or 429: back off, then resume."""
+
+    def __init__(self, reason: str, retry_after=None, timed_out: bool = False):
+        super().__init__(reason)
+        self.reason = reason
+        self.retry_after = retry_after
+        self.timed_out = timed_out
+
+
+_export_lock = threading.Lock()
+_export_slots = threading.Semaphore(EXPORT_MAX_PARALLEL)
+
+# job id -> {"url", "cancel": Event, "inflight": int}
+# The session address lives here for the life of the job.
+_export_runtime: dict = {}
+
+
+def _export_redact(url) -> str:
+    """Only scheme and host. The rest of the address is the secret."""
+    try:
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(str(url))
+        return f"{parts.scheme}://{parts.hostname}/..."
+    except Exception:
+        return "<redacted>"
+
+
+def _export_validate_destination(provider: str, session_url: str) -> None:
+    """Allowlist: stops the laptop being used to send files anywhere else."""
+    from urllib.parse import urlsplit
+
+    def refuse():
+        raise CodedHTTPException(
+            status_code=400,
+            code="export_bad_destination",
+            detail="This cloud upload address isn't allowed.",
+        )
+
+    if not isinstance(session_url, str) or len(session_url) > 8192:
+        refuse()
+
+    try:
+        parts = urlsplit(session_url)
+        port = parts.port
+    except ValueError:
+        refuse()
+
+    host = (parts.hostname or "").lower().rstrip(".")
+
+    if (
+        parts.scheme != "https"
+        or not host
+        or parts.username is not None
+        or parts.password is not None
+        or port not in (None, 443)
+        or any(c in session_url for c in ("\r", "\n", " ", "\\"))
+    ):
+        refuse()
+
+    if provider == "google_drive":
+        if host != EXPORT_GOOGLE_HOST or not parts.path.startswith(
+            EXPORT_GOOGLE_PATH_PREFIX
+        ):
+            refuse()
+        if "upload_id=" not in (parts.query or ""):
+            refuse()
+        return
+
+    if provider == "onedrive":
+        if host in EXPORT_MICROSOFT_EXACT_HOSTS:
+            return
+        if any(host.endswith(suffix) for suffix in EXPORT_MICROSOFT_HOST_SUFFIXES):
+            return
+        refuse()
+
+    refuse()
+
+
+def _export_session_file(job_id: str) -> str:
+    return os.path.join(EXPORT_SESSION_DIR, f"{job_id}.session")
+
+
+def _export_save_session(job_id: str, session_url: str) -> bool:
+    """Save the address with S10 protection. False: memory only."""
+    try:
+        os.makedirs(EXPORT_SESSION_DIR, exist_ok=True)
+        return _store_protected(_export_session_file(job_id), session_url)
+    except Exception as e:
+        logger.warning("Export %s: session address not saved (%s)", job_id, type(e).__name__)
+        return False
+
+
+def _export_load_session(job_id: str):
+    path = _export_session_file(job_id)
+
+    if not os.path.exists(path):
+        return None
+
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return None
+
+    if raw.startswith(DPAPI_MAGIC):
+        return _dpapi_decrypt(raw[len(DPAPI_MAGIC) :])
+
+    # Saved without DPAPI (owner-only file). Only trust it if it is
+    # still owner-only.
+    if _secret_protection() == "dpapi":
+        return None
+
+    try:
+        if os.stat(path).st_mode & 0o077:
+            return None
+        return raw.decode("utf-8").strip() or None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _export_forget_session(job_id: str) -> None:
+    try:
+        path = _export_session_file(job_id)
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError as e:
+        logger.warning("Export %s: could not remove saved session (%s)", job_id, e)
+
+
+def _export_file_mtime(path: str) -> str:
+    return repr(os.stat(path).st_mtime_ns)
+
+
+def _export_update(job_id: str, **fields) -> None:
+    db = SessionLocal()
+    try:
+        job = db.query(ExportJobModel).filter(ExportJobModel.id == job_id).first()
+        if job is None:
+            return
+        for key, value in fields.items():
+            setattr(job, key, value)
+        job.updated_at = datetime.utcnow()
+        db.commit()
+    finally:
+        db.close()
+
+
+def _export_job_dict(job: ExportJobModel) -> dict:
+    sent = job.sent_bytes or 0
+
+    if job.status == "running":
+        runtime = _export_runtime.get(job.id)
+        if runtime:
+            sent = min(job.total_bytes, sent + runtime.get("inflight", 0))
 
     return {
-
-        "status":
-            "success",
-
-        "path":
-            new_folder_path
+        "job_id": job.id,
+        "provider": job.provider,
+        "path": job.file_path,
+        "file_name": job.file_name,
+        "status": job.status,
+        "sent_bytes": sent,
+        "total_bytes": job.total_bytes,
+        "error_code": job.error_code,
+        "message": job.message,
+        "cloud_file_id": job.cloud_file_id,
+        "created_at": job.created_at.isoformat() + "Z" if job.created_at else None,
+        "updated_at": job.updated_at.isoformat() + "Z" if job.updated_at else None,
     }
+
+
+class _ExportPieceReader:
+    """Reads one piece from disk in small blocks and counts what was sent,
+    so the phone sees progress inside a slow piece."""
+
+    BLOCK = 64 * 1024
+
+    def __init__(self, f, length: int, runtime: dict, cancel_event):
+        self._f = f
+        self._left = length
+        self._length = length
+        self._runtime = runtime
+        self._cancel = cancel_event
+
+    def __len__(self):
+        return self._length
+
+    def read(self, size: int = -1) -> bytes:
+        if self._cancel.is_set():
+            raise ExportCancelled()
+        if self._left <= 0:
+            return b""
+        if size is None or size < 0 or size > self.BLOCK:
+            size = self.BLOCK
+        data = self._f.read(min(size, self._left))
+        if not data:
+            raise ExportFailure(
+                "export_file_changed",
+                "The file changed on the laptop while it was being saved.",
+            )
+        self._left -= len(data)
+        self._runtime["inflight"] = self._length - self._left
+        return data
+
+    def __iter__(self):
+        while True:
+            block = self.read(self.BLOCK)
+            if not block:
+                return
+            yield block
+
+
+def _export_retry_after(response):
+    value = response.headers.get("Retry-After")
+    if not value:
+        return None
+    try:
+        return max(0, min(EXPORT_MAX_RETRY_AFTER, int(float(value))))
+    except ValueError:
+        return None
+
+
+def _export_provider_reason(response) -> str:
+    """Short provider reason for the user. Never includes the address."""
+    try:
+        data = response.json()
+    except Exception:
+        return f"HTTP {response.status_code}"
+
+    error = data.get("error") if isinstance(data, dict) else None
+
+    if isinstance(error, dict):
+        message = error.get("message") or error.get("code")
+        if message:
+            return str(message)[:200]
+    if isinstance(error, str):
+        return error[:200]
+
+    return f"HTTP {response.status_code}"
+
+
+def _export_google_reasons(response) -> set:
+    try:
+        errors = response.json().get("error", {}).get("errors", [])
+        return {str(e.get("reason")) for e in errors if isinstance(e, dict)}
+    except Exception:
+        return set()
+
+
+def _export_classify_error(provider: str, response):
+    """Raise the right exception for a non-success provider reply."""
+    status = response.status_code
+
+    if status in (408, 429) or status >= 500:
+        if provider == "onedrive" and status == 507:
+            raise ExportFailure("export_cloud_full", "Your OneDrive is full.")
+        raise _ExportTransient(f"HTTP {status}", _export_retry_after(response))
+
+    if status in (404, 410):
+        raise ExportFailure(
+            "export_session_expired",
+            "The cloud upload expired. Start the save again.",
+        )
+
+    if provider == "google_drive" and status == 403:
+        reasons = _export_google_reasons(response)
+        if "storageQuotaExceeded" in reasons:
+            raise ExportFailure("export_cloud_full", "Your Google Drive is full.")
+        if reasons & {"rateLimitExceeded", "userRateLimitExceeded"}:
+            raise _ExportTransient("rate limited", _export_retry_after(response))
+
+    raise ExportFailure(
+        "export_cloud_refused",
+        f"The cloud refused the file: {_export_provider_reason(response)}",
+    )
+
+
+def _export_finish_reply(provider: str, response, total: int) -> str:
+    """Check the final reply and return the cloud file id."""
+    try:
+        data = response.json()
+    except Exception:
+        data = {}
+
+    if not isinstance(data, dict):
+        data = {}
+
+    size = data.get("size")
+
+    if size is not None:
+        try:
+            if int(size) != total:
+                raise ExportFailure(
+                    "export_cloud_refused",
+                    "The cloud saved a different size than the laptop sent.",
+                )
+        except (TypeError, ValueError):
+            pass
+
+    return str(data.get("id") or "")
+
+
+def _export_query_offset(provider: str, url: str, total: int):
+    """Ask the provider how many bytes it has.
+
+    Returns (next_offset, finished_response_or_None).
+    """
+    try:
+        if provider == "google_drive":
+            response = requests.put(
+                url,
+                headers={"Content-Range": f"bytes */{total}", "Content-Length": "0"},
+                data=b"",
+                timeout=EXPORT_STATUS_TIMEOUT,
+                allow_redirects=False,
+            )
+        else:
+            response = requests.get(
+                url, timeout=EXPORT_STATUS_TIMEOUT, allow_redirects=False
+            )
+    except requests.RequestException as e:
+        raise _ExportTransient(type(e).__name__)
+
+    if provider == "google_drive":
+        if response.status_code in (200, 201):
+            return total, response
+        if response.status_code == 308:
+            return _export_parse_google_range(response), None
+        _export_classify_error(provider, response)
+
+    if response.status_code in (200, 201):
+        try:
+            data = response.json()
+        except Exception:
+            data = {}
+        ranges = data.get("nextExpectedRanges") if isinstance(data, dict) else None
+        if ranges:
+            return _export_parse_onedrive_ranges(ranges), None
+        # No ranges left and the reply is an item: the file is complete.
+        if isinstance(data, dict) and data.get("id"):
+            return total, response
+        return 0, None
+
+    _export_classify_error(provider, response)
+
+
+def _export_parse_google_range(response) -> int:
+    value = response.headers.get("Range", "")
+    match = re.match(r"^bytes=0-(\d+)$", value.strip())
+    return int(match.group(1)) + 1 if match else 0
+
+
+def _export_parse_onedrive_ranges(ranges) -> int:
+    try:
+        first = str(ranges[0])
+        return int(first.split("-", 1)[0])
+    except (IndexError, ValueError, TypeError):
+        return 0
+
+
+def _export_cancel_at_provider(provider: str, url: str) -> None:
+    """Best effort: Drive answers 499, OneDrive 204."""
+    try:
+        requests.delete(url, timeout=EXPORT_STATUS_TIMEOUT, allow_redirects=False)
+    except requests.RequestException as e:
+        logger.info("Cloud session cancel not confirmed (%s)", type(e).__name__)
+
+
+def _export_check_file(path: str, total: int, mtime: str) -> None:
+    if not os.path.isfile(path):
+        raise ExportFailure(
+            "export_file_missing", "The file is no longer on the laptop."
+        )
+    if os.path.getsize(path) != total or _export_file_mtime(path) != mtime:
+        raise ExportFailure(
+            "export_file_changed",
+            "The file changed on the laptop while it was being saved.",
+        )
+
+
+def _export_upload(job: dict, runtime: dict, resume: bool) -> str:
+    """Send the file. Returns the cloud file id. Raises on failure."""
+    provider = job["provider"]
+    url = runtime["url"]
+    path = job["file_path"]
+    total = job["total_bytes"]
+    cancel = runtime["cancel"]
+    job_id = job["id"]
+
+    chunk_index = 0
+    attempt = 0
+    offset = job.get("sent_bytes") or 0
+    need_query = resume or offset > 0
+
+    _export_check_file(path, total, job["file_mtime"])
+
+    with open(path, "rb") as f:
+        while True:
+            if cancel.is_set():
+                raise ExportCancelled()
+
+            try:
+                if need_query:
+                    offset, done = _export_query_offset(provider, url, total)
+                    need_query = False
+                    _export_update(job_id, sent_bytes=offset)
+                    if done is not None:
+                        _export_check_file(path, total, job["file_mtime"])
+                        return _export_finish_reply(provider, done, total)
+
+                if offset >= total and total > 0:
+                    # The provider has everything but hasn't answered with
+                    # the file yet; ask again.
+                    need_query = True
+                    raise _ExportTransient("waiting for final reply")
+
+                _export_check_file(path, total, job["file_mtime"])
+
+                size = EXPORT_CHUNK_SIZES[chunk_index]
+                length = min(size, total - offset)
+                f.seek(offset)
+
+                reader = _ExportPieceReader(f, length, runtime, cancel)
+                headers = {
+                    "Content-Length": str(length),
+                    "Content-Range": (
+                        f"bytes {offset}-{offset + length - 1}/{total}"
+                        if length
+                        else f"bytes */{total}"
+                    ),
+                }
+                # No Authorization header, ever: the address is the
+                # permission (phase 0, both providers).
+                runtime["inflight"] = 0
+
+                try:
+                    response = requests.put(
+                        url,
+                        headers=headers,
+                        data=reader,
+                        timeout=EXPORT_TIMEOUT,
+                        allow_redirects=False,
+                    )
+                except (requests.Timeout, socket.timeout) as e:
+                    raise _ExportTransient(type(e).__name__, timed_out=True)
+                except requests.RequestException as e:
+                    inner = e
+                    while inner is not None:
+                        if isinstance(inner, ExportCancelled):
+                            raise ExportCancelled()
+                        if isinstance(inner, ExportFailure):
+                            raise inner
+                        inner = inner.__context__ or inner.__cause__
+                    timed_out = "timed out" in str(e).lower()
+                    raise _ExportTransient(type(e).__name__, timed_out=timed_out)
+                finally:
+                    runtime["inflight"] = 0
+
+                status = response.status_code
+
+                if status in (200, 201):
+                    _export_update(job_id, sent_bytes=total)
+                    _export_check_file(path, total, job["file_mtime"])
+                    return _export_finish_reply(provider, response, total)
+
+                if provider == "google_drive" and status == 308:
+                    offset = _export_parse_google_range(response)
+                elif provider == "onedrive" and status == 202:
+                    try:
+                        ranges = response.json().get("nextExpectedRanges")
+                    except Exception:
+                        ranges = None
+                    offset = (
+                        _export_parse_onedrive_ranges(ranges)
+                        if ranges
+                        else offset + length
+                    )
+                else:
+                    _export_classify_error(provider, response)
+
+                attempt = 0
+                _export_update(job_id, sent_bytes=offset)
+
+            except _ExportTransient as e:
+                if attempt >= len(EXPORT_BACKOFF_SECONDS):
+                    raise ExportFailure(
+                        "export_network",
+                        "The laptop lost its connection to the cloud. Try again.",
+                    )
+
+                if e.timed_out and chunk_index < len(EXPORT_CHUNK_SIZES) - 1:
+                    chunk_index += 1
+                    logger.info(
+                        "Export %s: slow link, piece size now %d bytes",
+                        job_id,
+                        EXPORT_CHUNK_SIZES[chunk_index],
+                    )
+
+                wait = EXPORT_BACKOFF_SECONDS[attempt]
+                if e.retry_after is not None:
+                    wait = max(wait, e.retry_after)
+                attempt += 1
+
+                logger.info(
+                    "Export %s: %s, retry %d in %ds (%s)",
+                    job_id,
+                    e.reason,
+                    attempt,
+                    wait,
+                    _export_redact(url),
+                )
+
+                if cancel.wait(wait):
+                    raise ExportCancelled()
+
+                need_query = True
+
+
+def _export_run(job_id: str, resume: bool = False) -> None:
+    """Worker thread: waits for a free slot, then uploads."""
+    runtime = _export_runtime.get(job_id)
+    if runtime is None:
+        return
+
+    with _export_slots:
+        db = SessionLocal()
+        try:
+            row = db.query(ExportJobModel).filter(ExportJobModel.id == job_id).first()
+            if row is None or row.status not in EXPORT_ACTIVE_STATES:
+                return
+            job = {
+                "id": row.id,
+                "provider": row.provider,
+                "file_path": row.file_path,
+                "total_bytes": row.total_bytes,
+                "file_mtime": row.file_mtime,
+                "sent_bytes": row.sent_bytes or 0,
+            }
+            row.status = "running"
+            row.updated_at = datetime.utcnow()
+            db.commit()
+        finally:
+            db.close()
+
+        logger.info(
+            "Export %s started: %s -> %s (%d bytes)",
+            job_id,
+            job["file_path"],
+            job["provider"],
+            job["total_bytes"],
+        )
+
+        try:
+            cloud_file_id = _export_upload(job, runtime, resume)
+
+        except ExportCancelled:
+            _export_cancel_at_provider(job["provider"], runtime["url"])
+            _export_update(job_id, status="cancelled", message="Cancelled.")
+            logger.info("Export %s cancelled", job_id)
+
+        except ExportFailure as e:
+            if e.code in ("export_file_changed", "export_file_missing"):
+                _export_cancel_at_provider(job["provider"], runtime["url"])
+            _export_update(job_id, status="failed", error_code=e.code, message=e.message)
+            logger.warning("Export %s failed: %s", job_id, e.code)
+
+        except Exception as e:
+            _export_update(
+                job_id,
+                status="failed",
+                error_code="export_network",
+                message="Saving to the cloud stopped unexpectedly. Try again.",
+            )
+            logger.error("Export %s crashed: %s", job_id, type(e).__name__)
+
+        else:
+            _export_update(
+                job_id,
+                status="done",
+                sent_bytes=job["total_bytes"],
+                cloud_file_id=cloud_file_id or None,
+                error_code=None,
+                message="Saved.",
+            )
+            logger.info("Export %s done", job_id)
+
+            # Owner decision 1: counts as one download, charged only now.
+            # Premium is unlimited, so this normally returns at once. The
+            # file is already saved, so a failure here is only logged.
+            try:
+                consume_online_usage("download")
+            except Exception as e:
+                logger.warning(
+                    "Export %s: download count not recorded (%s)",
+                    job_id,
+                    getattr(e, "detail", type(e).__name__),
+                )
+
+        finally:
+            with _export_lock:
+                _export_runtime.pop(job_id, None)
+            _export_forget_session(job_id)
+
+
+def _export_start_thread(job_id: str, resume: bool = False) -> None:
+    threading.Thread(
+        target=_export_run,
+        args=(job_id, resume),
+        name=f"export-{job_id[:8]}",
+        daemon=True,
+    ).start()
+
+
+@app.post("/api/v1/exports")
+def create_export(
+    body: ExportRequest,
+    request: Request,
+    current_user: UserModel = Depends(require_auth),
+    db: Session = Depends(get_db),
+):
+
+    # -----------------------------------------------------
+    # Owner decision 5: tunnel only. The session address must
+    # never cross plain-HTTP Wi-Fi.
+    # -----------------------------------------------------
+
+    if not is_remote_cloudflare_request(request):
+        raise CodedHTTPException(
+            status_code=403,
+            code="export_needs_tunnel",
+            detail="Saving to the cloud needs the laptop's secure connection.",
+        )
+
+    # -----------------------------------------------------
+    # Owner decision 2: Premium only. Fresh check, fail closed,
+    # as for every tunnel request.
+    # -----------------------------------------------------
+
+    subscription = get_online_subscription_status(force=True, fail_closed=True)
+
+    if subscription["plan"] == "LOCKED" or subscription["status"] != "active":
+        raise HTTPException(
+            status_code=403,
+            detail="An active subscription is required.",
+        )
+
+    if subscription["plan"] != "PREMIUM":
+        raise CodedHTTPException(
+            status_code=402,
+            code="export_premium_required",
+            detail="Saving to Google Drive or OneDrive is part of Premium.",
+        )
+
+    provider = (body.provider or "").strip().lower()
+
+    if provider not in EXPORT_PROVIDERS:
+        raise CodedHTTPException(
+            status_code=400,
+            code="export_bad_destination",
+            detail="Unknown cloud provider.",
+        )
+
+    _export_validate_destination(provider, body.session_url)
+
+    # -----------------------------------------------------
+    # Same file checks as download_file() (S8).
+    # -----------------------------------------------------
+
+    if not is_path_allowed(body.path, db):
+        logger.warning("Blocked export outside allowed folders: %s", body.path)
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: File is outside allowed folders.",
+        )
+
+    file_path = _canonical_path(body.path)
+
+    if not os.path.isfile(file_path):
+        raise CodedHTTPException(
+            status_code=404,
+            code="export_file_missing",
+            detail="File not found.",
+        )
+
+    total = os.path.getsize(file_path)
+
+    if body.total_bytes != total:
+        raise CodedHTTPException(
+            status_code=409,
+            code="export_file_changed",
+            detail="The file size changed. Refresh and try again.",
+        )
+
+    # Same daily-limit rule as a phone download; nothing is charged
+    # until the cloud confirms (owner decision 1).
+    check_online_usage_allowance("download")
+
+    pending = (
+        db.query(ExportJobModel)
+        .filter(
+            ExportJobModel.user_id == current_user.id,
+            ExportJobModel.status.in_(EXPORT_ACTIVE_STATES),
+        )
+        .count()
+    )
+
+    if pending >= EXPORT_MAX_PENDING_PER_USER:
+        raise CodedHTTPException(
+            status_code=429,
+            code="export_queue_full",
+            detail="Too many cloud saves are waiting. Try again when some finish.",
+        )
+
+    job_id = uuid.uuid4().hex
+
+    file_name = (body.file_name or "").strip() or os.path.basename(file_path)
+
+    job = ExportJobModel(
+        id=job_id,
+        user_id=current_user.id,
+        provider=provider,
+        file_path=file_path,
+        file_name=file_name[:255],
+        total_bytes=total,
+        file_mtime=_export_file_mtime(file_path),
+        sent_bytes=0,
+        status="queued",
+        session_saved=False,
+    )
+
+    db.add(job)
+    db.commit()
+
+    saved = _export_save_session(job_id, body.session_url)
+
+    if saved != bool(job.session_saved):
+        job.session_saved = saved
+        db.commit()
+
+    with _export_lock:
+        _export_runtime[job_id] = {
+            "url": body.session_url,
+            "cancel": threading.Event(),
+            "inflight": 0,
+        }
+
+    _export_start_thread(job_id)
+
+    logger.info(
+        "Export %s queued by '%s': %s -> %s (%s)",
+        job_id,
+        current_user.username,
+        file_path,
+        provider,
+        _export_redact(body.session_url),
+    )
+
+    return {"job_id": job_id, "status": "queued"}
+
+
+def _export_get_owned(db: Session, job_id: str, user: UserModel) -> ExportJobModel:
+    job = (
+        db.query(ExportJobModel)
+        .filter(ExportJobModel.id == job_id, ExportJobModel.user_id == user.id)
+        .first()
+    )
+    if job is None:
+        raise CodedHTTPException(
+            status_code=404, code="export_not_found", detail="Cloud save not found."
+        )
+    return job
+
+
+# Status replies carry no secret, so they may use Wi-Fi.
+@app.get("/api/v1/exports")
+def list_exports(
+    current_user: UserModel = Depends(require_auth),
+    db: Session = Depends(get_db),
+):
+    jobs = (
+        db.query(ExportJobModel)
+        .filter(ExportJobModel.user_id == current_user.id)
+        .order_by(ExportJobModel.created_at.desc())
+        .limit(EXPORT_LIST_LIMIT)
+        .all()
+    )
+    return {"exports": [_export_job_dict(job) for job in jobs]}
+
+
+@app.get("/api/v1/exports/{job_id}")
+def get_export(
+    job_id: str,
+    current_user: UserModel = Depends(require_auth),
+    db: Session = Depends(get_db),
+):
+    return _export_job_dict(_export_get_owned(db, job_id, current_user))
+
+
+@app.post("/api/v1/exports/{job_id}/cancel")
+def cancel_export(
+    job_id: str,
+    current_user: UserModel = Depends(require_auth),
+    db: Session = Depends(get_db),
+):
+    job = _export_get_owned(db, job_id, current_user)
+
+    if job.status not in EXPORT_ACTIVE_STATES:
+        return _export_job_dict(job)
+
+    with _export_lock:
+        runtime = _export_runtime.get(job_id)
+
+    if runtime is not None:
+        # The worker stops between blocks, cancels the cloud session
+        # and records "cancelled".
+        runtime["cancel"].set()
+        logger.info("Export %s: cancel requested", job_id)
+        return {**_export_job_dict(job), "status": "cancelling"}
+
+    job.status = "cancelled"
+    job.message = "Cancelled."
+    job.updated_at = datetime.utcnow()
+    db.commit()
+    _export_forget_session(job_id)
+
+    return _export_job_dict(job)
+
+
+@app.on_event("startup")
+def startup_resume_exports():
+    """After a laptop restart, carry on with unfinished cloud saves."""
+    db = SessionLocal()
+    resumed = []
+
+    try:
+        jobs = (
+            db.query(ExportJobModel)
+            .filter(ExportJobModel.status.in_(EXPORT_ACTIVE_STATES))
+            .all()
+        )
+
+        for job in jobs:
+            url = _export_load_session(job.id) if job.session_saved else None
+
+            valid = False
+            if url:
+                try:
+                    _export_validate_destination(job.provider, url)
+                    valid = True
+                except HTTPException:
+                    valid = False
+
+            if not valid:
+                job.status = "failed"
+                job.error_code = "export_session_expired"
+                job.message = "The laptop restarted before the save finished. Start it again."
+                job.updated_at = datetime.utcnow()
+                _export_forget_session(job.id)
+                continue
+
+            job.status = "queued"
+            job.updated_at = datetime.utcnow()
+            _export_runtime[job.id] = {
+                "url": url,
+                "cancel": threading.Event(),
+                "inflight": 0,
+            }
+            resumed.append(job.id)
+
+        db.commit()
+
+    except Exception as e:
+        logger.error("Could not check unfinished cloud saves: %s", type(e).__name__)
+
+    finally:
+        db.close()
+
+    for job_id in resumed:
+        logger.info("Export %s: resuming after restart", job_id)
+        _export_start_thread(job_id, resume=True)
 
 
 # =========================================================
 # System Information
 # =========================================================
 
-@app.get(
-    "/api/v1/system/info"
-)
-def get_system_info(
 
-    current_user: UserModel = Depends(
-        require_auth
+@app.get("/api/v1/system/info")
+def get_system_info(current_user: UserModel = Depends(require_auth)):
+
+    # "reactivation_required" is True when the Online Backend has
+    # told us this laptop was removed from the account and must be
+    # reactivated. The Flutter app reads it here and offers the
+    # reactivate action. "device_id" is the stable laptop id the
+    # reactivate call operates on.
+    return {
+        "username": current_user.username,
+        "laptop_name": socket.gethostname(),
+        "os": os.name,
+        "reactivation_required": is_reactivation_required(),
+        "device_id": get_or_create_device_id(),
+    }
+
+
+@app.post("/api/v1/system/reactivate")
+def reactivate_laptop(current_user: UserModel = Depends(require_auth)):
+
+    # -----------------------------------------------------
+    # Ask the Online Backend (the authorization source) to
+    # reactivate THIS laptop's device, then re-register so the
+    # backend has our current tunnel/IP.
+    #
+    # The backend route is POST /api/v1/devices/{device_id}/reactivate.
+    # The app talks only to the laptop; the laptop is the adapter.
+    #
+    # Error mapping (mirrors the backend contract):
+    #   200 -> success
+    #   401 -> refresh online token, retry once
+    #   403 -> Basic one-laptop limit is full
+    #   404 -> device not found for this account
+    #   409 -> could not be reactivated
+    # -----------------------------------------------------
+
+    device_id = get_or_create_device_id()
+
+    if not _online_user_token:
+
+        raise CodedHTTPException(
+            status_code=503,
+            code="laptop_signin_missing",
+            detail=(
+                "This laptop isn't signed in to your My Cloud account. Pair "
+                "it again from the app."
+            ),
+        )
+
+    url = f"{ONLINE_BACKEND_URL}" f"/api/v1/devices/{device_id}/reactivate"
+
+    def call_reactivate(token: str):
+        return requests.post(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10,
+        )
+
+    try:
+
+        res = call_reactivate(_online_user_token)
+
+        # Access token expired -> refresh and retry once.
+        if res.status_code == 401:
+
+            logger.info("Online access token expired while reactivating. Refreshing...")
+
+            if not refresh_online_access_token():
+
+                raise CodedHTTPException(
+                    status_code=503,
+                    code="laptop_signin_renew_failed",
+                    detail=(
+                        "This laptop couldn't renew its sign-in to your My Cloud "
+                        "account. Check the laptop's internet connection. If this "
+                        "keeps happening, pair the laptop again."
+                    ),
+                )
+
+            res = call_reactivate(_online_user_token)
+
+    except requests.RequestException as e:
+
+        logger.warning("Could not reach Online Backend to reactivate: %s", e)
+
+        raise CodedHTTPException(
+            status_code=503,
+            code="online_unreachable",
+            detail=(
+                "The laptop couldn't reach My Cloud online. Check its "
+                "internet connection and try again."
+            ),
+        )
+
+    if res.status_code == 200:
+
+        # Reactivated. Re-register so the backend has current
+        # tunnel/IP data, and clear the reactivation flag.
+        set_reactivation_required(False)
+
+        register_with_online_backend(_online_user_token, get_tunnel_url())
+
+        logger.info("Laptop reactivated successfully: device_id=%s", device_id)
+
+        return {
+            "status": "success",
+            "message": "This laptop has been reactivated.",
+            "device_id": device_id,
+        }
+
+    if res.status_code == 403:
+
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Your Basic plan already has an active laptop. "
+                "Revoke the other laptop first."
+            ),
+        )
+
+    if res.status_code == 404:
+
+        raise HTTPException(
+            status_code=404,
+            detail="This laptop is not registered to your account.",
+        )
+
+    if res.status_code == 409:
+
+        raise HTTPException(
+            status_code=409,
+            detail="This laptop could not be reactivated. Please try again.",
+        )
+
+    logger.warning("Reactivate failed: %s - %s", res.status_code, res.text)
+
+    raise CodedHTTPException(
+        status_code=503,
+        code="reactivate_failed",
+        detail=(
+            "My Cloud online couldn't reactivate this laptop right now. "
+            "Try again in a moment."
+        ),
     )
 
-):
-
-    return {
-
-        "username":
-            current_user.username,
-
-        "laptop_name":
-            socket.gethostname(),
-
-        "os":
-            os.name
-    }
 
 # ==============================
 # MY CLOUD LAN DISCOVERY
@@ -3619,10 +6647,7 @@ def discovery_listener():
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     sock.bind(("0.0.0.0", DISCOVERY_PORT))
 
-    logger.info(
-        "My Cloud discovery listener started on UDP port %s",
-        DISCOVERY_PORT
-    )
+    logger.info("My Cloud discovery listener started on UDP port %s", DISCOVERY_PORT)
 
     while True:
         try:
@@ -3633,37 +6658,21 @@ def discovery_listener():
             if message == "MY_CLOUD_DISCOVER":
                 local_ip = get_local_ip()
 
-                response = (
-                    f"MY_CLOUD_SERVER|"
-                    f"{local_ip}|"
-                    f"8000"
-                )
+                response = f"MY_CLOUD_SERVER|" f"{local_ip}|" f"8000"
 
-                sock.sendto(
-                    response.encode("utf-8"),
-                    address
-                )
+                sock.sendto(response.encode("utf-8"), address)
 
-                logger.info(
-                    "Discovery request from %s -> %s",
-                    address[0],
-                    response
-                )
+                logger.info("Discovery request from %s -> %s", address[0], response)
 
         except Exception as e:
-            logger.error(
-                "Discovery error: %s",
-                e
-            )
+            logger.error("Discovery error: %s", e)
 
 
 def start_discovery_listener():
-    thread = threading.Thread(
-        target=discovery_listener,
-        daemon=True
-    )
+    thread = threading.Thread(target=discovery_listener, daemon=True)
 
     thread.start()
+
 
 start_discovery_listener()
 
@@ -3675,22 +6684,13 @@ if __name__ == "__main__":
 
     print()
 
-    print(
-        "================================"
-    )
+    print("================================")
 
-    print(
-        f"MY CLOUD PAIRING CODE: "
-        f"{get_pairing_code()}"
-    )
+    print(f"MY CLOUD PAIRING CODE: " f"{get_pairing_code()}")
 
-    print(
-        "Expires in 5 minutes"
-    )
+    print("Expires in 5 minutes")
 
-    print(
-        "================================"
-    )
+    print("================================")
 
     print()
 
