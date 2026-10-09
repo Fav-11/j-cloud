@@ -741,6 +741,8 @@ def init_db():
 
             init_payment_rejection_schema(cursor)
 
+            init_google_identity_schema(cursor)
+
         conn.commit()
 
 
@@ -1107,6 +1109,29 @@ def init_payment_rejection_schema(cursor) -> None:
         """)
 
 
+def init_google_identity_schema(cursor) -> None:
+    """
+    Create the Google sign-in link table (F7).
+
+    One row per linked account. google_sub is Google's permanent
+    account id - NOT the email - so a later email change at Google
+    cannot move a link to another account. Deleting a user deletes
+    the link. No existing table is altered.
+
+    Interim: this becomes a migration when a migration framework
+    lands.
+    """
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS google_identities (
+            user_id    BIGINT PRIMARY KEY
+                       REFERENCES users(id) ON DELETE CASCADE,
+            google_sub TEXT NOT NULL UNIQUE,
+            linked_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
+
+
 def init_constraint_schema(cursor) -> None:
     """
     Add CHECK constraints on the enumerated status columns.
@@ -1206,6 +1231,17 @@ class UsageConsume(BaseModel):
 security_scheme = HTTPBearer()
 password_hasher = PasswordHasher()
 
+# Stored in password_hash for accounts created with Google that have
+# no password yet. password_hash is NOT NULL, so a marker is used
+# instead of an empty value. Any value starting with "!" is never a
+# real hash (Argon2 starts with "$", legacy SHA-256 is hex), and
+# is_google_only_hash() refuses it before any comparison.
+GOOGLE_ONLY_MARKER = "!google-only"
+
+
+def is_google_only_hash(stored_hash) -> bool:
+    return not stored_hash or str(stored_hash).startswith("!")
+
 
 def hash_password(password: str) -> str:
     """
@@ -1243,6 +1279,10 @@ def verify_password(
     password: str,
     stored_hash: str,
 ) -> bool:
+    # A Google-only marker is never a password hash.
+    if is_google_only_hash(stored_hash):
+        return False
+
     if stored_hash.startswith("$argon2"):
         return verify_password_argon2(
             password,
@@ -2387,6 +2427,11 @@ def login_user(
         # Rate limit: IP first (broad gate), then account.
         # Both run BEFORE any credential or domain work, so
         # a blocking-path commit carries only limiter rows.
+        #
+        # Committed in THIS block, on its own. A wrong password
+        # raises 401 in the block below, and get_db() rolls
+        # that block back - which previously also undid these
+        # failure counts, so wrong passwords never locked.
         # -------------------------------------------------
 
         _check_and_record(
@@ -2404,6 +2449,10 @@ def login_user(
             success=False,
             request=request,
         )
+
+        conn.commit()
+
+    with get_db() as conn:
 
         with conn.cursor() as cursor:
 
@@ -2429,6 +2478,14 @@ def login_user(
                 )
 
             stored_hash = user["password_hash"]
+
+            # Google-only account: no password exists yet. Same answer
+            # as a wrong password, so account existence isn't revealed.
+            if is_google_only_hash(stored_hash):
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid email or password",
+                )
 
             if not verify_password(
                 credentials.password,
@@ -2492,6 +2549,615 @@ def login_user(
             "email": user["email"],
             "username": user["username"],
         },
+    }
+
+
+# =========================================================
+# Google sign-in (F7)
+# =========================================================
+#
+# Additive. Email login, registration, the access/refresh token
+# flows and every existing table are unchanged.
+#
+#   POST /api/v1/auth/google         sign in, or sign up a new account
+#   POST /api/v1/auth/google/link    link Google to an EXISTING account,
+#                                    proven by that account's password
+#   POST /api/v1/auth/set-password   add a password to a Google-only
+#                                    account (fresh Google sign-in)
+#   GET  /api/v1/auth/methods        has_password / google_linked
+#
+# Accounts are matched by Google's permanent account id ("sub"),
+# never by email alone. A matching email with no stored link
+# returns 409 google_link_required: the existing account must be
+# proven with its password before the link is written.
+#
+# Google tokens are checked with Google's tokeninfo service, which
+# validates the signature and expiry. This backend then checks the
+# audience, issuer, expiry, issue time and verified email itself.
+#
+# Configuration: GOOGLE_WEB_CLIENT_ID = the OAuth WEB client id the
+# app passes to google_sign_in as serverClientId. When it is not
+# set, only these endpoints refuse (503 google_not_configured);
+# everything else starts and works normally.
+
+GOOGLE_WEB_CLIENT_ID = (os.getenv("GOOGLE_WEB_CLIENT_ID") or "").strip()
+
+GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
+
+GOOGLE_ISSUERS = frozenset(
+    {"accounts.google.com", "https://accounts.google.com"}
+)
+
+# Set-password needs a Google token MINTED (iat, signed by Google)
+# within this many seconds of the server's own clock.
+GOOGLE_REAUTH_MAX_AGE_S = 300
+
+GOOGLE_CLOCK_SKEW_S = 60
+
+GOOGLE_TOKENINFO_TIMEOUT_S = 10
+
+MIN_PASSWORD_LENGTH = 8
+
+MAX_PASSWORD_LENGTH = 128
+
+if not GOOGLE_WEB_CLIENT_ID:
+    logger.warning(
+        "GOOGLE_WEB_CLIENT_ID is not set; Google sign-in is disabled."
+    )
+
+
+class GoogleSignInRequest(BaseModel):
+    id_token: str
+
+
+class GoogleLinkRequest(BaseModel):
+    id_token: str
+    password: str
+
+
+class SetPasswordRequest(BaseModel):
+    id_token: str
+    new_password: str
+
+
+def _google_error(status_code: int, code: str, message: str) -> HTTPException:
+    return HTTPException(
+        status_code=status_code,
+        detail={"code": code, "message": message},
+    )
+
+
+def _verify_google_id_token(id_token) -> dict:
+    """
+    Return {sub, email, name, iat} for a valid Google ID token.
+
+    Raises 401 google_token_invalid for a bad, expired or foreign
+    token, 403 google_email_unverified, 503 google_unavailable or
+    google_not_configured. The token itself is never logged.
+    """
+
+    if not GOOGLE_WEB_CLIENT_ID:
+        raise _google_error(
+            503,
+            "google_not_configured",
+            "Google sign-in isn't available yet.",
+        )
+
+    invalid = _google_error(
+        401,
+        "google_token_invalid",
+        "Google sign-in failed or expired. Please try again.",
+    )
+
+    unavailable = _google_error(
+        503,
+        "google_unavailable",
+        "Couldn't reach Google. Please try again.",
+    )
+
+    if (
+        not isinstance(id_token, str)
+        or not id_token
+        or len(id_token) > 4096
+        or id_token.count(".") != 2
+    ):
+        raise invalid
+
+    try:
+        response = requests.get(
+            GOOGLE_TOKENINFO_URL,
+            params={"id_token": id_token},
+            timeout=GOOGLE_TOKENINFO_TIMEOUT_S,
+        )
+    except requests.RequestException as exc:
+        logger.error("Google token check unavailable: %s", type(exc).__name__)
+        raise unavailable
+
+    # tokeninfo answers 400 for a bad signature or an expired token.
+    if response.status_code == 400:
+        raise invalid
+
+    if response.status_code != 200:
+        logger.error(
+            "Google token check returned HTTP %s", response.status_code
+        )
+        raise unavailable
+
+    try:
+        claims = response.json()
+    except ValueError:
+        raise unavailable
+
+    if not isinstance(claims, dict):
+        raise unavailable
+
+    if claims.get("aud") != GOOGLE_WEB_CLIENT_ID:
+        raise invalid
+
+    if claims.get("iss") not in GOOGLE_ISSUERS:
+        raise invalid
+
+    now = int(time.time())
+
+    try:
+        exp = int(claims.get("exp"))
+        iat = int(claims.get("iat"))
+    except (TypeError, ValueError):
+        raise invalid
+
+    if exp <= now or iat > now + GOOGLE_CLOCK_SKEW_S:
+        raise invalid
+
+    sub = str(claims.get("sub") or "").strip()
+
+    if not sub or len(sub) > 255:
+        raise invalid
+
+    email = str(claims.get("email") or "").strip().lower()
+
+    if not email or "@" not in email or len(email) > 320:
+        raise invalid
+
+    if str(claims.get("email_verified")).strip().lower() != "true":
+        raise _google_error(
+            403,
+            "google_email_unverified",
+            "Your Google email isn't verified. Verify it with Google, "
+            "then try again.",
+        )
+
+    return {
+        "sub": sub,
+        "email": email,
+        "name": str(claims.get("name") or "").strip(),
+        "iat": iat,
+    }
+
+
+def _google_ip_gate(request: Request) -> None:
+    """
+    Count this attempt against the caller's IP, in its OWN committed
+    transaction, BEFORE any call to Google. A later error cannot roll
+    the count back, and no database connection is held while Google
+    is being called.
+    """
+
+    with get_db() as conn:
+        _check_and_record(
+            conn,
+            "ip",
+            _client_ip(request),
+            success=False,
+            request=request,
+        )
+        conn.commit()
+
+
+def _google_link_required(email: str) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "google_link_required",
+            "message": (
+                "A J-Cloud account already uses this email. Enter its "
+                "J-Cloud password once to link Google to it."
+            ),
+            "email": email,
+        },
+    )
+
+
+def _google_username(claims: dict) -> str:
+    name = " ".join(claims.get("name", "").split())[:50]
+
+    if not name:
+        name = claims["email"].split("@", 1)[0][:50]
+
+    return name or "J-Cloud user"
+
+
+def _session_response(user_id: int, email: str, username: str, **extra) -> dict:
+    """Same tokens and same response shape as /auth/login."""
+
+    token = create_jwt(
+        {
+            "user_id": user_id,
+            "email": email,
+            "username": username,
+        }
+    )
+
+    phone_refresh_token = create_phone_refresh_token(user_id)
+
+    body = {
+        "token": token,
+        "phone_refresh_token": phone_refresh_token,
+        "user": {
+            "id": user_id,
+            "email": email,
+            "username": username,
+        },
+    }
+
+    body.update(extra)
+
+    return body
+
+
+@app.post("/api/v1/auth/google")
+def google_sign_in(
+    body: GoogleSignInRequest,
+    request: Request,
+):
+    _google_ip_gate(request)
+
+    claims = _verify_google_id_token(body.id_token)
+
+    # Two passes only to recover from a parallel sign-up of the same
+    # Google account: the loser re-reads and signs in normally.
+    for attempt in range(2):
+
+        created = False
+
+        try:
+
+            with get_db() as conn:
+
+                with conn.cursor() as cursor:
+
+                    cursor.execute(
+                        """
+                        SELECT u.id, u.email, u.username
+                        FROM google_identities g
+                        JOIN users u ON u.id = g.user_id
+                        WHERE g.google_sub = %s
+                        """,
+                        (claims["sub"],),
+                    )
+
+                    user = cursor.fetchone()
+
+                    if user is None:
+
+                        cursor.execute(
+                            """
+                            SELECT id
+                            FROM users
+                            WHERE LOWER(email) = LOWER(%s)
+                            """,
+                            (claims["email"],),
+                        )
+
+                        if cursor.fetchone():
+                            raise _google_link_required(claims["email"])
+
+                        username = _google_username(claims)
+
+                        cursor.execute(
+                            """
+                            INSERT INTO users (
+                                email,
+                                username,
+                                password_hash
+                            )
+                            VALUES (%s, %s, %s)
+                            RETURNING id, email, username
+                            """,
+                            (
+                                claims["email"],
+                                username,
+                                GOOGLE_ONLY_MARKER,
+                            ),
+                        )
+
+                        user = cursor.fetchone()
+
+                        cursor.execute(
+                            """
+                            INSERT INTO subscriptions (
+                                user_id,
+                                plan_name,
+                                status
+                            )
+                            VALUES (%s, 'Locked', 'inactive')
+                            """,
+                            (user["id"],),
+                        )
+
+                        cursor.execute(
+                            """
+                            INSERT INTO google_identities (
+                                user_id,
+                                google_sub
+                            )
+                            VALUES (%s, %s)
+                            """,
+                            (user["id"], claims["sub"]),
+                        )
+
+                        created = True
+
+                conn.commit()
+
+            break
+
+        except psycopg.errors.UniqueViolation:
+
+            if attempt == 0:
+                continue
+
+            raise _google_link_required(claims["email"])
+
+    return _session_response(
+        user["id"],
+        user["email"],
+        user["username"],
+        created=created,
+    )
+
+
+@app.post("/api/v1/auth/google/link")
+def google_link(
+    body: GoogleLinkRequest,
+    request: Request,
+):
+    _google_ip_gate(request)
+
+    claims = _verify_google_id_token(body.id_token)
+
+    email = claims["email"]
+
+    # Same "account" limiter as /auth/login, keyed on the same email,
+    # so password guesses here and at login share one counter. Its own
+    # committed transaction: a wrong password cannot roll it back.
+    with get_db() as conn:
+        _check_and_record(
+            conn,
+            "account",
+            email,
+            success=False,
+            request=request,
+        )
+        conn.commit()
+
+    try:
+
+        with get_db() as conn:
+
+            with conn.cursor() as cursor:
+
+                cursor.execute(
+                    """
+                    SELECT
+                        u.id,
+                        u.email,
+                        u.username,
+                        u.password_hash,
+                        g.google_sub
+                    FROM users u
+                    LEFT JOIN google_identities g ON g.user_id = u.id
+                    WHERE LOWER(u.email) = LOWER(%s)
+                    """,
+                    (email,),
+                )
+
+                user = cursor.fetchone()
+
+                # Password FIRST: nothing about the account is revealed
+                # until ownership is proven.
+                if (
+                    user is None
+                    or is_google_only_hash(user["password_hash"])
+                    or not verify_password(
+                        body.password,
+                        user["password_hash"],
+                    )
+                ):
+                    raise HTTPException(
+                        status_code=401,
+                        detail="Invalid email or password",
+                    )
+
+                if user["google_sub"] is not None:
+
+                    if user["google_sub"] != claims["sub"]:
+                        raise _google_error(
+                            409,
+                            "google_account_mismatch",
+                            "This J-Cloud account is already linked to a "
+                            "different Google account.",
+                        )
+
+                    # Already linked to this Google account: just sign in.
+
+                else:
+
+                    cursor.execute(
+                        """
+                        INSERT INTO google_identities (
+                            user_id,
+                            google_sub
+                        )
+                        VALUES (%s, %s)
+                        """,
+                        (user["id"], claims["sub"]),
+                    )
+
+                _check_and_record(
+                    conn,
+                    "account",
+                    email,
+                    success=True,
+                    request=request,
+                )
+
+            conn.commit()
+
+    except psycopg.errors.UniqueViolation:
+
+        raise _google_error(
+            409,
+            "google_already_linked",
+            "This Google account is already linked to another J-Cloud "
+            "account.",
+        )
+
+    return _session_response(
+        user["id"],
+        user["email"],
+        user["username"],
+        linked=True,
+    )
+
+
+@app.post("/api/v1/auth/set-password")
+def set_password(
+    body: SetPasswordRequest,
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    new_password = body.new_password
+
+    if len(new_password) < MIN_PASSWORD_LENGTH:
+        raise _google_error(
+            400,
+            "password_too_short",
+            f"Use at least {MIN_PASSWORD_LENGTH} characters.",
+        )
+
+    if len(new_password) > MAX_PASSWORD_LENGTH:
+        raise _google_error(
+            400,
+            "password_too_long",
+            f"Use at most {MAX_PASSWORD_LENGTH} characters.",
+        )
+
+    _google_ip_gate(request)
+
+    claims = _verify_google_id_token(body.id_token)
+
+    # Freshness comes from Google's signed issue time compared with
+    # THIS server's clock - nothing the phone sends is trusted for it.
+    if int(time.time()) - claims["iat"] > GOOGLE_REAUTH_MAX_AGE_S:
+        raise _google_error(
+            401,
+            "google_reauth_required",
+            "Please sign in with Google again, then set your password "
+            "within 5 minutes.",
+        )
+
+    with get_db() as conn:
+
+        with conn.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT u.password_hash, g.google_sub
+                FROM users u
+                LEFT JOIN google_identities g ON g.user_id = u.id
+                WHERE u.id = %s
+                """,
+                (user["user_id"],),
+            )
+
+            row = cursor.fetchone()
+
+            if row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Token has expired or is invalid",
+                )
+
+            if row["google_sub"] is None or row["google_sub"] != claims["sub"]:
+                raise _google_error(
+                    403,
+                    "google_account_mismatch",
+                    "Sign in with the Google account linked to J-Cloud.",
+                )
+
+            if not is_google_only_hash(row["password_hash"]):
+                raise _google_error(
+                    409,
+                    "password_already_set",
+                    "This account already has a password.",
+                )
+
+            # Conditional on the old value: a parallel request cannot
+            # overwrite a password that was set a moment ago.
+            cursor.execute(
+                """
+                UPDATE users
+                SET password_hash = %s
+                WHERE id = %s AND password_hash = %s
+                """,
+                (
+                    hash_password_argon2(new_password),
+                    user["user_id"],
+                    row["password_hash"],
+                ),
+            )
+
+            if cursor.rowcount != 1:
+                raise _google_error(
+                    409,
+                    "password_already_set",
+                    "This account already has a password.",
+                )
+
+        conn.commit()
+
+    return {"ok": True}
+
+
+@app.get("/api/v1/auth/methods")
+def auth_methods(
+    user: dict = Depends(get_current_user),
+):
+    with get_db() as conn:
+
+        with conn.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT u.password_hash, g.google_sub
+                FROM users u
+                LEFT JOIN google_identities g ON g.user_id = u.id
+                WHERE u.id = %s
+                """,
+                (user["user_id"],),
+            )
+
+            row = cursor.fetchone()
+
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has expired or is invalid",
+        )
+
+    return {
+        "has_password": not is_google_only_hash(row["password_hash"]),
+        "google_linked": row["google_sub"] is not None,
     }
 
 
