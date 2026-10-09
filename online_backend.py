@@ -2304,6 +2304,12 @@ def register_user(
         # No success reset on registration - there is no
         # authentication event, so nothing proves ownership
         # of the account or the address.
+        #
+        # Committed on its own, before the email check. An
+        # "Email already registered" answer raises 400 and
+        # get_db() rolls the transaction back - which used to
+        # undo these counts too, so probing for registered
+        # emails was never counted. Same fix as login.
         # -------------------------------------------------
 
         _check_and_record(
@@ -2321,6 +2327,8 @@ def register_user(
             success=False,
             request=request,
         )
+
+        conn.commit()
 
         with conn.cursor() as cursor:
 
