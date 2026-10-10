@@ -912,6 +912,372 @@ def check_pairing_attempt(pairing_code: str, source: str = "unknown"):
 
         raise HTTPException(status_code=400, detail="Invalid pairing code")
 
+
+# =========================================================
+# S9: laptop certificate and check-code pairing
+# =========================================================
+#
+# The laptop has its own key and certificate (lan_tls folder next to
+# j_cloud.db). The private key never leaves the laptop. Phones on the
+# same Wi-Fi talk HTTPS to LAN_HTTPS_PORT and accept only this
+# certificate, which they save when they pair.
+#
+# Check-code pairing (newer app):
+#   1. POST /api/v1/system/pair/start -> session_id, the certificate's
+#      SHA-256 and a commitment to a secret laptop value.
+#   2. POST /api/v1/system/pair/reveal with the phone's random value
+#      -> the laptop reveals its value and shows the 6-digit check
+#      code on screen. Allowed once per session.
+#   3. The phone checks the commitment, works out the same code and
+#      asks the user to type the code shown on the laptop. Only if
+#      they match does it call /api/v1/system/pair with session_id.
+# Neither side can pick its value after seeing the other's, so a fake
+# laptop has a 1-in-a-million chance per attempt. Codes and secret
+# values are never logged.
+
+LAN_HTTPS_PORT = 8443
+
+LAN_TLS_DIR = os.path.join(APP_DIR, "lan_tls")
+
+LAN_CERT_FILE = os.path.join(LAN_TLS_DIR, "laptop_cert.pem")
+
+LAN_KEY_FILE = os.path.join(LAN_TLS_DIR, "laptop_key.pem")
+
+PAIR_COMMIT_LABEL = b"j-cloud-pair-commit-v1"
+
+PAIR_CODE_LABEL = b"j-cloud-pair-code-v1"
+
+PAIR_SESSION_TTL = timedelta(minutes=5)
+
+PAIR_SESSION_MAX_WRONG = 3
+
+# SHA-256 of the certificate (DER), lower-case hex. None means the
+# certificate could not be loaded and secure connections are off.
+_lan_cert_sha256: Optional[str] = None
+
+# One check-code session at a time; a newer request replaces it.
+_pair_session: Optional[dict] = None
+
+_pair_session_lock = threading.Lock()
+
+_pair_popup_open = False
+
+
+def _load_or_create_lan_certificate() -> str:
+    """Return the certificate's SHA-256, creating key + certificate once."""
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    def public_der(public_key) -> bytes:
+        return public_key.public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+
+    have_cert = os.path.exists(LAN_CERT_FILE)
+    have_key = os.path.exists(LAN_KEY_FILE)
+
+    if have_cert and have_key:
+        with open(LAN_CERT_FILE, "rb") as f:
+            cert = x509.load_pem_x509_certificate(f.read())
+
+        with open(LAN_KEY_FILE, "rb") as f:
+            key = serialization.load_pem_private_key(f.read(), password=None)
+
+        if public_der(cert.public_key()) != public_der(key.public_key()):
+            raise ValueError("the laptop key and certificate do not belong together")
+
+        return hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
+
+    if have_cert or have_key:
+        # Never replace half a pair silently: that would change the
+        # laptop's identity and every phone would have to pair again.
+        raise ValueError(
+            "only one of laptop_cert.pem / laptop_key.pem exists in " + LAN_TLS_DIR
+        )
+
+    os.makedirs(LAN_TLS_DIR, exist_ok=True)
+
+    key = ec.generate_private_key(ec.SECP256R1())
+
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "J-Cloud laptop")])
+
+    now = datetime.utcnow()
+
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=3650))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+
+    key_pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+
+    # O_EXCL: never overwrite an existing key.
+    fd = os.open(LAN_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+
+    with os.fdopen(fd, "wb") as f:
+        f.write(key_pem)
+
+    with open(LAN_CERT_FILE, "wb") as f:
+        f.write(cert.public_bytes(serialization.Encoding.PEM))
+
+    logger.info("S9: created a new laptop key and certificate in %s.", LAN_TLS_DIR)
+
+    return hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
+
+
+def init_lan_certificate() -> None:
+
+    global _lan_cert_sha256
+
+    try:
+        _lan_cert_sha256 = _load_or_create_lan_certificate()
+
+        logger.info(
+            "S9: laptop certificate ready (SHA-256 %s...).", _lan_cert_sha256[:16]
+        )
+
+    except Exception as e:
+        _lan_cert_sha256 = None
+
+        logger.error(
+            "S9: secure same-Wi-Fi connections are OFF - laptop certificate "
+            "problem: %s",
+            e,
+        )
+
+
+def _pair_commitment(cert_sha256: str, laptop_nonce: bytes) -> str:
+    return hashlib.sha256(
+        PAIR_COMMIT_LABEL + bytes.fromhex(cert_sha256) + laptop_nonce
+    ).hexdigest()
+
+
+def _pair_check_code(cert_sha256: str, laptop_nonce: bytes, phone_nonce: bytes) -> str:
+    digest = hashlib.sha256(
+        PAIR_CODE_LABEL + bytes.fromhex(cert_sha256) + laptop_nonce + phone_nonce
+    ).digest()
+
+    # First 4 bytes, big-endian, so the phone can do the same with a
+    # plain int.
+    return f"{int.from_bytes(digest[:4], 'big') % 1_000_000:06d}"
+
+
+def _raise_if_source_locked(source: str) -> None:
+    """Refuse a source that the S4 limits have locked."""
+
+    with _pairing_security_lock:
+
+        now = datetime.utcnow()
+
+        entry = _pairing_sources.get(source)
+
+        if entry is None or entry["locked_until"] is None:
+            return
+
+        if now < entry["locked_until"]:
+            remaining_seconds = max(1, int((entry["locked_until"] - now).total_seconds()))
+
+            raise CodedHTTPException(
+                status_code=429,
+                code="pairing_locked",
+                detail=(
+                    "Too many wrong pairing codes from this phone. "
+                    f"Try again in about {remaining_seconds} seconds."
+                ),
+            )
+
+        del _pairing_sources[source]
+
+
+def _record_pairing_failure(source: str) -> bool:
+    """Count a wrong check code for this source. True if now locked."""
+
+    with _pairing_security_lock:
+
+        now = datetime.utcnow()
+
+        _prune_pairing_sources(now)
+
+        entry = _pairing_sources.get(source)
+
+        if entry is None:
+            entry = {"fails": 0, "last_fail": now, "locked_until": None}
+            _pairing_sources[source] = entry
+
+        entry["fails"] += 1
+        entry["last_fail"] = now
+
+        if entry["fails"] >= PAIRING_MAX_ATTEMPTS:
+            entry["locked_until"] = now + PAIRING_LOCKOUT_DURATION
+            entry["fails"] = 0
+
+            logger.warning("Pairing locked for one source for 2 minutes.")
+
+            return True
+
+        return False
+
+
+def _pair_session_ended_error() -> CodedHTTPException:
+    return CodedHTTPException(
+        status_code=400,
+        code="pairing_session_ended",
+        detail="This pairing request has ended. Start pairing again on the phone.",
+    )
+
+
+def _get_live_pair_session(session_id: str, source: str) -> dict:
+    """The current session if it matches. Caller holds _pair_session_lock."""
+
+    global _pair_session
+
+    session = _pair_session
+
+    if session is None:
+        raise _pair_session_ended_error()
+
+    if datetime.utcnow() >= session["expires"]:
+        _pair_session = None
+        raise _pair_session_ended_error()
+
+    if not secrets.compare_digest(str(session_id), session["id"]):
+        raise _pair_session_ended_error()
+
+    if session["source"] != source:
+        raise _pair_session_ended_error()
+
+    return session
+
+
+def check_pairing_session_attempt(session_id: str, code: str, source: str) -> None:
+    """S9: check the code typed for a check-code pairing session."""
+
+    global _pair_session
+
+    _raise_if_source_locked(source)
+
+    with _pair_session_lock:
+
+        session = _get_live_pair_session(session_id, source)
+
+        if session["code"] is None:
+            raise _pair_session_ended_error()
+
+        if secrets.compare_digest(str(code), session["code"]):
+            logger.info("Valid check code submitted.")
+            return
+
+        session["wrong"] += 1
+
+        session_over = session["wrong"] >= PAIR_SESSION_MAX_WRONG
+
+        if session_over:
+            _pair_session = None
+
+    logger.warning("Failed check-code attempt.")
+
+    if _record_pairing_failure(source):
+        raise CodedHTTPException(
+            status_code=429,
+            code="pairing_locked",
+            detail=(
+                "Too many wrong pairing codes from this phone. "
+                "Pairing is locked on this phone for 2 minutes."
+            ),
+        )
+
+    if session_over:
+        raise _pair_session_ended_error()
+
+    raise HTTPException(status_code=400, detail="Invalid pairing code")
+
+
+def _end_pair_session(session_id: str) -> None:
+
+    global _pair_session
+
+    with _pair_session_lock:
+        if _pair_session is not None and secrets.compare_digest(
+            str(session_id), _pair_session["id"]
+        ):
+            _pair_session = None
+
+
+def _current_check_code_text() -> Optional[str]:
+    """Tray text for the live check code, or None."""
+
+    with _pair_session_lock:
+        session = _pair_session
+
+        if (
+            session is None
+            or session["code"] is None
+            or datetime.utcnow() >= session["expires"]
+        ):
+            return None
+
+        return (
+            f"Pairing request from {session['source']}.\n"
+            "Type this check code on the phone:\n\n"
+            f"    {session['code']}"
+        )
+
+
+def _show_check_code_popup(code: str, source: str) -> None:
+    """Show the check code on the laptop screen, one window at a time."""
+
+    global _pair_popup_open
+
+    if _pair_popup_open:
+        # The tray's Show pairing code always has the newest code.
+        return
+
+    _pair_popup_open = True
+
+    message = (
+        f"A phone at {source} wants to pair with this laptop.\n\n"
+        "Type this check code on the phone:\n\n"
+        f"    {code}\n\n"
+        "If you did not start pairing, ignore this. If the phone says the "
+        "code does not match, open Show pairing code in the tray for the "
+        "newest code."
+    )
+
+    def worker():
+        global _pair_popup_open
+
+        try:
+            import ctypes
+
+            # Information icon, always on top, brought to the front.
+            ctypes.windll.user32.MessageBoxW(
+                0, message, "My Cloud - Check code", 0x00000040 | 0x00040000 | 0x00010000
+            )
+
+        except Exception as e:
+            # Never log the code itself.
+            logger.error("Could not display the check code: %s", e)
+
+        finally:
+            _pair_popup_open = False
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
 # =========================================================
 # Device Pairing
 # =========================================================
@@ -2292,6 +2658,9 @@ def _tray_status_text() -> str:
 
     lines = [f"Local: http://{get_local_ip()}:8000"]
 
+    if _lan_cert_sha256:
+        lines.append(f"Secure local: https://{get_local_ip()}:{LAN_HTTPS_PORT}")
+
     if tunnel:
 
         lines.append(f"Remote: {tunnel}")
@@ -2379,6 +2748,12 @@ def _on_tray_show_pairing_code(icon, item):
         f"    {code}\n\n"
         f"{expiry_text}"
     )
+
+    # S9: a live check-code request comes first.
+    check_text = _current_check_code_text()
+
+    if check_text:
+        message = check_text + "\n\n--------\n\nOlder app versions:\n" + message
 
     try:
 
@@ -2596,12 +2971,20 @@ class CreateFolderRequest(BaseModel):
 @app.api_route("/api/v1/health", methods=["GET", "HEAD"])
 def health():
 
+    # F10: the app shows cloud saves only when "exports" is listed.
+    # S9: "lan_tls" means check-code pairing and HTTPS on
+    # lan_https_port are available.
+    features = ["exports"]
+
+    if _lan_cert_sha256:
+        features.append("lan_tls")
+
     return {
         "status": "ok",
         "service": "j-cloud-laptop",
         "version": app.version,
-        # F10: the app shows cloud saves only when this is listed.
-        "features": ["exports"],
+        "features": features,
+        "lan_https_port": LAN_HTTPS_PORT if _lan_cert_sha256 else None,
     }
 
 
@@ -3855,6 +4238,11 @@ class PairRequest(BaseModel):
     # app versions behave exactly as before.
     reactivate: bool = False
 
+    # S9: set by newer apps that use check-code pairing. Then
+    # pairing_code is the check code for this session. Older apps
+    # leave it out and use the tray pairing code as before.
+    session_id: Optional[str] = None
+
 
 def get_or_create_local_user(db: Session, online_user):
     """
@@ -3973,6 +4361,95 @@ def get_or_create_local_user(db: Session, online_user):
 # =========================================================
 
 
+class PairRevealRequest(BaseModel):
+
+    session_id: str
+
+    phone_nonce: str  # 32 random bytes as 64 hex characters
+
+
+@app.post("/api/v1/system/pair/start")
+def pair_start(request: Request):
+    """S9 step 1: begin check-code pairing."""
+
+    global _pair_session
+
+    if _lan_cert_sha256 is None:
+        raise CodedHTTPException(
+            status_code=503,
+            code="secure_pairing_unavailable",
+            detail=(
+                "Secure pairing is off on this laptop. Check the laptop's "
+                "log, then restart My Cloud Server."
+            ),
+        )
+
+    source = pairing_source(request)
+
+    _raise_if_source_locked(source)
+
+    laptop_nonce = secrets.token_bytes(32)
+
+    session = {
+        "id": secrets.token_hex(16),
+        "source": source,
+        "nonce": laptop_nonce,
+        "code": None,
+        "expires": datetime.utcnow() + PAIR_SESSION_TTL,
+        "wrong": 0,
+    }
+
+    with _pair_session_lock:
+        if _pair_session is not None:
+            logger.info("Check-code pairing: an older request was replaced.")
+
+        _pair_session = session
+
+    logger.info("Check-code pairing started from %s.", source)
+
+    return {
+        "session_id": session["id"],
+        "cert_sha256": _lan_cert_sha256,
+        "commitment": _pair_commitment(_lan_cert_sha256, laptop_nonce),
+        "expires_in": int(PAIR_SESSION_TTL.total_seconds()),
+        "lan_https_port": LAN_HTTPS_PORT,
+    }
+
+
+@app.post("/api/v1/system/pair/reveal")
+def pair_reveal(reveal_req: PairRevealRequest, request: Request):
+    """S9 step 2: take the phone's value, reveal ours, show the code."""
+
+    source = pairing_source(request)
+
+    try:
+        phone_nonce = bytes.fromhex(reveal_req.phone_nonce)
+    except ValueError:
+        phone_nonce = b""
+
+    if len(phone_nonce) != 32:
+        raise HTTPException(status_code=400, detail="Invalid pairing request")
+
+    with _pair_session_lock:
+
+        session = _get_live_pair_session(reveal_req.session_id, source)
+
+        # Only once: a second phone value chosen after seeing ours
+        # would let a fake phone or laptop pick the code.
+        if session["code"] is not None:
+            raise _pair_session_ended_error()
+
+        code = _pair_check_code(_lan_cert_sha256, session["nonce"], phone_nonce)
+
+        session["code"] = code
+
+        laptop_nonce = session["nonce"]
+
+    _show_check_code_popup(code, source)
+
+    return {"laptop_nonce": laptop_nonce.hex()}
+
+
 @app.post("/api/v1/system/pair")
 def pair_device(
     pair_req: PairRequest,
@@ -4004,7 +4481,14 @@ def pair_device(
     # 1. Validate pairing code
     # -----------------------------------------------------
 
-    check_pairing_attempt(pair_req.pairing_code, pairing_source(request))
+    # S9: newer apps pair with a check-code session; older apps
+    # still use the tray pairing code.
+    if pair_req.session_id:
+        check_pairing_session_attempt(
+            pair_req.session_id, pair_req.pairing_code, pairing_source(request)
+        )
+    else:
+        check_pairing_attempt(pair_req.pairing_code, pairing_source(request))
 
     # -----------------------------------------------------
     # 2. Identify online account
@@ -4191,6 +4675,17 @@ def pair_device(
         local_user.id,
         device_id=device.id,
     )
+
+    if pair_req.session_id:
+        # S9: one session, one pairing.
+        _end_pair_session(pair_req.session_id)
+
+        return {
+            "local_token": local_token,
+            "cert_sha256": _lan_cert_sha256,
+            "lan_https_port": LAN_HTTPS_PORT,
+        }
+
     return {
         "local_token": local_token,
     }
@@ -6997,6 +7492,65 @@ def start_discovery_listener():
 start_discovery_listener()
 
 # =========================================================
+# S9: run HTTP and HTTPS together
+# =========================================================
+
+# Stage 1 keeps port 8000 open on the Wi-Fi so older apps still work.
+# Stage 3 changes this to "127.0.0.1" (tunnel and this laptop only).
+HTTP_BIND_HOST = "0.0.0.0"
+
+
+async def _serve_one(server, label: str) -> None:
+
+    try:
+        await server.serve()
+
+    except SystemExit:
+        # uvicorn exits like this when it cannot open its port.
+        logger.error("S9: %s could not start (is the port already in use?).", label)
+
+
+async def _serve_all(servers) -> None:
+    """servers: list of (uvicorn.Server, label); the first is the main one.
+
+    If the main server stops, or a server that was running stops
+    (Ctrl+C), everything stops. If HTTPS fails to start, HTTP keeps
+    running and the log says why.
+    """
+
+    import asyncio
+
+    main_server = servers[0][0]
+
+    pending = {
+        asyncio.ensure_future(_serve_one(server, label)): server
+        for server, label in servers
+    }
+
+    while pending:
+        done, _ = await asyncio.wait(
+            list(pending), return_when=asyncio.FIRST_COMPLETED
+        )
+
+        stop_all = False
+
+        for task in done:
+            server = pending.pop(task)
+
+            if server is main_server or server.started:
+                stop_all = True
+
+        if stop_all:
+            for server in pending.values():
+                server.should_exit = True
+
+            if pending:
+                await asyncio.wait(list(pending))
+
+            return
+
+
+# =========================================================
 # Start Server
 # =========================================================
 
@@ -7014,11 +7568,40 @@ if __name__ == "__main__":
 
     print()
 
+    import asyncio
+
     import uvicorn
 
-    uvicorn.run(
-        app,
-        host="0.0.0.0",
-        port=8000,
-        reload=False,
-    )
+    # S9: the laptop's own key and certificate for same-Wi-Fi HTTPS.
+    init_lan_certificate()
+
+    servers = [
+        (
+            uvicorn.Server(
+                uvicorn.Config(app, host=HTTP_BIND_HOST, port=8000, reload=False)
+            ),
+            "HTTP on port 8000",
+        )
+    ]
+
+    if _lan_cert_sha256:
+        servers.append(
+            (
+                uvicorn.Server(
+                    uvicorn.Config(
+                        app,
+                        host="0.0.0.0",
+                        port=LAN_HTTPS_PORT,
+                        ssl_certfile=LAN_CERT_FILE,
+                        ssl_keyfile=LAN_KEY_FILE,
+                        # Startup steps (tunnel, tray, banner) run once,
+                        # in the HTTP server.
+                        lifespan="off",
+                        reload=False,
+                    )
+                ),
+                f"HTTPS on port {LAN_HTTPS_PORT}",
+            )
+        )
+
+    asyncio.run(_serve_all(servers))
