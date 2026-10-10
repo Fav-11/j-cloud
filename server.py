@@ -2,6 +2,7 @@
 import atexit
 import ctypes
 import hashlib
+import heapq
 import ipaddress
 import json
 import logging
@@ -1043,8 +1044,13 @@ def issue_session(db: Session, user_id: int, device_id: Optional[int] = None) ->
 
 
 def require_auth(
-    authorization: Optional[str] = Header(None), db: Session = Depends(get_db)
+    request: Request,
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
 ) -> UserModel:
+    # D54b: request is needed by the outage fallback below, which
+    # calls is_remote_cloudflare_request(request). Without it a slow
+    # online backend turned into a NameError and a 500.
 
     # -----------------------------------------------------
     # Local session authentication
@@ -2064,7 +2070,12 @@ def load_online_user_token():
 _tunnel_url_lock = threading.Lock()
 
 # Correct Cloudflare Quick Tunnel URL pattern.
-TUNNEL_URL_PATTERN = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+# D54b: quick-tunnel names are always hyphenated words. Requiring a
+# hyphen stops cloudflared's own error lines, which mention
+# https://api.trycloudflare.com, from being taken as the tunnel URL.
+TUNNEL_URL_PATTERN = re.compile(
+    r"https://[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)+\.trycloudflare\.com"
+)
 
 
 def load_online_refresh_token():
@@ -2541,6 +2552,15 @@ class DirectoryContents(BaseModel):
     current_path: str
 
     items: List[FileItem]
+
+    # F3 / D02: paging. total is the full number of entries in the
+    # folder; offset and limit describe the page returned (limit None
+    # means the whole folder, which is what older apps get).
+    total: Optional[int] = None
+
+    offset: int = 0
+
+    limit: Optional[int] = None
 
 
 class RenameRequest(BaseModel):
@@ -3475,15 +3495,17 @@ def register_with_online_backend(user_token: str, tunnel_url: str | None = None)
 
             logger.warning("Online registration token expired. " "Trying refresh...")
 
-            refreshed_token = refresh_online_access_token()
+            refreshed = refresh_online_access_token()
 
-            if refreshed_token:
+            if refreshed:
 
                 logger.info(
                     "Online access token refreshed. " "Retrying registration..."
                 )
 
-                res = send_registration(refreshed_token)
+                # D54: refresh returns True/False, not a token. Use the
+                # token it stored (this used to send "Bearer True").
+                res = send_registration(_online_user_token)
 
                 if res.status_code == 200:
 
@@ -3564,7 +3586,30 @@ def register_with_online_backend(user_token: str, tunnel_url: str | None = None)
 # =========================================================
 
 
+# D54: the online backend rotates the laptop's refresh token on every
+# refresh and treats a second use of a spent token as theft (it revokes
+# the whole family). Refreshes are therefore serialised, and a caller
+# that waited while another thread refreshed reuses that result instead
+# of presenting the now-spent token.
+_online_refresh_lock = threading.Lock()
+
+
 def refresh_online_access_token() -> bool:
+    presented = _online_refresh_token
+
+    with _online_refresh_lock:
+        if (
+            presented is not None
+            and _online_refresh_token is not None
+            and _online_refresh_token != presented
+        ):
+            logger.info("Online access token was already refreshed by another request.")
+            return True
+
+        return _refresh_online_access_token_locked()
+
+
+def _refresh_online_access_token_locked() -> bool:
     global _online_user_token, _online_refresh_token, _last_refresh_failure
 
     _last_refresh_failure = None
@@ -3625,6 +3670,17 @@ def refresh_online_access_token() -> bool:
         if not new_token:
             logger.warning("Online backend did not return " "a new access token.")
             return False
+
+        # D54: the old refresh token is now spent online. Keep the
+        # replacement, or the next refresh is refused as reuse and the
+        # laptop loses its sign-in until it is paired again.
+        new_refresh_token = data.get("refresh_token")
+
+        if new_refresh_token:
+            _online_refresh_token = new_refresh_token
+            save_online_refresh_token(new_refresh_token)
+        else:
+            logger.warning("Online backend did not return a rotated refresh token.")
 
         _online_user_token = new_token
 
@@ -4515,6 +4571,8 @@ def get_default_allowed_path(db: Session) -> str:
 @app.get("/api/v1/files/browse", response_model=DirectoryContents)
 def browse_files(
     directory_path: Optional[str] = Query(None),
+    limit: Optional[int] = Query(None, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     current_user: UserModel = Depends(require_subscription_access),
     db: Session = Depends(get_db),
 ):
@@ -4590,7 +4648,269 @@ def browse_files(
 
     items.sort(key=lambda x: (not x.is_directory, x.name.lower()))
 
-    return DirectoryContents(current_path=target_path, items=items)
+    # -----------------------------------------------------
+    # F3 / D02: paging. The full, sorted listing is built
+    # exactly as before, so the order and the total are the
+    # same on every page; only the slice sent back changes.
+    # Without a limit the whole folder is returned, so older
+    # app versions behave as they always have.
+    # -----------------------------------------------------
+
+    total = len(items)
+
+    if limit is not None:
+
+        items = items[offset : offset + limit]
+
+    elif offset:
+
+        items = items[offset:]
+
+    return DirectoryContents(
+        current_path=target_path,
+        items=items,
+        total=total,
+        offset=offset,
+        limit=limit,
+    )
+
+
+# =========================================================
+# Recent Files (D14 / F2)
+# =========================================================
+#
+# The newest files across EVERY active allowed folder, sorted by
+# modified time on the laptop. Feeds the Home tab "Recent files"
+# card.
+#
+# Same access rule as browse (require_subscription_access): LAN
+# works on Basic and Premium, the tunnel needs Premium checked
+# fresh. Does not count toward the daily download limit.
+#
+# Safety:
+#   - every allowed folder must pass is_path_allowed() (so the My
+#     Cloud root is still the hard boundary) and nested allowed
+#     folders are walked once;
+#   - symlinks and junctions are never followed, and every folder
+#     opened must still resolve inside its allowed root;
+#   - depth, entry-count and time limits stop a huge tree from
+#     stalling the laptop; "truncated" says a limit was hit.
+#
+# Items use the browse FileItem shape and the same path form, so
+# download, preview, rename and the details sheet work unchanged.
+
+RECENT_MAX_DEPTH = 8
+
+RECENT_MAX_ENTRIES = 20000
+
+RECENT_TIME_BUDGET_SECONDS = 2.5
+
+RECENT_SKIP_NAMES = {"desktop.ini", "thumbs.db"}
+
+RECENT_SKIP_SUFFIXES = (".tmp", ".part", ".crdownload")
+
+
+class RecentFiles(BaseModel):
+
+    items: List[FileItem]
+
+    truncated: bool
+
+    scanned: int
+
+
+def _recent_skip(name: str) -> bool:
+    """Hidden, Office lock, system and unfinished-download files."""
+
+    lower = name.lower()
+
+    if lower.startswith(".") or lower.startswith("~$"):
+        return True
+
+    if lower in RECENT_SKIP_NAMES:
+        return True
+
+    return lower.endswith(RECENT_SKIP_SUFFIXES)
+
+
+def _recent_is_link(entry) -> bool:
+    """True for symlinks and Windows junctions. Fails closed."""
+
+    try:
+
+        if entry.is_symlink():
+            return True
+
+        is_junction = getattr(entry, "is_junction", None)
+
+        if is_junction is not None and is_junction():
+            return True
+
+    except OSError:
+
+        return True
+
+    return False
+
+
+@app.get("/api/v1/files/recent", response_model=RecentFiles)
+def recent_files(
+    limit: int = Query(20, ge=1, le=50),
+    current_user: UserModel = Depends(require_subscription_access),
+    db: Session = Depends(get_db),
+):
+
+    # Refuse cleanly when the server has no root configured.
+    require_sandbox_root()
+
+    allowed_folders = (
+        db.query(AllowedFolderModel).filter(AllowedFolderModel.is_active == True).all()
+    )
+
+    # -----------------------------------------------------
+    # Roots: allowed, existing, and not inside another root.
+    # Walk from the stored path (same form browse returns);
+    # compare using the canonical form.
+    # -----------------------------------------------------
+
+    candidates = []
+
+    for folder in allowed_folders:
+
+        stored = folder.absolute_path
+
+        if not stored or not is_path_allowed(stored, db):
+            continue
+
+        if not os.path.isdir(stored):
+            continue
+
+        candidates.append((_canonical_path(stored), stored))
+
+    candidates.sort(key=lambda pair: len(pair[0]))
+
+    roots = []
+
+    for canon, stored in candidates:
+
+        if any(canon == c or canon.startswith(c + os.sep) for c, _ in roots):
+            continue
+
+        roots.append((canon, stored))
+
+    # -----------------------------------------------------
+    # Walk, keeping only the newest `limit` files.
+    # -----------------------------------------------------
+
+    newest = []
+
+    scanned = 0
+
+    counter = 0
+
+    truncated = False
+
+    deadline = time.monotonic() + RECENT_TIME_BUDGET_SECONDS
+
+    for root_canon, root_stored in roots:
+
+        stack = [(root_stored, 0)]
+
+        while stack:
+
+            if scanned >= RECENT_MAX_ENTRIES or time.monotonic() > deadline:
+                truncated = True
+                break
+
+            current, depth = stack.pop()
+
+            current_canon = _canonical_path(current)
+
+            if not (
+                current_canon == root_canon
+                or current_canon.startswith(root_canon + os.sep)
+            ):
+                continue
+
+            try:
+
+                with os.scandir(current) as entries:
+
+                    for entry in entries:
+
+                        scanned += 1
+
+                        if scanned > RECENT_MAX_ENTRIES:
+                            truncated = True
+                            break
+
+                        if _recent_skip(entry.name) or _recent_is_link(entry):
+                            continue
+
+                        try:
+
+                            if entry.is_dir(follow_symlinks=False):
+
+                                if depth + 1 <= RECENT_MAX_DEPTH:
+                                    stack.append((entry.path, depth + 1))
+                                else:
+                                    truncated = True
+
+                                continue
+
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+
+                            stat_info = entry.stat(follow_symlinks=False)
+
+                        except OSError:
+
+                            continue
+
+                        counter += 1
+
+                        record = (
+                            stat_info.st_mtime,
+                            counter,
+                            entry.name,
+                            entry.path,
+                            stat_info.st_size,
+                        )
+
+                        if len(newest) < limit:
+                            heapq.heappush(newest, record)
+                        elif record[0] > newest[0][0]:
+                            heapq.heapreplace(newest, record)
+
+            except OSError:
+
+                # PermissionError and vanished folders: skip.
+                continue
+
+        if truncated:
+            break
+
+    newest.sort(key=lambda r: (r[0], r[1]), reverse=True)
+
+    items = [
+        FileItem(
+            name=name,
+            path=path,
+            is_directory=False,
+            size_bytes=size,
+            modified_time=datetime.fromtimestamp(mtime).isoformat(),
+        )
+        for mtime, _, name, path, size in newest
+    ]
+
+    if truncated:
+
+        logger.info(
+            "Recent files: a scan limit was reached (%s entries scanned)",
+            scanned,
+        )
+
+    return RecentFiles(items=items, truncated=truncated, scanned=scanned)
 
 
 # =========================================================
