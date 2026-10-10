@@ -1,0 +1,26 @@
+J-Cloud database migrations (Alembic)
+=====================================
+
+Lives in: C:\Users\FAV-11\Documents\j-cloud project
+Run everything through jcloud_migrate.ps1 from that folder. It signs in with the
+backup's saved login, only uses the session pooler (5432), asks you to type YES
+before any change, and takes a backup first.
+
+  .\jcloud_migrate.ps1 current          which migration the database is at
+  .\jcloud_migrate.ps1 history          migrations in this folder
+  .\jcloud_migrate.ps1 preview          SQL that would run (no connection)
+  .\jcloud_migrate.ps1 verify           read-only security/version report
+  .\jcloud_migrate.ps1 upgrade          backup, then apply new migrations
+  .\jcloud_migrate.ps1 downgrade-one    backup, then undo the latest migration
+  (prefix each with: powershell -NoProfile -ExecutionPolicy Bypass -File)
+
+Rules
+- Every schema change is a new numbered file in migrations\versions.
+  Do not add new CREATE/ALTER statements to the startup code in online_backend.py.
+- Run upgrade from the laptop BEFORE deploying backend code that needs the change.
+- New tables: enable row level security and revoke anon/authenticated in the same migration.
+- Commit migrations to git together with the backend change that uses them.
+
+Migrations
+  0001  baseline, changes nothing (database stamped at this point on 9 Oct 2026)
+  0002  locks the 10 tables away from Supabase's public Data API
