@@ -7314,6 +7314,467 @@ def get_system_info(current_user: UserModel = Depends(require_auth)):
     }
 
 
+# =========================================================
+# F6: Laptop power (lid close action and Wake-on-LAN)
+# =========================================================
+#
+# Lid: the app picks one of three modes. The laptop changes the
+# Windows "Lid close action" of the active power plan with
+# powercfg, which works without admin (tested 13 Oct). The values
+# Windows had are saved before the first change and put back for
+# "windows_default". If someone changes the lid setting in Windows
+# afterwards, their choice wins and the saved values are dropped.
+#
+# Wake-on-LAN: the laptop reports whether the network card it is
+# using now can wake it, with that card's MAC and broadcast
+# address. The phone saves this and sends the wake signal itself.
+# Every check here works without admin (tested 13 Oct).
+
+POWER_STATE_FILE = os.path.join(APP_DIR, "power_settings.json")
+
+_LID_SUBGROUP = "4f971e89-eebd-4455-a8de-9e59040e7347"
+_LID_SETTING = "5ca83367-6e45-459f-a27b-476b1d01c936"
+_LID_DO_NOTHING = 0
+
+LID_MODES = ("windows_default", "plugged_in", "always")
+
+_GUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+_power_lock = threading.Lock()
+
+_WAKE_CACHE_SECONDS = 60
+_wake_cache = {"at": 0.0, "info": None}
+
+
+class LidModeRequest(BaseModel):
+    mode: str
+
+
+def _run_hidden(args, timeout: int = 20) -> subprocess.CompletedProcess:
+    """Run a command without a console window and capture its output."""
+
+    kwargs = {}
+
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    return subprocess.run(
+        args,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=timeout,
+        **kwargs,
+    )
+
+
+def _active_power_scheme() -> str | None:
+    res = _run_hidden(["powercfg", "/getactivescheme"])
+
+    if res.returncode != 0:
+        return None
+
+    match = _GUID_RE.search(res.stdout or "")
+
+    return match.group(0).lower() if match else None
+
+
+def _read_lid_values():
+    """(scheme, plugged_in, battery) for the active plan, or None.
+
+    Uses /qh because the lid setting is hidden on some laptops and
+    /query skips hidden settings. The two current values are the
+    only 0x numbers in the reply (AC first, then DC), so this does
+    not depend on the Windows display language.
+    """
+
+    scheme = _active_power_scheme()
+
+    if not scheme:
+        return None
+
+    res = _run_hidden(
+        ["powercfg", "/qh", scheme, _LID_SUBGROUP, _LID_SETTING]
+    )
+
+    if res.returncode != 0:
+        return None
+
+    values = re.findall(r"0x([0-9a-fA-F]{8})", res.stdout or "")
+
+    if len(values) < 2:
+        return None
+
+    return scheme, int(values[0], 16), int(values[1], 16)
+
+
+def _write_lid_values(scheme: str, plugged_in: int, battery: int) -> bool:
+    steps = [
+        ["powercfg", "/setacvalueindex", scheme, _LID_SUBGROUP,
+         _LID_SETTING, str(plugged_in)],
+        ["powercfg", "/setdcvalueindex", scheme, _LID_SUBGROUP,
+         _LID_SETTING, str(battery)],
+        # The new values apply only once the plan is re-applied.
+        ["powercfg", "/setactive", scheme],
+    ]
+
+    for step in steps:
+        res = _run_hidden(step)
+
+        if res.returncode != 0:
+            logger.warning(
+                "F6: powercfg failed (%s): %s",
+                step[1],
+                (res.stderr or res.stdout or "").strip()[:200],
+            )
+            return False
+
+    return True
+
+
+def _load_power_state() -> dict | None:
+    try:
+        with open(POWER_STATE_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return None
+    except Exception:
+        logger.warning("F6: power_settings.json unreadable; ignoring it")
+        return None
+
+    if (
+        isinstance(data, dict)
+        and data.get("mode") in LID_MODES
+        and isinstance(data.get("scheme"), str)
+        and isinstance(data.get("original_plugged_in"), int)
+        and isinstance(data.get("original_battery"), int)
+    ):
+        return data
+
+    return None
+
+
+def _save_power_state(data: dict) -> None:
+    tmp = POWER_STATE_FILE + ".tmp"
+
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+
+    os.replace(tmp, POWER_STATE_FILE)
+
+
+def _forget_power_state() -> None:
+    try:
+        os.remove(POWER_STATE_FILE)
+    except FileNotFoundError:
+        pass
+
+
+def _lid_target(mode: str, original_plugged_in: int, original_battery: int):
+    if mode == "always":
+        return _LID_DO_NOTHING, _LID_DO_NOTHING
+
+    if mode == "plugged_in":
+        return _LID_DO_NOTHING, original_battery
+
+    return original_plugged_in, original_battery
+
+
+def _lid_status_locked() -> dict:
+    if os.name != "nt":
+        return {"supported": False}
+
+    current = _read_lid_values()
+
+    if current is None:
+        return {"supported": False}
+
+    scheme, plugged_in, battery = current
+    state = _load_power_state()
+    mode = "windows_default"
+
+    if state is not None:
+        expected = _lid_target(
+            state["mode"],
+            state["original_plugged_in"],
+            state["original_battery"],
+        )
+
+        if state["scheme"] == scheme and expected == (plugged_in, battery):
+            mode = state["mode"]
+        else:
+            # Changed in Windows, or another power plan is active.
+            # The owner's newer choice wins.
+            logger.info("F6: lid setting changed outside My Cloud")
+            _forget_power_state()
+
+    return {
+        "supported": True,
+        "mode": mode,
+        "plugged_in_action": plugged_in,
+        "battery_action": battery,
+    }
+
+
+def _lid_unsupported_error() -> CodedHTTPException:
+    return CodedHTTPException(
+        status_code=409,
+        code="lid_unsupported",
+        detail="This laptop does not let My Cloud change what closing the lid does.",
+    )
+
+
+def _set_lid_mode_locked(mode: str) -> dict:
+    status = _lid_status_locked()
+
+    if not status.get("supported"):
+        raise _lid_unsupported_error()
+
+    current = _read_lid_values()
+
+    if current is None:
+        raise _lid_unsupported_error()
+
+    scheme, plugged_in, battery = current
+    state = _load_power_state()
+
+    if mode == "windows_default":
+        if state is not None:
+            if not _write_lid_values(
+                scheme,
+                state["original_plugged_in"],
+                state["original_battery"],
+            ):
+                raise _lid_change_failed_error()
+
+            _forget_power_state()
+
+        return _lid_status_locked()
+
+    if state is None:
+        # First change: remember what Windows had.
+        state = {
+            "scheme": scheme,
+            "original_plugged_in": plugged_in,
+            "original_battery": battery,
+        }
+
+    target = _lid_target(
+        mode, state["original_plugged_in"], state["original_battery"]
+    )
+
+    previous_state = _load_power_state()
+
+    # Save first, so the originals survive a crash mid-change.
+    state["mode"] = mode
+    _save_power_state(state)
+
+    if not _write_lid_values(scheme, target[0], target[1]):
+        # Best effort: put back what was there a moment ago, so a
+        # half-finished change never leaves the laptop in a mode
+        # nobody picked.
+        _write_lid_values(scheme, plugged_in, battery)
+
+        if previous_state is None:
+            _forget_power_state()
+        else:
+            _save_power_state(previous_state)
+
+        raise _lid_change_failed_error()
+
+    logger.info("F6: lid mode set to %s", mode)
+
+    return _lid_status_locked()
+
+
+def _lid_change_failed_error() -> CodedHTTPException:
+    return CodedHTTPException(
+        status_code=500,
+        code="lid_change_failed",
+        detail="The laptop could not change what closing the lid does. Try again.",
+    )
+
+
+_WAKE_PS_SCRIPT = (
+    "$ErrorActionPreference='SilentlyContinue';"
+    "$a=@(Get-NetAdapter -Physical | Select-Object Name,InterfaceDescription,"
+    "Status,MacAddress,ifIndex);"
+    "$i=@(Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceIndex,"
+    "IPAddress,PrefixLength);"
+    "$m=@(Get-NetAdapterAdvancedProperty -Name * | Where-Object "
+    "{ $_.RegistryKeyword -eq '*WakeOnMagicPacket' } | Select-Object Name,"
+    "@{n='Value';e={[string]($_.RegistryValue | Select-Object -First 1)}});"
+    "@{adapters=$a;ips=$i;magic=$m} | ConvertTo-Json -Depth 4 -Compress"
+)
+
+
+def _device_list(kind: str) -> set:
+    res = _run_hidden(["powercfg", "/devicequery", kind])
+
+    if res.returncode != 0:
+        return set()
+
+    return {
+        line.strip().lower()
+        for line in (res.stdout or "").splitlines()
+        if line.strip()
+    }
+
+
+def _wake_info_uncached() -> dict:
+    if os.name != "nt":
+        return {"status": "not_supported", "reason": "not_windows"}
+
+    res = _run_hidden(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+         _WAKE_PS_SCRIPT],
+        timeout=30,
+    )
+
+    try:
+        data = json.loads(res.stdout or "{}")
+    except Exception:
+        data = {}
+
+    def as_list(value):
+        if isinstance(value, list):
+            return [v for v in value if isinstance(v, dict)]
+        if isinstance(value, dict):
+            return [value]
+        return []
+
+    adapters = as_list(data.get("adapters"))
+    ips = as_list(data.get("ips"))
+    magic = {
+        str(m.get("Name")): str(m.get("Value"))
+        for m in as_list(data.get("magic"))
+    }
+
+    local_ip = get_local_ip()
+    ip_entry = next(
+        (e for e in ips if str(e.get("IPAddress")) == local_ip), None
+    )
+
+    adapter = None
+
+    if ip_entry is not None:
+        adapter = next(
+            (
+                a for a in adapters
+                if a.get("ifIndex") == ip_entry.get("InterfaceIndex")
+            ),
+            None,
+        )
+
+    if adapter is None:
+        # Not on a physical network card (e.g. only a VPN), or the
+        # check failed. Nothing to wake through.
+        return {"status": "not_supported", "reason": "no_network_card"}
+
+    try:
+        network = ipaddress.IPv4Network(
+            f"{local_ip}/{int(ip_entry.get('PrefixLength'))}", strict=False
+        )
+        broadcast = str(network.broadcast_address)
+    except Exception:
+        broadcast = "255.255.255.255"
+
+    mac = str(adapter.get("MacAddress") or "").replace("-", ":").upper()
+    description = str(adapter.get("InterfaceDescription") or "")
+    name = str(adapter.get("Name") or "")
+
+    info = {
+        "adapter": name,
+        "device": description,
+        "mac": mac,
+        "broadcast": broadcast,
+    }
+
+    if not re.fullmatch(r"([0-9A-F]{2}:){5}[0-9A-F]{2}", mac):
+        info.update(status="not_supported", reason="no_mac")
+        return info
+
+    if description.lower() not in _device_list("wake_programmable"):
+        info.update(status="not_supported", reason="card_cannot_wake")
+        return info
+
+    if magic.get(name) == "0":
+        info.update(status="not_allowed", reason="magic_packet_off")
+        return info
+
+    if description.lower() not in _device_list("wake_armed"):
+        info.update(status="not_allowed", reason="not_armed")
+        return info
+
+    info.update(status="ready", reason="ok")
+    return info
+
+
+def _wake_info(force: bool = False) -> dict:
+    now = time.monotonic()
+
+    if (
+        not force
+        and _wake_cache["info"] is not None
+        and now - _wake_cache["at"] < _WAKE_CACHE_SECONDS
+    ):
+        return _wake_cache["info"]
+
+    try:
+        info = _wake_info_uncached()
+    except Exception:
+        logger.exception("F6: wake check failed")
+        info = {"status": "unknown", "reason": "check_failed"}
+
+    _wake_cache["at"] = now
+    _wake_cache["info"] = info
+
+    return info
+
+
+@app.get("/api/v1/system/power")
+def get_power_settings(
+    refresh: bool = False,
+    current_user: UserModel = Depends(require_auth),
+):
+
+    with _power_lock:
+        try:
+            lid = _lid_status_locked()
+        except Exception:
+            logger.exception("F6: lid check failed")
+            lid = {"supported": False}
+
+    return {"lid": lid, "wake": _wake_info(force=refresh)}
+
+
+@app.post("/api/v1/system/power/lid")
+def set_power_lid_mode(
+    body: LidModeRequest,
+    current_user: UserModel = Depends(require_auth),
+):
+
+    if body.mode not in LID_MODES:
+        raise CodedHTTPException(
+            status_code=400,
+            code="lid_mode_invalid",
+            detail="Unknown lid choice. Update the app and try again.",
+        )
+
+    with _power_lock:
+        try:
+            lid = _set_lid_mode_locked(body.mode)
+        except CodedHTTPException:
+            raise
+        except Exception:
+            logger.exception("F6: lid change failed")
+            raise _lid_change_failed_error()
+
+    return {"lid": lid}
+
+
 @app.post("/api/v1/system/reactivate")
 def reactivate_laptop(current_user: UserModel = Depends(require_auth)):
 
