@@ -2589,7 +2589,7 @@ def start_cloudflare_tunnel(local_port: int, binary_path: str = CLOUDFLARED_BINA
     try:
 
         _tunnel_process = subprocess.Popen(
-            [binary_path, "tunnel", "--url", f"http://localhost:{local_port}"],
+            [binary_path, "tunnel", "--url", f"http://127.0.0.1:{local_port}"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -2656,10 +2656,11 @@ def _tray_status_text() -> str:
 
     tunnel = get_tunnel_url()
 
-    lines = [f"Local: http://{get_local_ip()}:8000"]
-
+    # S9 Stage 3: port 8000 is this laptop only, so only HTTPS is shown.
     if _lan_cert_sha256:
-        lines.append(f"Secure local: https://{get_local_ip()}:{LAN_HTTPS_PORT}")
+        lines = [f"Local: https://{get_local_ip()}:{LAN_HTTPS_PORT}"]
+    else:
+        lines = ["Local: unavailable (secure Wi-Fi off - see log)"]
 
     if tunnel:
 
@@ -2726,34 +2727,13 @@ def _on_tray_show_pairing_code(icon, item):
     by the time it is shown.
     """
 
-    code = get_pairing_code()
-
-    remaining = max(
-        0,
-        int((_pairing_code_expires_at - datetime.utcnow()).total_seconds()),
+    # S9 Stage 3: only check-code pairing exists, so only its code is
+    # shown. The old tray code is no longer accepted.
+    message = _current_check_code_text() or (
+        "No pairing request right now.\n\n"
+        "In the My Cloud app, open Pair Your Laptop and tap Start "
+        "pairing. A check code will appear here and in a pop-up."
     )
-
-    minutes = remaining // 60
-    seconds = remaining % 60
-
-    if remaining > 0:
-        expiry_text = f"Expires in {minutes}m {seconds}s."
-    else:
-        expiry_text = (
-            "Refreshing automatically - reopen this window to see the new code."
-        )
-
-    message = (
-        "Enter this code in the My Cloud app to pair this laptop:\n\n"
-        f"    {code}\n\n"
-        f"{expiry_text}"
-    )
-
-    # S9: a live check-code request comes first.
-    check_text = _current_check_code_text()
-
-    if check_text:
-        message = check_text + "\n\n--------\n\nOlder app versions:\n" + message
 
     try:
 
@@ -2865,7 +2845,12 @@ def startup_log_banner():
 
     logger.info("J-Cloud Server starting — version 0.7.0")
 
-    logger.info("Local network address: http://%s:8000", get_local_ip())
+    if _lan_cert_sha256:
+        logger.info(
+            "Local network address: https://%s:%s", get_local_ip(), LAN_HTTPS_PORT
+        )
+    else:
+        logger.warning("Local network address: none (secure Wi-Fi is off).")
 
     logger.info(
         "My Cloud folder: %s",
@@ -4238,9 +4223,9 @@ class PairRequest(BaseModel):
     # app versions behave exactly as before.
     reactivate: bool = False
 
-    # S9: set by newer apps that use check-code pairing. Then
-    # pairing_code is the check code for this session. Older apps
-    # leave it out and use the tray pairing code as before.
+    # S9: the check-code session; pairing_code is its check code.
+    # Required since Stage 3 (left Optional so an older app gets the
+    # "update the app" message instead of a validation error).
     session_id: Optional[str] = None
 
 
@@ -4481,14 +4466,22 @@ def pair_device(
     # 1. Validate pairing code
     # -----------------------------------------------------
 
-    # S9: newer apps pair with a check-code session; older apps
-    # still use the tray pairing code.
-    if pair_req.session_id:
-        check_pairing_session_attempt(
-            pair_req.session_id, pair_req.pairing_code, pairing_source(request)
+    # S9 Stage 3: only check-code pairing. The old tray-code pairing
+    # sent the account sign-in without proof of which laptop it
+    # reached, so it is refused before anything is checked.
+    if not pair_req.session_id:
+        raise CodedHTTPException(
+            status_code=400,
+            code="app_update_required",
+            detail=(
+                "This version of the My Cloud app can no longer pair. "
+                "Update the app on your phone, then pair again."
+            ),
         )
-    else:
-        check_pairing_attempt(pair_req.pairing_code, pairing_source(request))
+
+    check_pairing_session_attempt(
+        pair_req.session_id, pair_req.pairing_code, pairing_source(request)
+    )
 
     # -----------------------------------------------------
     # 2. Identify online account
@@ -7473,7 +7466,8 @@ def discovery_listener():
             if message == "MY_CLOUD_DISCOVER":
                 local_ip = get_local_ip()
 
-                response = f"MY_CLOUD_SERVER|" f"{local_ip}|" f"8000"
+                # S9 Stage 3: phones reach the laptop on HTTPS only.
+                response = f"MY_CLOUD_SERVER|{local_ip}|{LAN_HTTPS_PORT}"
 
                 sock.sendto(response.encode("utf-8"), address)
 
@@ -7495,9 +7489,11 @@ start_discovery_listener()
 # S9: run HTTP and HTTPS together
 # =========================================================
 
-# Stage 1 keeps port 8000 open on the Wi-Fi so older apps still work.
-# Stage 3 changes this to "127.0.0.1" (tunnel and this laptop only).
-HTTP_BIND_HOST = "0.0.0.0"
+# S9 Stage 3: plain HTTP on port 8000 answers only this laptop
+# (cloudflared and local tools). Phones on the Wi-Fi use HTTPS on
+# LAN_HTTPS_PORT. If HTTPS cannot start, the laptop is reachable only
+# through the tunnel until the log's problem is fixed.
+HTTP_BIND_HOST = "127.0.0.1"
 
 
 async def _serve_one(server, label: str) -> None:
@@ -7560,9 +7556,10 @@ if __name__ == "__main__":
 
     print("================================")
 
-    print(f"MY CLOUD PAIRING CODE: " f"{get_pairing_code()}")
+    # S9 Stage 3: pairing uses a check code made per request.
+    print("To pair a phone: in the My Cloud app tap Start pairing.")
 
-    print("Expires in 5 minutes")
+    print("The check code appears in a pop-up and in the tray.")
 
     print("================================")
 
