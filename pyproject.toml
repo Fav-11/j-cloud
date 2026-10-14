@@ -15,10 +15,11 @@ dependencies = [
     "psycopg[binary]",
     "psycopg_pool",
     "argon2-cffi",
+    "google-auth[requests]==2.62.0",
 ]
 
 [tool.fastapi]
 entrypoint = "online_backend:app"
 
 [tool.setuptools]
-py-modules = ["online_backend"]
+py-modules = ["online_backend", "jcloud_notification_sender"]
