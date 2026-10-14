@@ -22,4 +22,4 @@ dependencies = [
 entrypoint = "online_backend:app"
 
 [tool.setuptools]
-py-modules = ["online_backend", "jcloud_notification_sender"]
+py-modules = ["online_backend", "jcloud_notification_sender", "jcloud_push_b1"]

@@ -3469,6 +3469,7 @@ def phone_refresh(request: PhoneRefreshRequest, http_request: Request):
                 SELECT user_id, expires_at, revoked, family_id
                 FROM phone_sessions
                 WHERE token_hash = %s
+                FOR UPDATE
                 """,
                 (token_hash,),
             )
@@ -5466,6 +5467,21 @@ def verify_subscription_payment(
 from jcloud_notification_sender import install_sender_status
 
 install_sender_status(app, get_current_user)
+
+# Optional B1 setup never blocks the existing backend if its module is missing.
+try:
+    from jcloud_push_b1 import install_push_b1
+except ModuleNotFoundError as exc:
+    if exc.name != "jcloud_push_b1":
+        raise
+    def _b1_unavailable(user=Depends(get_current_user)):
+        raise HTTPException(status_code=503, detail="B1 push module is not deployed.")
+    for _b1_operation in ("enroll", "confirm", "disable", "test", "claim", "status"):
+        app.add_api_route("/api/v1/notifications/b1/" + _b1_operation,
+                          _b1_unavailable, methods=["POST"])
+else:
+    install_push_b1(app, get_current_user, get_db)
+
 
 
 # =========================================================
