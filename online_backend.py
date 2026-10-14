@@ -5460,6 +5460,15 @@ def verify_subscription_payment(
 
 
 # =========================================================
+# Stage B0: optional authenticated Firebase sender preflight
+# No sends, token registrations or payment/schema changes in this gate.
+# =========================================================
+from jcloud_notification_sender import install_sender_status
+
+install_sender_status(app, get_current_user)
+
+
+# =========================================================
 # Local Development
 # =========================================================
 
