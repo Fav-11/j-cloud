@@ -5484,6 +5484,16 @@ else:
 
 
 
+# B2a installation is passive: no key creation, schema changes, sends or cron.
+try:
+    from jcloud_notification_outbox import install_delivery_worker
+except ModuleNotFoundError as exc:
+    if exc.name != "jcloud_notification_outbox":
+        raise
+else:
+    install_delivery_worker(app, get_db)
+
+
 # =========================================================
 # Local Development
 # =========================================================

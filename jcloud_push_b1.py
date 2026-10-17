@@ -282,7 +282,12 @@ def install_push_b1(app, get_current_user, get_db):
             if cur.fetchone()["n"] >= 12:
                 reject(429, "Test push limit reached. Try again later.")
             cur.execute("INSERT INTO public.jcloud_push_tests(id,user_id,registration_id) VALUES (%s,%s,%s)", (req.event_id, uid, req.registration_id))
-        tasks.add_task(dispatch, req, uid, family, guard)
+            durable = os.environ.get("JCLOUD_B2_DURABLE_TESTS_ENABLED", "") == "1"
+            if durable:
+                from jcloud_notification_outbox import enqueue_test
+                enqueue_test(cur, req, uid, family)
+        if not durable:
+            tasks.add_task(dispatch, req, uid, family, guard)
         return {"status": "scheduled", "event_id": req.event_id}
 
     @app.post("/api/v1/notifications/b1/claim")
@@ -293,9 +298,13 @@ def install_push_b1(app, get_current_user, get_db):
         with transaction() as cur:
             uid, family, guard = phone(cur, req, user)
             registration(cur, req, uid, family, guard)
-            cur.execute("""UPDATE public.jcloud_push_tests SET claimed_at=CURRENT_TIMESTAMP
-                WHERE id=%s AND user_id=%s AND registration_id=%s AND claimed_at IS NULL
-                AND created_at > CURRENT_TIMESTAMP - INTERVAL '2 minutes' RETURNING id""",
-                (req.event_id, uid, req.registration_id))
-            allowed = cur.fetchone() is not None
+            if os.environ.get("JCLOUD_B2_DURABLE_TESTS_ENABLED", "") == "1":
+                from jcloud_notification_outbox import claim_test
+                allowed = claim_test(cur, req, uid, family)
+            else:
+                cur.execute("""UPDATE public.jcloud_push_tests SET claimed_at=CURRENT_TIMESTAMP
+                    WHERE id=%s AND user_id=%s AND registration_id=%s AND claimed_at IS NULL
+                    AND created_at > CURRENT_TIMESTAMP - INTERVAL '2 minutes' RETURNING id""",
+                    (req.event_id, uid, req.registration_id))
+                allowed = cur.fetchone() is not None
         return {"display": allowed}
