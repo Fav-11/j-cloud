@@ -20,6 +20,22 @@ import re
 import threading
 import time
 from jcloud_notification_contracts import EVENT_KINDS, OPAQUE
+from pydantic import BaseModel
+
+
+# Request bodies live at module level: with "from __future__ import annotations"
+# FastAPI resolves the endpoint annotation by name in this module. A class made
+# inside install_*() cannot be found, so FastAPI treated the body as a required
+# query value (every request -> 422) and /openapi.json failed (500).
+class LaptopEvent(BaseModel):
+    device_id: str
+    job_id: str
+    outcome: str
+
+
+class LaptopPresence(BaseModel):
+    device_id: str
+    state: str
 
 logger = logging.getLogger("jcloud.notifications")
 MAX_PHONES = 10
@@ -103,12 +119,6 @@ def enqueue_cloud_save(cursor, user_id, device_id, job_id, outcome):
 
 def install_laptop_events(app, get_current_user, get_db):
     from fastapi import Depends, HTTPException
-    from pydantic import BaseModel
-
-    class LaptopEvent(BaseModel):
-        device_id: str
-        job_id: str
-        outcome: str
 
     recent = {}
     lock = threading.Lock()
@@ -221,11 +231,6 @@ def sweep_presence(get_db):
 
 def install_laptop_presence(app, get_current_user, get_db):
     from fastapi import Depends, HTTPException
-    from pydantic import BaseModel
-
-    class LaptopPresence(BaseModel):
-        device_id: str
-        state: str
 
     recent = {}
     lock = threading.Lock()
