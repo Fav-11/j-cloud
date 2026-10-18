@@ -2711,6 +2711,8 @@ def _on_tray_quit(icon, item):
 
     logger.info("Quit requested from system tray.")
 
+    _report_presence_stopping()
+
     stop_cloudflare_tunnel()
 
     icon.stop()
@@ -6974,6 +6976,73 @@ def _report_cloud_save_outcome(job_id: str, outcome: str) -> None:
         ).start()
     except Exception as e:
         logger.info("Export %s: phone notice not started (%s)", job_id, type(e).__name__)
+
+
+# B2d: laptop presence check-in. Every 60 seconds while signed in, the laptop
+# tells the online backend it is up, so the phone can be told when it goes
+# quiet for 15 minutes. Sends only the laptop id and "online"/"stopping".
+# Best-effort, in its own thread: it never touches files, jobs or pairing.
+PRESENCE_INTERVAL_SECONDS = 60
+_presence_stop = threading.Event()
+
+
+def _send_presence(state: str, timeout: float, allow_refresh: bool = True):
+    if not _online_user_token:
+        return None
+    url = f"{ONLINE_BACKEND_URL}/api/v1/notifications/b2/laptop-presence"
+    body = {"device_id": get_or_create_device_id(), "state": state}
+
+    def post():
+        return requests.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {_online_user_token}",
+                "Content-Type": "application/json",
+            },
+            json=body,
+            timeout=timeout,
+        )
+
+    response = post()
+    if response.status_code == 401 and allow_refresh and refresh_online_access_token():
+        response = post()
+    return response.status_code
+
+
+def _presence_loop() -> None:
+    last = None
+    while True:
+        try:
+            code = _send_presence("online", 10)
+            now = "skipped" if code is None else ("ok" if code in (200, 202) else f"HTTP {code}")
+        except Exception as e:
+            now = type(e).__name__
+        if now != last:
+            # Logged only when the result changes, never every minute.
+            logger.info("Laptop check-in: %s", now)
+            last = now
+        if _presence_stop.wait(PRESENCE_INTERVAL_SECONDS):
+            return
+
+
+def _report_presence_stopping() -> None:
+    """Normal quit: tell the backend so the phone gets no offline alert.
+    Waits at most about 3 seconds and never blocks quitting on an error."""
+    _presence_stop.set()
+    try:
+        _send_presence("stopping", 3, allow_refresh=False)
+    except Exception:
+        pass
+
+
+@app.on_event("startup")
+def startup_presence_heartbeat():
+    try:
+        threading.Thread(
+            target=_presence_loop, name="presence-heartbeat", daemon=True
+        ).start()
+    except Exception as e:
+        logger.info("Laptop check-in not started (%s)", type(e).__name__)
 
 
 def _export_run(job_id: str, resume: bool = False) -> None:

@@ -5524,6 +5524,15 @@ else:
     install_laptop_events(app, get_current_user, get_db)
 
 
+# B2d: laptop online/offline check-ins into the same outbox. Optional like B2c.
+try:
+    from jcloud_notification_events import install_laptop_presence
+except ImportError:
+    logger.warning("Laptop presence notifications are not deployed.")
+else:
+    install_laptop_presence(app, get_current_user, get_db)
+
+
 # =========================================================
 # Local Development
 # =========================================================

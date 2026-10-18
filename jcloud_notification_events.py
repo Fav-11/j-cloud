@@ -150,6 +150,144 @@ def install_laptop_events(app, get_current_user, get_db):
         return {"queued": queued}
 
 
+# ---------------------------------------------------------------------------
+# B2d: laptop online/offline alerts.
+# The laptop checks in every 60 s with only {device_id, state}. A laptop that
+# stays silent for 15 minutes gets ONE generic "offline" alert; when check-ins
+# resume after that alert, ONE "back online" alert. A normal quit ("stopping")
+# never alerts. At most 10 laptop alerts per account per UTC day: an offline
+# alert is queued only if its back-online pair still fits under the limit.
+# Laptops silent for over 2 hours are retired quietly (a late alert is noise).
+# Nothing here can change a device, job, plan or usage.
+# ---------------------------------------------------------------------------
+OFFLINE_AFTER_MINUTES = 15
+RETIRE_AFTER_MINUTES = 120
+LAPTOP_ALERTS_PER_DAY = 10
+PRESENCE_PER_HOUR = 240
+PRESENCE_STATES = ("online", "stopping")
+_TODAY = "(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date"
+
+
+def sweep_presence(get_db):
+    """Run by the B2a dispatcher after a valid signed wake. Never raises.
+    Returns how many silent laptops were marked."""
+    try:
+        from jcloud_notification_outbox import enabled, worker_key
+        if not enabled() or worker_key() is None:
+            return 0
+        marked = 0
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""UPDATE jcloud_notify_private.laptop_presence
+                    SET state='stopped', offline_alerted=false, updated_at=CURRENT_TIMESTAMP
+                    WHERE device_id IN (SELECT device_id FROM jcloud_notify_private.laptop_presence
+                        WHERE state='online'
+                          AND last_heartbeat<CURRENT_TIMESTAMP-(%s * INTERVAL '1 minute')
+                        LIMIT 256)""", (RETIRE_AFTER_MINUTES,))
+                cur.execute("""SELECT p.device_id, p.user_id, p.offline_seq,
+                        CASE WHEN p.alert_day=""" + _TODAY + """ THEN p.alerts_today ELSE 0 END AS used,
+                        (d.device_id IS NOT NULL) AS active
+                    FROM jcloud_notify_private.laptop_presence p
+                    LEFT JOIN devices d ON d.device_id=p.device_id
+                        AND d.user_id=p.user_id AND d.status='active'
+                    WHERE p.state='online'
+                      AND p.last_heartbeat<CURRENT_TIMESTAMP-(%s * INTERVAL '1 minute')
+                    ORDER BY p.last_heartbeat LIMIT 50
+                    FOR UPDATE OF p SKIP LOCKED""", (OFFLINE_AFTER_MINUTES,))
+                for row in cur.fetchall():
+                    seq = int(row["offline_seq"]) + 1
+                    active = bool(row["active"])
+                    queued = 0
+                    if active and int(row["used"]) + 2 <= LAPTOP_ALERTS_PER_DAY:
+                        try:
+                            queued = _enqueue(cur, "laptop_offline", row["user_id"],
+                                              "presence:%s:%d:offline" % (row["device_id"], seq))
+                        except Exception:
+                            queued = 0
+                    alerted = queued > 0
+                    cur.execute("""UPDATE jcloud_notify_private.laptop_presence SET
+                        state=%s, offline_seq=%s, offline_alerted=%s,
+                        alerts_today=CASE WHEN alert_day=""" + _TODAY + """ THEN alerts_today ELSE 0 END + %s,
+                        alert_day=""" + _TODAY + """, updated_at=CURRENT_TIMESTAMP
+                        WHERE device_id=%s""",
+                        ("offline" if active else "stopped", seq, alerted,
+                         1 if alerted else 0, row["device_id"]))
+                    marked += 1
+        return marked
+    except Exception:
+        logger.warning("Laptop presence sweep did not run.")
+        return 0
+
+
+def install_laptop_presence(app, get_current_user, get_db):
+    from fastapi import Depends, HTTPException
+    from pydantic import BaseModel
+
+    class LaptopPresence(BaseModel):
+        device_id: str
+        state: str
+
+    recent = {}
+    lock = threading.Lock()
+
+    def allow(uid):
+        now = time.monotonic()
+        with lock:
+            hits = [t for t in recent.get(uid, ()) if now - t < 3600]
+            if len(hits) >= PRESENCE_PER_HOUR:
+                recent[uid] = hits
+                return False
+            hits.append(now)
+            recent[uid] = hits
+            return True
+
+    @app.post("/api/v1/notifications/b2/laptop-presence", status_code=202)
+    def laptop_presence(req: LaptopPresence, user=Depends(get_current_user)):
+        if DEVICE_ID.fullmatch(req.device_id) is None or req.state not in PRESENCE_STATES:
+            raise HTTPException(status_code=400, detail="Invalid laptop check-in.")
+        uid = user.get("user_id") if isinstance(user, dict) else None
+        if type(uid) is not int or uid < 1:
+            raise HTTPException(status_code=401, detail="Not authenticated.")
+        if not allow(uid):
+            raise HTTPException(status_code=429, detail="Too many laptop check-ins.")
+        from jcloud_notification_outbox import enabled, worker_key
+        if not enabled() or worker_key() is None:
+            return {"queued": 0}
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT 1 FROM devices
+                    WHERE device_id=%s AND user_id=%s AND status='active'""",
+                    (req.device_id, uid))
+                if cur.fetchone() is None:
+                    raise HTTPException(status_code=403,
+                                        detail="This laptop is not active on this account.")
+                cur.execute("""INSERT INTO jcloud_notify_private.laptop_presence
+                    (device_id,user_id,state,last_heartbeat)
+                    VALUES (%s,%s,'stopped',CURRENT_TIMESTAMP)
+                    ON CONFLICT (device_id) DO NOTHING""", (req.device_id, uid))
+                cur.execute("""SELECT user_id,state,offline_alerted,offline_seq
+                    FROM jcloud_notify_private.laptop_presence
+                    WHERE device_id=%s FOR UPDATE""", (req.device_id,))
+                row = cur.fetchone()
+                queued = 0
+                if (req.state == "online" and row["user_id"] == uid
+                        and row["state"] == "offline" and row["offline_alerted"]):
+                    try:
+                        queued = _enqueue(cur, "laptop_online", uid, "presence:%s:%d:online"
+                                          % (req.device_id, int(row["offline_seq"])))
+                    except Exception:
+                        queued = 0
+                cur.execute("""UPDATE jcloud_notify_private.laptop_presence SET
+                    user_id=%s, state=%s, last_heartbeat=CURRENT_TIMESTAMP,
+                    offline_alerted=false,
+                    alerts_today=CASE WHEN alert_day=""" + _TODAY + """ THEN alerts_today ELSE 0 END + %s,
+                    alert_day=""" + _TODAY + """, updated_at=CURRENT_TIMESTAMP
+                    WHERE device_id=%s""",
+                    (uid, "online" if req.state == "online" else "stopped",
+                     1 if queued > 0 else 0, req.device_id))
+        return {"queued": queued}
+
+
 def claim_event(cur, req, uid, family):
     """Called ONLY from B1's claim route AFTER its JWT, live phone-session and
     registration-guard checks. Returns the event kind once, else None."""

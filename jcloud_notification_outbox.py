@@ -244,6 +244,13 @@ def install_delivery_worker(app,get_db):
                 raise ValueError('Unexpected body')
         except Exception:
             raise HTTPException(status_code=400,detail='Worker request refused.') from None
+        # B2d: mark silent laptops offline first (queues at most one alert each).
+        # Separate and best-effort: a sweep problem never blocks delivery.
+        try:
+            from jcloud_notification_events import sweep_presence
+            await asyncio.to_thread(sweep_presence,get_db)
+        except Exception:
+            pass
         try:
             # Lazy import preserves startup and keeps existing B1 provider behavior.
             from jcloud_push_b1 import send_data
