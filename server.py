@@ -6928,6 +6928,54 @@ def _export_upload(job: dict, runtime: dict, resume: bool) -> str:
                 need_query = True
 
 
+def _report_cloud_save_outcome(job_id: str, outcome: str) -> None:
+    """B2c: tell the online backend that a cloud save ended, so the phone can
+    get a generic push while the app is closed. Best-effort, in its own thread:
+    it never changes the job, its status or the download count. Sends only the
+    laptop id, job id and outcome - no file name, path, provider or URL."""
+
+    def send():
+        try:
+            if not _online_user_token:
+                return
+            url = f"{ONLINE_BACKEND_URL}/api/v1/notifications/b2/laptop-event"
+            body = {
+                "device_id": get_or_create_device_id(),
+                "job_id": job_id,
+                "outcome": outcome,
+            }
+
+            def post():
+                return requests.post(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {_online_user_token}",
+                        "Content-Type": "application/json",
+                    },
+                    json=body,
+                    timeout=10,
+                )
+
+            response = post()
+            if response.status_code == 401 and refresh_online_access_token():
+                response = post()
+            if response.status_code not in (200, 202):
+                logger.info(
+                    "Export %s: phone notice not queued (HTTP %s)",
+                    job_id,
+                    response.status_code,
+                )
+        except Exception as e:
+            logger.info("Export %s: phone notice not sent (%s)", job_id, type(e).__name__)
+
+    try:
+        threading.Thread(
+            target=send, name=f"export-notice-{job_id[:8]}", daemon=True
+        ).start()
+    except Exception as e:
+        logger.info("Export %s: phone notice not started (%s)", job_id, type(e).__name__)
+
+
 def _export_run(job_id: str, resume: bool = False) -> None:
     """Worker thread: waits for a free slot, then uploads."""
     runtime = _export_runtime.get(job_id)
@@ -6975,6 +7023,7 @@ def _export_run(job_id: str, resume: bool = False) -> None:
                 _export_cancel_at_provider(job["provider"], runtime["url"])
             _export_update(job_id, status="failed", error_code=e.code, message=e.message)
             logger.warning("Export %s failed: %s", job_id, e.code)
+            _report_cloud_save_outcome(job_id, "failed")
 
         except Exception as e:
             _export_update(
@@ -6984,6 +7033,7 @@ def _export_run(job_id: str, resume: bool = False) -> None:
                 message="Saving to the cloud stopped unexpectedly. Try again.",
             )
             logger.error("Export %s crashed: %s", job_id, type(e).__name__)
+            _report_cloud_save_outcome(job_id, "failed")
 
         else:
             _export_update(
@@ -6995,6 +7045,7 @@ def _export_run(job_id: str, resume: bool = False) -> None:
                 message="Saved.",
             )
             logger.info("Export %s done", job_id)
+            _report_cloud_save_outcome(job_id, "done")
 
             # Owner decision 1: counts as one download, charged only now.
             # Premium is unlimited, so this normally returns at once. The
