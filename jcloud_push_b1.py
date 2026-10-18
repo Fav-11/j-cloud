@@ -49,14 +49,15 @@ def owns_registration(row, uid, family, guard, *, state="active"):
 
 def message_payload(token, registration_id, kind, **data):
     # Never add an FCM 'notification' object: OS auto-display bypasses validation.
-    if kind not in ("jcloud_b1_challenge", "jcloud_b1_test"):
+    if kind not in ("jcloud_b1_challenge", "jcloud_b1_test", "jcloud_event"):
         raise ValueError("Unsupported B1 payload")
     expected = {"challenge"} if kind.endswith("challenge") else {"event_id"}
     if set(data) != expected or not opaque(registration_id) or not all(opaque(v) for v in data.values()):
         raise ValueError("Invalid B1 payload")
     return {"message": {"token": token,
             "data": {"kind": kind, "registration_id": registration_id, **data},
-            "android": {"priority": ("normal" if kind.endswith("challenge") else "high"), "ttl": "120s"}}}
+            "android": {"priority": ("normal" if kind.endswith("challenge") else "high"),
+                        "ttl": ("3600s" if kind == "jcloud_event" else "120s")}}}
 
 
 def send_data(token, registration_id, kind, **data):
@@ -301,6 +302,17 @@ def install_push_b1(app, get_current_user, get_db):
             if os.environ.get("JCLOUD_B2_DURABLE_TESTS_ENABLED", "") == "1":
                 from jcloud_notification_outbox import claim_test
                 allowed = claim_test(cur, req, uid, family)
+                if not allowed:
+                    # B2b: same authenticated proof, then a one-time event claim.
+                    try:
+                        from jcloud_notification_events import claim_event
+                    except ModuleNotFoundError as exc:
+                        if exc.name != "jcloud_notification_events":
+                            raise
+                    else:
+                        event = claim_event(cur, req, uid, family)
+                        if event is not None:
+                            return {"display": True, "event": event}
             else:
                 cur.execute("""UPDATE public.jcloud_push_tests SET claimed_at=CURRENT_TIMESTAMP
                     WHERE id=%s AND user_id=%s AND registration_id=%s AND claimed_at IS NULL

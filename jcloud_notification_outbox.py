@@ -8,7 +8,7 @@ from contextlib import contextmanager
 import os
 import secrets
 import time
-from jcloud_notification_contracts import PATH, OPAQUE, MAX_AGE, MAX_FUTURE, verify_wake, delivery_decision
+from jcloud_notification_contracts import PATH, OPAQUE, MAX_AGE, MAX_FUTURE, EVENT_KINDS, verify_wake, delivery_decision
 
 FLAG = 'JCLOUD_B2_DURABLE_TESTS_ENABLED'
 KEY = 'JCLOUD_NOTIFICATION_WORKER_KEY'
@@ -103,6 +103,21 @@ class PgOutbox:
                 (job['event_id'],job['lease_token']))
             if cur.fetchone() is None:
                 return 'lost',None
+            if job['kind'] in EVENT_KINDS:
+                # B2b event: receipt lives on the outbox row itself (0005).
+                cur.execute('''SELECT claimed_at FROM jcloud_notify_private.outbox
+                    WHERE event_id=%s''',(job['event_id'],))
+                if cur.fetchone()['claimed_at'] is not None:
+                    return 'received',None
+                cur.execute('''SELECT r.fcm_token FROM public.jcloud_push_registrations r
+                    WHERE r.id=%s AND r.user_id=%s AND r.family_id=%s
+                      AND r.state='active' AND r.fcm_token IS NOT NULL
+                      AND EXISTS (SELECT 1 FROM public.phone_sessions p
+                        WHERE p.user_id=r.user_id AND p.family_id=r.family_id AND NOT p.revoked
+                        AND p.expires_at>(CURRENT_TIMESTAMP AT TIME ZONE 'UTC'))''',
+                    (job['registration_id'],job['user_id'],job['family_id']))
+                row=cur.fetchone()
+                return ('send',row['fcm_token']) if row else ('suppressed',None)
             if job['kind'] != 'b1_test':
                 return 'suppressed',None
             cur.execute('''SELECT claimed_at FROM public.jcloud_push_tests
@@ -135,9 +150,13 @@ class PgOutbox:
             clock=cur.fetchone()
             if clock is None:
                 return 'lost'
-            cur.execute('''SELECT claimed_at FROM public.jcloud_push_tests
-                WHERE id=%s AND user_id=%s AND registration_id=%s''',
-                (job['event_id'],job['user_id'],job['registration_id']))
+            if job['kind'] in EVENT_KINDS:
+                cur.execute('''SELECT claimed_at FROM jcloud_notify_private.outbox
+                    WHERE event_id=%s''',(job['event_id'],))
+            else:
+                cur.execute('''SELECT claimed_at FROM public.jcloud_push_tests
+                    WHERE id=%s AND user_id=%s AND registration_id=%s''',
+                    (job['event_id'],job['user_id'],job['registration_id']))
             row=cur.fetchone()
             if row is not None and row['claimed_at'] is not None:
                 state,delay='received',0
@@ -151,7 +170,7 @@ class PgOutbox:
                 state,delay=verdict.state,verdict.retry_after_seconds or 0
             if state not in STATES:
                 raise ValueError('Invalid outbox result')
-            if outcome is not None:
+            if outcome is not None and job['kind']=='b1_test':
                 cur.execute('''UPDATE public.jcloud_push_tests SET send_status=%s
                     WHERE id=%s AND user_id=%s AND registration_id=%s''',
                     (outcome,job['event_id'],job['user_id'],job['registration_id']))
@@ -184,7 +203,9 @@ def dispatch_one(store,proof,send):
         store.finish(job,terminal=verdict)
         return {'status':'processed'}
     try:
-        outcome=send(token,job['registration_id'],'jcloud_b1_test',event_id=job['event_id'])
+        # Events travel as one generic data kind; Google never sees the event type.
+        wire='jcloud_b1_test' if job['kind']=='b1_test' else 'jcloud_event'
+        outcome=send(token,job['registration_id'],wire,event_id=job['event_id'])
     except Exception:
         outcome='send_outcome_unknown'
     if outcome not in ('fcm_accepted','fcm_rejected','send_outcome_unknown','sender_unavailable'):

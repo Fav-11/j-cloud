@@ -4718,7 +4718,27 @@ def _apply_paystack_entitlement(
             detail="Subscription record not found for this user.",
         )
 
+    # B2b: best-effort phone notification inside a SAVEPOINT on this same
+    # transaction. It can never raise, block or roll back the payment.
+    _queue_payment_success_notification(cursor, user_id, reference)
+
     return True
+
+
+def _queue_payment_success_notification(cursor, user_id: int, reference: str) -> None:
+    try:
+        from jcloud_notification_events import enqueue_payment_success
+    except ModuleNotFoundError as exc:
+        if exc.name != "jcloud_notification_events":
+            logger.warning("Payment notification module failed to load.")
+        return
+    except Exception:
+        logger.warning("Payment notification module failed to load.")
+        return
+    try:
+        enqueue_payment_success(cursor, user_id, reference)
+    except Exception:
+        logger.warning("Payment notification was not queued for user_id=%s.", user_id)
 
 
 # =========================================================

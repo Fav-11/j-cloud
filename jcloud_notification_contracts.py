@@ -17,6 +17,8 @@ MAX_AGE=180
 MAX_FUTURE=30
 MAX_ATTEMPTS=8
 ALLOWED_STATUSES=frozenset(('fcm_accepted','fcm_rejected','send_outcome_unknown','sender_unavailable'))
+# B2b automatic account events. b1_test is NOT an event kind.
+EVENT_KINDS=frozenset(('payment_success',))
 
 @dataclass(frozen=True)
 class VerifiedWake:
