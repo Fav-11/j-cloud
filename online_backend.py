@@ -4741,6 +4741,38 @@ def _queue_payment_success_notification(cursor, user_id: int, reference: str) ->
         logger.warning("Payment notification was not queued for user_id=%s.", user_id)
 
 
+def _paystack_customer_email(verified_transaction) -> str:
+    """Same extraction as the webhook's email check (B2e)."""
+    customer = (
+        verified_transaction.get("customer")
+        if isinstance(verified_transaction, dict)
+        else None
+    )
+    email = str(customer.get("email") or "") if isinstance(customer, dict) else ""
+    return email.strip().lower()
+
+
+def _queue_payment_review_notification(
+    cursor, user_id, reference: str, paystack_email: Optional[str]
+) -> None:
+    # B2e: best-effort, inside a SAVEPOINT; can never block or undo recording.
+    if not paystack_email or type(user_id) is not int:
+        return
+    try:
+        from jcloud_notification_events import enqueue_payment_review
+    except ModuleNotFoundError as exc:
+        if exc.name != "jcloud_notification_events":
+            logger.warning("Payment notification module failed to load.")
+        return
+    except Exception:
+        logger.warning("Payment notification module failed to load.")
+        return
+    try:
+        enqueue_payment_review(cursor, user_id, reference, paystack_email)
+    except Exception:
+        logger.warning("Payment review notification was not queued for user_id=%s.", user_id)
+
+
 # =========================================================
 # Paystack Webhook
 # =========================================================
@@ -4855,6 +4887,7 @@ def _refuse_paid_payment(
     amount_received=None,
     amount_expected: Optional[int] = None,
     currency=None,
+    paystack_email: Optional[str] = None,
 ) -> None:
     """
     Record a payment Paystack CONFIRMED but we refuse to honour,
@@ -4910,6 +4943,11 @@ def _refuse_paid_payment(
                         amount_expected,
                         str(currency) if currency is not None else None,
                     ),
+                )
+                # B2e: generic "being reviewed" phone alert, only when the
+                # Paystack email matches the account and on first sighting.
+                _queue_payment_review_notification(
+                    cursor, user_id, reference, paystack_email
                 )
             conn.commit()
     except Exception:
@@ -5062,6 +5100,7 @@ async def paystack_webhook(
             plan_name=plan_name,
             amount_received=received_amount,
             currency=received_currency,
+            paystack_email=_paystack_customer_email(verified_transaction),
         )
 
     # -----------------------------------------------------
@@ -5085,6 +5124,7 @@ async def paystack_webhook(
             plan_name=plan_name,
             amount_received=received_amount,
             currency=received_currency,
+            paystack_email=_paystack_customer_email(verified_transaction),
         )
 
     # -----------------------------------------------------
@@ -5101,6 +5141,7 @@ async def paystack_webhook(
             amount_received=received_amount,
             amount_expected=expected_amount,
             currency=received_currency,
+            paystack_email=_paystack_customer_email(verified_transaction),
         )
 
     if raw_user_id in (None, ""):

@@ -94,6 +94,35 @@ def enqueue_payment_success(cursor, user_id, reference):
 
 
 # ---------------------------------------------------------------------------
+# B2e: "payment received, but it's being reviewed".
+# Called only when Paystack CONFIRMED a charge that the backend refused and
+# recorded in paystack_rejected_payments. Alerts the account ONLY when the
+# Paystack customer email equals that account's email, and only on the FIRST
+# sighting of the reference (Paystack webhook retries never re-alert). The
+# push stays generic: no amount, plan, reason or reference leaves the backend.
+# ---------------------------------------------------------------------------
+def enqueue_payment_review(cursor, user_id, reference, paystack_email):
+    """Never raises. Returns how many phone notifications were queued."""
+    try:
+        if (type(user_id) is not int or user_id < 1 or not reference
+                or not isinstance(paystack_email, str) or not paystack_email.strip()):
+            return 0
+        with cursor.connection.transaction():
+            cursor.execute("SELECT email FROM public.users WHERE id=%s", (user_id,))
+            row = cursor.fetchone()
+            if row is None or str(row["email"] or "").strip().lower() != paystack_email.strip().lower():
+                return 0
+            cursor.execute("""SELECT COALESCE(SUM(attempts),0) AS seen
+                FROM public.paystack_rejected_payments WHERE reference=%s""", (str(reference),))
+            if int(cursor.fetchone()["seen"]) != 1:
+                return 0
+        return _enqueue(cursor, "payment_review", user_id, "paystack-review:" + str(reference))
+    except Exception:
+        # No reference, email or DB parameters in logs.
+        logger.warning("Payment review notification was not queued for user_id=%s.", user_id)
+        return 0
+
+# ---------------------------------------------------------------------------
 # B2c: laptop-reported cloud-save outcomes.
 # The laptop (server.py) reports only {device_id, job_id, outcome}. No file
 # name, path, provider or upload URL reaches this backend, the outbox or Google.
