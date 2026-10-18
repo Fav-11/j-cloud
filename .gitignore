@@ -19,3 +19,4 @@ export_sessions/
 *.cred
 *.jks
 key.properties
+lan_tls/
