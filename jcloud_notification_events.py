@@ -16,6 +16,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import logging
+import re
+import threading
+import time
 from jcloud_notification_contracts import EVENT_KINDS, OPAQUE
 
 logger = logging.getLogger("jcloud.notifications")
@@ -72,6 +75,79 @@ def enqueue_payment_success(cursor, user_id, reference):
         # No reference, token or DB parameters in logs.
         logger.warning("Payment notification was not queued for user_id=%s.", user_id)
         return 0
+
+
+# ---------------------------------------------------------------------------
+# B2c: laptop-reported cloud-save outcomes.
+# The laptop (server.py) reports only {device_id, job_id, outcome}. No file
+# name, path, provider or upload URL reaches this backend, the outbox or Google.
+# Trust: the report is authenticated as the account owner, and the laptop must
+# be an ACTIVE device of that same account. Worst case a user triggers a generic
+# notice on their own phones; it never changes a job, plan or usage.
+# ---------------------------------------------------------------------------
+CLOUD_SAVE_KINDS = {"done": "cloud_save_done", "failed": "cloud_save_failed"}
+JOB_ID = re.compile(r"[0-9a-f]{32}\Z")
+DEVICE_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
+LAPTOP_EVENTS_PER_HOUR = 120
+
+
+def enqueue_cloud_save(cursor, user_id, device_id, job_id, outcome):
+    """Never raises. Source key is per laptop + job, so laptop retries dedupe."""
+    try:
+        return _enqueue(cursor, CLOUD_SAVE_KINDS[outcome], user_id,
+                        "export:" + device_id + ":" + job_id)
+    except Exception:
+        logger.warning("Cloud-save notification was not queued for user_id=%s.", user_id)
+        return 0
+
+
+def install_laptop_events(app, get_current_user, get_db):
+    from fastapi import Depends, HTTPException
+    from pydantic import BaseModel
+
+    class LaptopEvent(BaseModel):
+        device_id: str
+        job_id: str
+        outcome: str
+
+    recent = {}
+    lock = threading.Lock()
+
+    def allow(uid):
+        now = time.monotonic()
+        with lock:
+            hits = [t for t in recent.get(uid, ()) if now - t < 3600]
+            if len(hits) >= LAPTOP_EVENTS_PER_HOUR:
+                recent[uid] = hits
+                return False
+            hits.append(now)
+            recent[uid] = hits
+            return True
+
+    @app.post("/api/v1/notifications/b2/laptop-event", status_code=202)
+    def laptop_event(req: LaptopEvent, user=Depends(get_current_user)):
+        if (DEVICE_ID.fullmatch(req.device_id) is None
+                or JOB_ID.fullmatch(req.job_id) is None
+                or req.outcome not in CLOUD_SAVE_KINDS):
+            raise HTTPException(status_code=400, detail="Invalid laptop event.")
+        uid = user.get("user_id") if isinstance(user, dict) else None
+        if type(uid) is not int or uid < 1:
+            raise HTTPException(status_code=401, detail="Not authenticated.")
+        if not allow(uid):
+            raise HTTPException(status_code=429, detail="Too many laptop events.")
+        from jcloud_notification_outbox import enabled, worker_key
+        if not enabled() or worker_key() is None:
+            return {"queued": 0}
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT 1 FROM devices
+                    WHERE device_id=%s AND user_id=%s AND status='active'""",
+                    (req.device_id, uid))
+                if cur.fetchone() is None:
+                    raise HTTPException(status_code=403,
+                                        detail="This laptop is not active on this account.")
+                queued = enqueue_cloud_save(cur, uid, req.device_id, req.job_id, req.outcome)
+        return {"queued": queued}
 
 
 def claim_event(cur, req, uid, family):

@@ -5514,6 +5514,16 @@ else:
     install_delivery_worker(app, get_db)
 
 
+# B2c: laptop-reported cloud-save outcomes into the same outbox. Optional: an
+# older events module without this function leaves the backend unchanged.
+try:
+    from jcloud_notification_events import install_laptop_events
+except ImportError:
+    logger.warning("Laptop cloud-save notifications are not deployed.")
+else:
+    install_laptop_events(app, get_current_user, get_db)
+
+
 # =========================================================
 # Local Development
 # =========================================================
