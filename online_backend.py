@@ -13,6 +13,8 @@ import threading
 import time
 from typing import Optional
 
+import uuid
+
 import jwt
 import psycopg
 from psycopg_pool import ConnectionPool
@@ -743,6 +745,8 @@ def init_db():
 
             init_google_identity_schema(cursor)
 
+            init_relay_schema(cursor)
+
         conn.commit()
 
 
@@ -1130,6 +1134,99 @@ def init_google_identity_schema(cursor) -> None:
             linked_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
         """)
+
+
+def init_relay_schema(cursor) -> None:
+    """
+    Create the relay-session and relay-token tables (R-14: relay ⇄ backend).
+
+    The relay server (separate asyncio service) authenticates phones and
+    laptops against this backend. The contract:
+
+      * A signed-in user creates a relay session naming BOTH devices
+        (POST /api/v1/relay/sessions) and each device then exchanges it
+        for a short-lived, single-use relay token.
+      * The relay presents that token to /api/v1/relay/validate-session
+        (Bearer RELAY_SERVER_SECRET) and receives only pseudonyms -
+        never the user_id.
+      * Pollers read /api/v1/relay/revocation-list and
+        /api/v1/relay/session-entitlement to end sessions whose device
+        was revoked or whose owner lost Premium eligibility.
+
+    Additive, IF NOT EXISTS, no existing table altered - matching the
+    interim approach of the other schema initializers.
+    """
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS relay_sessions (
+            id               UUID PRIMARY KEY,
+            user_id          BIGINT NOT NULL
+                             REFERENCES users(id) ON DELETE CASCADE,
+            phone_device_id  TEXT NOT NULL,
+            laptop_device_id TEXT NOT NULL,
+            status           TEXT NOT NULL DEFAULT 'pending',
+            phone_ip         TEXT,
+            laptop_ip        TEXT,
+            created_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            established_at   TIMESTAMP,
+            expires_at       TIMESTAMP NOT NULL,
+            revoked_at       TIMESTAMP
+        )
+    """)
+
+    # Enumerated status, NOT VALID so legacy rows can never block boot.
+    cursor.execute("""
+        ALTER TABLE relay_sessions
+        DROP CONSTRAINT IF EXISTS relay_sessions_status_check
+    """)
+
+    cursor.execute("""
+        ALTER TABLE relay_sessions
+        ADD CONSTRAINT relay_sessions_status_check
+        CHECK (status IN ('pending', 'established', 'revoked')) NOT VALID
+    """)
+
+    # Poller lookups: revocation list reads by revoked_at, entitlement
+    # by status, and per-user sweeps/cleanup by user_id.
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS relay_sessions_revoked
+        ON relay_sessions (revoked_at)
+        WHERE revoked_at IS NOT NULL
+    """)
+
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS relay_sessions_status
+        ON relay_sessions (status)
+    """)
+
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS relay_sessions_user_id
+        ON relay_sessions (user_id)
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS relay_tokens (
+            id               BIGSERIAL PRIMARY KEY,
+            token_hash       TEXT NOT NULL UNIQUE,
+            relay_session_id UUID NOT NULL
+                             REFERENCES relay_sessions(id)
+                             ON DELETE CASCADE,
+            role             TEXT NOT NULL,
+            device_id        TEXT NOT NULL,
+            created_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            expires_at       TIMESTAMP NOT NULL,
+            used_at          TIMESTAMP,
+
+            CONSTRAINT relay_tokens_role_check
+            CHECK (role IN ('phone', 'laptop')) NOT VALID
+        )
+    """)
+
+    # validate-session looks up by hash; the poller sweep by expiry.
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS relay_tokens_expires
+        ON relay_tokens (expires_at)
+    """)
 
 
 def init_constraint_schema(cursor) -> None:
@@ -4177,9 +4274,7 @@ def revoke_device(
                   AND user_id = %s
             """,
                 (device_id, user_id),
-            )
-
-            # Revoke all laptop sessions for this device
+            )            # Revoke all laptop sessions for this device
             cursor.execute(
                 """
                 UPDATE refresh_tokens
@@ -4187,8 +4282,23 @@ def revoke_device(
                 WHERE user_id = %s
                   AND device_id = %s
                   AND revoked = FALSE
-            """,
+                """,
                 (user_id, device_id),
+            )
+
+            # End any pending or established relay session that
+            # involves this device. The relay's revocation poller
+            # picks these up on its next poll (R-7).
+            cursor.execute(
+                """
+                UPDATE relay_sessions
+                SET status = 'revoked',
+                    revoked_at = CURRENT_TIMESTAMP
+                WHERE user_id = %s
+                  AND revoked_at IS NULL
+                  AND (phone_device_id = %s OR laptop_device_id = %s)
+                """,
+                (user_id, device_id, device_id),
             )
 
         conn.commit()
@@ -5519,6 +5629,766 @@ def verify_subscription_payment(
         "plan": subscription["plan"],
         "subscription_status": subscription["status"],
     }
+
+
+# =========================================================
+# Relay Server Integration (R-14)
+# =========================================================
+#
+# Endpoints backing the standalone relay server (relay/ package).
+#
+# Two trust domains:
+#
+#   * Client-facing (Bearer user JWT, like every other endpoint):
+#       POST /api/v1/relay/sessions                 - create a session
+#       POST /api/v1/relay/sessions/{id}/token      - single-use relay token
+#
+#   * Service-to-service (Bearer RELAY_SERVER_SECRET, shared ONLY
+#     with the relay server; compared in constant time; never a
+#     user credential):
+#       POST /api/v1/relay/validate-session         - R-2/R-3
+#       POST /api/v1/relay/session-established      - R-5
+#       GET  /api/v1/relay/revocation-list          - R-7
+#       GET  /api/v1/relay/session-entitlement      - 1c
+#
+# Security invariants (mirroring the relay's key contracts):
+#
+#   * The relay never receives user_id - only a deterministic
+#     12-hex pseudonym derived with HMAC over the server secret.
+#     device_id reaches the relay only so it can derive its HMAC
+#     accounting key; it is used for nothing else there.
+#   * Relay tokens are single-use, stored hashed (SHA-256) and
+#     short-lived. The claim (mark used) happens atomically in an
+#     UPDATE ... RETURNING, so a replayed token cannot validate
+#     twice, even under parallel requests.
+#   * Revocation and entitlement are enforced fail-closed at the
+#     relay; this side only reports facts.
+
+# The secret is soft-required: without it the rest of the backend
+# keeps working (existing behaviour is never broken) and only the
+# relay endpoints below return 503 so the relay fails closed.
+RELAY_SERVER_SECRET = (os.getenv("RELAY_SERVER_SECRET") or "").strip()
+
+if not RELAY_SERVER_SECRET:
+    logger.warning(
+        "RELAY_SERVER_SECRET is not set - relay endpoints are DISABLED "
+        "(they will return 503). Set the env var to enable the relay."
+    )
+
+# Pending relay sessions outlive the relay's pairing window (30 s) and
+# its laptop-connect TTL (300 s default) with headroom.
+RELAY_SESSION_TTL_SECONDS = _int_env("RELAY_SESSION_TTL_SECONDS", 600)
+
+# Single-use relay tokens are consumed immediately on validate-session.
+RELAY_TOKEN_TTL_SECONDS = _int_env("RELAY_TOKEN_TTL_SECONDS", 120)
+
+# Revoked sessions stay on the revocation list this long. The relay's
+# hard session cap is 8 h, so nothing revoked longer ago can be live.
+RELAY_REVOCATION_RETENTION_HOURS = _int_env(
+    "RELAY_REVOCATION_RETENTION_HOURS", 24
+)
+
+
+class RelaySessionCreate(BaseModel):
+    role: str                # 'phone' | 'laptop' - the CALLER's role
+    device_id: str           # the caller's own registered device
+    peer_device_id: str      # the other device, same account
+
+
+class RelayTokenRequest(BaseModel):
+    role: str
+    device_id: str
+
+
+class RelayValidateRequest(BaseModel):
+    relay_token: str
+
+
+class RelayEstablishedRequest(BaseModel):
+    relay_session_id: str
+    phone_ip: str
+    laptop_ip: str
+
+
+def _require_relay_secret(request: Request) -> None:
+    """
+    Constant-time bearer-secret check for the service endpoints.
+
+    503 (not 401) when the secret is unconfigured: the relay must
+    fail closed, and a misconfiguration must be visible as
+    'unavailable', not as 'unauthorized'.
+    """
+
+    if not RELAY_SERVER_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Relay service is not configured.",
+        )
+
+    provided = request.headers.get("authorization", "")
+
+    expected = f"Bearer {RELAY_SERVER_SECRET}"
+
+    if not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _relay_pseudo_user_id(user_id) -> str:
+    """Deterministic 12-hex pseudonym; the real id never leaves this side."""
+
+    return hmac.new(
+        RELAY_SERVER_SECRET.encode("utf-8"),
+        f"pseudo-user:{user_id}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:12]
+
+
+def _relay_pseudo_device_id(device_id: str) -> str:
+    """Deterministic 12-hex pseudonym for a device_id."""
+
+    return hmac.new(
+        RELAY_SERVER_SECRET.encode("utf-8"),
+        f"pseudo-device:{device_id}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:12]
+
+
+def _relay_user_is_premium(cursor, user_id) -> bool:
+    """
+    Lazy-expiry-aware Premium check on the CALLER'S cursor/transaction.
+
+    Matches _plan_from_row's resolution: premium_active = 1 AND
+    (no expiry OR expiry in the future). plan_name is deliberately
+    NOT trusted - premium expiry is applied lazily elsewhere, so
+    these columns are the source of truth (1c design note).
+    """
+
+    cursor.execute(
+        """
+        SELECT premium_active, premium_expires_at
+        FROM subscriptions
+        WHERE user_id = %s
+        """,
+        (user_id,),
+    )
+
+    row = cursor.fetchone()
+
+    if not row or row["premium_active"] != 1:
+        return False
+
+    expires_at = row["premium_expires_at"]
+
+    if not expires_at:
+        return True
+
+    if isinstance(expires_at, str):
+        expires_at = datetime.datetime.fromisoformat(expires_at)
+
+    return datetime.datetime.utcnow() < expires_at
+
+
+def _relay_devices_for_user(cursor, user_id, device_ids) -> dict:
+    """
+    Verify every named device is registered to this user AND active.
+
+    Raises 403 otherwise (403, not 404, so ownership cannot be
+    probed - same convention as revoke_device).
+    """
+
+    cursor.execute(
+        """
+        SELECT device_id, status
+        FROM devices
+        WHERE user_id = %s AND device_id = ANY(%s)
+        """,
+        (user_id, list(device_ids)),
+    )
+
+    found = {row["device_id"]: row["status"] for row in cursor.fetchall()}
+
+    for device_id in device_ids:
+
+        status = found.get(device_id)
+
+        if status is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Device is not registered to this account.",
+            )
+
+        if status != "active":
+            raise HTTPException(
+                status_code=403,
+                detail="Device has been revoked.",
+            )
+
+    return found
+
+
+# ---------------------------------------------------------
+# Client-facing: create a relay session
+# ---------------------------------------------------------
+
+
+@app.post("/api/v1/relay/sessions")
+def create_relay_session(
+    body: RelaySessionCreate,
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+
+    if body.role not in ("phone", "laptop"):
+        raise HTTPException(
+            status_code=400, detail="role must be 'phone' or 'laptop'."
+        )
+
+    if not body.device_id or not body.device_id.strip():
+        raise HTTPException(status_code=400, detail="device_id is required.")
+
+    if not body.peer_device_id or not body.peer_device_id.strip():
+        raise HTTPException(
+            status_code=400, detail="peer_device_id is required."
+        )
+
+    if body.device_id == body.peer_device_id:
+        raise HTTPException(
+            status_code=400,
+            detail="A relay session needs two different devices.",
+        )
+
+    with get_db() as conn:
+
+        try:
+
+            with conn.cursor() as cursor:
+
+                # Relay is a Premium feature; fail fast here so the
+                # app gets a clear error instead of a relay-side
+                # rejection later.
+                if not _relay_user_is_premium(cursor, user_id):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            "A Premium subscription is required "
+                            "for relay sessions."
+                        ),
+                    )
+
+                _relay_devices_for_user(
+                    cursor,
+                    user_id,
+                    (body.device_id, body.peer_device_id),
+                )
+
+                session_id = uuid.uuid4()
+
+                expires_at = datetime.datetime.utcnow() + datetime.timedelta(
+                    seconds=RELAY_SESSION_TTL_SECONDS
+                )
+
+                phone_device_id = (
+                    body.device_id
+                    if body.role == "phone"
+                    else body.peer_device_id
+                )
+
+                laptop_device_id = (
+                    body.peer_device_id
+                    if body.role == "phone"
+                    else body.device_id
+                )
+
+                cursor.execute(
+                    """
+                    INSERT INTO relay_sessions (
+                        id, user_id, phone_device_id, laptop_device_id,
+                        status, expires_at
+                    )
+                    VALUES (%s, %s, %s, %s, 'pending', %s)
+                    """,
+                    (
+                        session_id,
+                        user_id,
+                        phone_device_id,
+                        laptop_device_id,
+                        expires_at,
+                    ),
+                )
+
+            conn.commit()
+
+        except HTTPException:
+            conn.rollback()
+            raise
+
+        except Exception:
+            conn.rollback()
+            logger.exception(
+                "RELAY SESSION CREATE FAILED for user_id=%s", user_id
+            )
+            raise HTTPException(
+                status_code=500, detail="Unable to create relay session."
+            )
+
+    logger.info(
+        "Relay session created user_id=%s role=%s expires_at=%s",
+        user_id,
+        body.role,
+        expires_at.isoformat(),
+    )
+
+    return {
+        "relay_session_id": str(session_id),
+        "role": body.role,
+        "expires_at": expires_at.isoformat(),
+    }
+
+
+# ---------------------------------------------------------
+# Client-facing: exchange a session for a single-use token
+# ---------------------------------------------------------
+
+
+@app.post("/api/v1/relay/sessions/{relay_session_id}/token")
+def issue_relay_token(
+    relay_session_id: str,
+    body: RelayTokenRequest,
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+
+    if body.role not in ("phone", "laptop"):
+        raise HTTPException(
+            status_code=400, detail="role must be 'phone' or 'laptop'."
+        )
+
+    if not body.device_id or not body.device_id.strip():
+        raise HTTPException(status_code=400, detail="device_id is required.")
+
+    try:
+        session_uuid = uuid.UUID(relay_session_id)
+    except (ValueError, AttributeError):
+        raise HTTPException(
+            status_code=404, detail="Relay session not found."
+        )
+
+    with get_db() as conn:
+
+        try:
+
+            with conn.cursor() as cursor:
+
+                if not _relay_user_is_premium(cursor, user_id):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            "A Premium subscription is required "
+                            "for relay sessions."
+                        ),
+                    )
+
+                # Scoped by user_id: a session id from another account
+                # is indistinguishable from a nonexistent one.
+                cursor.execute(
+                    """
+                    SELECT status, revoked_at, expires_at,
+                           phone_device_id, laptop_device_id
+                    FROM relay_sessions
+                    WHERE id = %s AND user_id = %s
+                    """,
+                    (session_uuid, user_id),
+                )
+
+                session = cursor.fetchone()
+
+                if not session or session["revoked_at"] is not None:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Relay session is not available.",
+                    )
+
+                if session["status"] == "revoked" or (
+                    datetime.datetime.utcnow() >= session["expires_at"]
+                ):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Relay session has expired or was revoked.",
+                    )
+
+                expected_device = (
+                    session["phone_device_id"]
+                    if body.role == "phone"
+                    else session["laptop_device_id"]
+                )
+
+                if body.device_id != expected_device:
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            "This device does not hold the requested "
+                            "role in the relay session."
+                        ),
+                    )
+
+                # The device must still be active at mint time.
+                _relay_devices_for_user(cursor, user_id, (body.device_id,))
+
+                relay_token = secrets.token_urlsafe(32)
+
+                token_hash = hashlib.sha256(
+                    relay_token.encode("utf-8")
+                ).hexdigest()
+
+                token_expires_at = (
+                    datetime.datetime.utcnow()
+                    + datetime.timedelta(seconds=RELAY_TOKEN_TTL_SECONDS)
+                )
+
+                cursor.execute(
+                    """
+                    INSERT INTO relay_tokens (
+                        token_hash, relay_session_id, role, device_id,
+                        expires_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (
+                        token_hash,
+                        session_uuid,
+                        body.role,
+                        body.device_id,
+                        token_expires_at,
+                    ),
+                )
+
+            conn.commit()
+
+        except HTTPException:
+            conn.rollback()
+            raise
+
+        except Exception:
+            conn.rollback()
+            logger.exception(
+                "RELAY TOKEN ISSUE FAILED user_id=%s session=%s",
+                user_id,
+                relay_session_id,
+            )
+            raise HTTPException(
+                status_code=500, detail="Unable to issue relay token."
+            )
+
+    return {
+        "relay_token": relay_token,
+        "expires_in": RELAY_TOKEN_TTL_SECONDS,
+    }
+
+
+# ---------------------------------------------------------
+# Service endpoint: validate-session (R-2/R-3, spec §5.4)
+# Fail-closed contract with the relay:
+#   non-200  -> relay sends MSG_REJECT auth_failed
+#   503 here -> relay closes silently / poller counts a failure
+# ---------------------------------------------------------
+
+
+@app.post("/api/v1/relay/validate-session")
+def relay_validate_session(
+    body: RelayValidateRequest,
+    request: Request,
+):
+    _require_relay_secret(request)
+
+    relay_token = (body.relay_token or "").strip()
+
+    if not relay_token:
+        raise HTTPException(status_code=401, detail="Invalid relay token.")
+
+    token_hash = hashlib.sha256(relay_token.encode("utf-8")).hexdigest()
+
+    try:
+
+        with get_db() as conn:
+
+            with conn.cursor() as cursor:
+
+                # Atomic single-use claim: marks used_at and returns
+                # the row only if the token is unused and unexpired.
+                # A replayed token gets no row.
+                cursor.execute(
+                    """
+                    UPDATE relay_tokens
+                    SET used_at = CURRENT_TIMESTAMP
+                    WHERE token_hash = %s
+                      AND used_at IS NULL
+                      AND expires_at > CURRENT_TIMESTAMP
+                    RETURNING relay_session_id, role, device_id
+                    """,
+                    (token_hash,),
+                )
+
+                token_row = cursor.fetchone()
+
+                if not token_row:
+                    conn.rollback()
+                    logger.warning(
+                        "Relay validate-session rejected an invalid, "
+                        "expired or replayed token."
+                    )
+                    raise HTTPException(
+                        status_code=401, detail="Invalid relay token."
+                    )
+
+                cursor.execute(
+                    """
+                    SELECT id, user_id, status, revoked_at, expires_at
+                    FROM relay_sessions
+                    WHERE id = %s
+                    """,
+                    (token_row["relay_session_id"],),
+                )
+
+                session = cursor.fetchone()
+
+                if (
+                    not session
+                    or session["revoked_at"] is not None
+                    or session["status"] == "revoked"
+                    or datetime.datetime.utcnow() >= session["expires_at"]
+                ):
+                    conn.rollback()
+                    raise HTTPException(
+                        status_code=401, detail="Invalid relay token."
+                    )
+
+                # Entitlement gate at pairing time: a session whose
+                # owner lost Premium since token issuance is refused
+                # before the relay ever pairs it (1c).
+                if not _relay_user_is_premium(cursor, session["user_id"]):
+                    conn.rollback()
+                    raise HTTPException(
+                        status_code=401, detail="Relay is not entitled."
+                    )
+
+            conn.commit()
+
+    except HTTPException:
+        raise
+
+    except (psycopg.Error, OSError):
+        logger.exception("Relay validate-session database failure")
+        raise HTTPException(
+            status_code=503,
+            detail="Relay service is temporarily unavailable.",
+        )
+
+    role = token_row["role"]
+
+    if role not in ("phone", "laptop"):
+        # Defensive: the CHECK constraint makes this unreachable,
+        # but the relay contract is strict, so fail closed anyway.
+        raise HTTPException(status_code=401, detail="Invalid relay token.")
+
+    return {
+        "valid": True,
+        "relay_session_id": str(token_row["relay_session_id"]),
+        "role": role,
+        "device_id": token_row["device_id"],
+        "pseudo_user_id": _relay_pseudo_user_id(session["user_id"]),
+        "pseudo_device_id": _relay_pseudo_device_id(token_row["device_id"]),
+    }
+
+
+# ---------------------------------------------------------
+# Service endpoint: session-established (R-5)
+# ---------------------------------------------------------
+
+
+@app.post("/api/v1/relay/session-established")
+def relay_session_established(
+    body: RelayEstablishedRequest,
+    request: Request,
+):
+    _require_relay_secret(request)
+
+    try:
+        session_uuid = uuid.UUID(body.relay_session_id)
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=404, detail="Relay session not found.")
+
+    phone_ip = (body.phone_ip or "").strip()[:64]
+
+    laptop_ip = (body.laptop_ip or "").strip()[:64]
+
+    try:
+
+        with get_db() as conn:
+
+            with conn.cursor() as cursor:
+
+                cursor.execute(
+                    """
+                    UPDATE relay_sessions
+                    SET status = 'established',
+                        established_at = CURRENT_TIMESTAMP,
+                        phone_ip = %s,
+                        laptop_ip = %s
+                    WHERE id = %s
+                      AND status = 'pending'
+                      AND revoked_at IS NULL
+                      AND expires_at > CURRENT_TIMESTAMP
+                    """,
+                    (phone_ip, laptop_ip, session_uuid),
+                )
+
+                if cursor.rowcount == 0:
+                    conn.rollback()
+                    raise HTTPException(
+                        status_code=404, detail="Relay session not found."
+                    )
+
+            conn.commit()
+
+    except HTTPException:
+        raise
+
+    except (psycopg.Error, OSError):
+        logger.exception("Relay session-established database failure")
+        raise HTTPException(
+            status_code=503,
+            detail="Relay service is temporarily unavailable.",
+        )
+
+    return {"status": "established"}
+
+
+# ---------------------------------------------------------
+# Service endpoint: revocation-list (R-7)
+#
+# Returns the ids of sessions revoked within the retention
+# window. The relay treats this as the CURRENT set of revoked
+# sessions; its poller fails soft, so a 5xx here just keeps
+# its stale list. Also lazily sweeps expired rows so the
+# tables stay small without a new background worker.
+# ---------------------------------------------------------
+
+
+@app.get("/api/v1/relay/revocation-list")
+def relay_revocation_list(request: Request):
+    _require_relay_secret(request)
+
+    try:
+
+        with get_db() as conn:
+
+            with conn.cursor() as cursor:
+
+                retention_start = datetime.datetime.utcnow() - (
+                    datetime.timedelta(hours=RELAY_REVOCATION_RETENTION_HOURS)
+                )
+
+                # Housekeeping (non-critical; same transaction as read).
+                cursor.execute(
+                    """
+                    DELETE FROM relay_tokens
+                    WHERE expires_at < CURRENT_TIMESTAMP
+                    """
+                )
+
+                cursor.execute(
+                    """
+                    DELETE FROM relay_sessions
+                    WHERE (revoked_at IS NOT NULL AND revoked_at < %s)
+                       OR (revoked_at IS NULL AND expires_at < %s)
+                    """,
+                    (
+                        retention_start,
+                        datetime.datetime.utcnow() - datetime.timedelta(hours=1),
+                    ),
+                )
+
+                cursor.execute(
+                    """
+                    SELECT id
+                    FROM relay_sessions
+                    WHERE revoked_at IS NOT NULL
+                      AND revoked_at > %s
+                    """,
+                    (retention_start,),
+                )
+
+                revoked = [str(row["id"]) for row in cursor.fetchall()]
+
+            conn.commit()
+
+    except (psycopg.Error, OSError):
+        logger.exception("Relay revocation-list database failure")
+        raise HTTPException(
+            status_code=503,
+            detail="Relay service is temporarily unavailable.",
+        )
+
+    return {"revoked": revoked}
+
+
+# ---------------------------------------------------------
+# Service endpoint: session-entitlement (1c)
+#
+# Reports live relay sessions whose owner no longer satisfies
+# Premium eligibility. Premium expiry is LAZY in this codebase
+# (downgraded only when someone reads the subscription), so the
+# check is computed from the columns - premium_active = 0 OR
+# premium_expires_at <= now - never from plan_name.
+# ---------------------------------------------------------
+
+
+@app.get("/api/v1/relay/session-entitlement")
+def relay_session_entitlement(request: Request):
+    _require_relay_secret(request)
+
+    cutoff = datetime.datetime.utcnow() - datetime.timedelta(
+        hours=RELAY_REVOCATION_RETENTION_HOURS
+    )
+
+    try:
+
+        with get_db() as conn:
+
+            with conn.cursor() as cursor:
+
+                cursor.execute(
+                    """
+                    SELECT rs.id
+                    FROM relay_sessions rs
+                    LEFT JOIN subscriptions s
+                        ON s.user_id = rs.user_id
+                    WHERE rs.revoked_at IS NULL
+                      AND rs.created_at > %s
+                      AND rs.status IN ('pending', 'established')
+                      AND NOT (
+                            COALESCE(s.premium_active, 0) = 1
+                            AND (
+                                s.premium_expires_at IS NULL
+                                OR s.premium_expires_at > CURRENT_TIMESTAMP
+                            )
+                      )
+                    """,
+                    (cutoff,),
+                )
+
+                unentitled = [str(row["id"]) for row in cursor.fetchall()]
+
+            conn.commit()
+
+    except (psycopg.Error, OSError):
+        logger.exception("Relay session-entitlement database failure")
+        raise HTTPException(
+            status_code=503,
+            detail="Relay service is temporarily unavailable.",
+        )
+
+    return {"unentitled": unentitled}
 
 
 # =========================================================
