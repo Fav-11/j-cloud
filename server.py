@@ -502,7 +502,9 @@ if not logger.handlers:
         LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
     )
 
-    _file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    _file_handler.setFormatter(
+        logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    )
 
     logger.addHandler(_console_handler)
 
@@ -643,6 +645,7 @@ async def coded_http_exception_handler(request: Request, exc: CodedHTTPException
         content={"detail": exc.detail, "code": exc.code},
         headers=headers,
     )
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -789,7 +792,9 @@ def _prune_pairing_sources(now) -> None:
             del _pairing_sources[key]
 
     if len(_pairing_sources) > PAIRING_MAX_TRACKED_SOURCES:
-        oldest = sorted(_pairing_sources, key=lambda k: _pairing_sources[k]["last_fail"])
+        oldest = sorted(
+            _pairing_sources, key=lambda k: _pairing_sources[k]["last_fail"]
+        )
 
         for key in oldest[: len(_pairing_sources) - PAIRING_MAX_TRACKED_SOURCES]:
             del _pairing_sources[key]
@@ -891,11 +896,7 @@ def check_pairing_attempt(pairing_code: str, source: str = "unknown"):
                 detail=(
                     "Too many wrong pairing codes from this phone. "
                     "Pairing is locked on this phone for 2 minutes."
-                    + (
-                        " The laptop has also made a new code."
-                        if code_changed
-                        else ""
-                    )
+                    + (" The laptop has also made a new code." if code_changed else "")
                 ),
             )
 
@@ -1089,7 +1090,9 @@ def _raise_if_source_locked(source: str) -> None:
             return
 
         if now < entry["locked_until"]:
-            remaining_seconds = max(1, int((entry["locked_until"] - now).total_seconds()))
+            remaining_seconds = max(
+                1, int((entry["locked_until"] - now).total_seconds())
+            )
 
             raise CodedHTTPException(
                 status_code=429,
@@ -1265,7 +1268,10 @@ def _show_check_code_popup(code: str, source: str) -> None:
 
             # Information icon, always on top, brought to the front.
             ctypes.windll.user32.MessageBoxW(
-                0, message, "My Cloud - Check code", 0x00000040 | 0x00040000 | 0x00010000
+                0,
+                message,
+                "My Cloud - Check code",
+                0x00000040 | 0x00040000 | 0x00010000,
             )
 
         except Exception as e:
@@ -1768,6 +1774,10 @@ def is_remote_cloudflare_request(request: Request) -> bool:
         or request.headers.get("CF-Connecting-IP")
         or request.headers.get("cf-ray")
         or request.headers.get("cf-connecting-ip")
+        # R-15: requests forwarded by the laptop's own relay client
+        # arrive on loopback (127.0.0.1) exactly like cloudflared's;
+        # the relay bridge injects this marker after the request line.
+        or request.headers.get("X-JCloud-Relay")
     )
 
     # -----------------------------------------------------
@@ -2664,7 +2674,7 @@ def _tray_status_text() -> str:
 
     if tunnel:
 
-        lines.append(f"Remote: {tunnel}")
+        lines.append(f" Remote: {tunnel}")
 
     elif _cloudflared_missing:
 
@@ -3501,8 +3511,7 @@ def check_online_usage_allowance(operation: str) -> None:
         status_code=503,
         code="usage_check_unavailable",
         detail=(
-            "Your daily limit couldn't be checked right now. Try again in "
-            "a moment."
+            "Your daily limit couldn't be checked right now. Try again in " "a moment."
         ),
     )
 
@@ -3638,7 +3647,10 @@ def _record_registration_failure(res) -> None:
     else:
         kind = "other"
 
-    _last_registration_failure = (kind, f"{res.status_code}: {detail}" if kind == "other" else detail)
+    _last_registration_failure = (
+        kind,
+        f"{res.status_code}: {detail}" if kind == "other" else detail,
+    )
 
 
 def _refresh_rate_limited_message() -> str | None:
@@ -4138,7 +4150,7 @@ def get_online_user(user_token):
             status_code=503,
             code="online_unreachable",
             detail=(
-                "The laptop couldn't reach My Cloud online. Check its "
+                "The laptop couldn't reach j-Cloud online. Check its "
                 "internet connection and try again."
             ),
         )
@@ -4187,7 +4199,7 @@ def register_device(
 @app.on_event("startup")
 def on_startup():
 
-    logger.info("My Cloud Local File Server " "is starting...")
+    logger.info("j-Cloud Local File Server " "is starting...")
 
     load_online_user_token()
     load_online_refresh_token()
@@ -4367,7 +4379,7 @@ def pair_start(request: Request):
             code="secure_pairing_unavailable",
             detail=(
                 "Secure pairing is off on this laptop. Check the laptop's "
-                "log, then restart My Cloud Server."
+                "log, then restart j-Cloud Server."
             ),
         )
 
@@ -5506,8 +5518,23 @@ _PREVIEW_VIDEO_TYPES = {
 # Text files are ALWAYS served as text/plain, whatever the
 # extension, so an .html or .js file is shown, never executed.
 _PREVIEW_TEXT_EXTS = {
-    "txt", "md", "csv", "log", "json", "xml", "yaml", "yml",
-    "ini", "cfg", "conf", "py", "dart", "js", "ts", "html", "css",
+    "txt",
+    "md",
+    "csv",
+    "log",
+    "json",
+    "xml",
+    "yaml",
+    "yml",
+    "ini",
+    "cfg",
+    "conf",
+    "py",
+    "dart",
+    "js",
+    "ts",
+    "html",
+    "css",
 }
 
 _PREVIEW_CHUNK = 64 * 1024
@@ -5608,9 +5635,7 @@ def preview_file(
 
     if not is_path_allowed(file_path, db):
 
-        logger.warning(
-            "Blocked preview attempt outside allowed folders: %s", file_path
-        )
+        logger.warning("Blocked preview attempt outside allowed folders: %s", file_path)
 
         raise HTTPException(
             status_code=403,
@@ -5976,8 +6001,7 @@ def upload_file(
         else:
 
             logger.warning(
-                "UPLOAD NOT COUNTED (usage could not be recorded, "
-                "HTTP %s: %s): %s",
+                "UPLOAD NOT COUNTED (usage could not be recorded, " "HTTP %s: %s): %s",
                 e.status_code,
                 e.detail,
                 target_file_path,
@@ -6500,7 +6524,9 @@ def _export_save_session(job_id: str, session_url: str) -> bool:
         os.makedirs(EXPORT_SESSION_DIR, exist_ok=True)
         return _store_protected(_export_session_file(job_id), session_url)
     except Exception as e:
-        logger.warning("Export %s: session address not saved (%s)", job_id, type(e).__name__)
+        logger.warning(
+            "Export %s: session address not saved (%s)", job_id, type(e).__name__
+        )
         return False
 
 
@@ -6968,14 +6994,18 @@ def _report_cloud_save_outcome(job_id: str, outcome: str) -> None:
                     response.status_code,
                 )
         except Exception as e:
-            logger.info("Export %s: phone notice not sent (%s)", job_id, type(e).__name__)
+            logger.info(
+                "Export %s: phone notice not sent (%s)", job_id, type(e).__name__
+            )
 
     try:
         threading.Thread(
             target=send, name=f"export-notice-{job_id[:8]}", daemon=True
         ).start()
     except Exception as e:
-        logger.info("Export %s: phone notice not started (%s)", job_id, type(e).__name__)
+        logger.info(
+            "Export %s: phone notice not started (%s)", job_id, type(e).__name__
+        )
 
 
 # B2d: laptop presence check-in. Every 60 seconds while signed in, the laptop
@@ -7014,7 +7044,11 @@ def _presence_loop() -> None:
     while True:
         try:
             code = _send_presence("online", 10)
-            now = "skipped" if code is None else ("ok" if code in (200, 202) else f"HTTP {code}")
+            now = (
+                "skipped"
+                if code is None
+                else ("ok" if code in (200, 202) else f"HTTP {code}")
+            )
         except Exception as e:
             now = type(e).__name__
         if now != last:
@@ -7090,7 +7124,9 @@ def _export_run(job_id: str, resume: bool = False) -> None:
         except ExportFailure as e:
             if e.code in ("export_file_changed", "export_file_missing"):
                 _export_cancel_at_provider(job["provider"], runtime["url"])
-            _export_update(job_id, status="failed", error_code=e.code, message=e.message)
+            _export_update(
+                job_id, status="failed", error_code=e.code, message=e.message
+            )
             logger.warning("Export %s failed: %s", job_id, e.code)
             _report_cloud_save_outcome(job_id, "failed")
 
@@ -7385,7 +7421,9 @@ def startup_resume_exports():
             if not valid:
                 job.status = "failed"
                 job.error_code = "export_session_expired"
-                job.message = "The laptop restarted before the save finished. Start it again."
+                job.message = (
+                    "The laptop restarted before the save finished. Start it again."
+                )
                 job.updated_at = datetime.utcnow()
                 _export_forget_session(job.id)
                 continue
@@ -7515,9 +7553,7 @@ def _read_lid_values():
     if not scheme:
         return None
 
-    res = _run_hidden(
-        ["powercfg", "/qh", scheme, _LID_SUBGROUP, _LID_SETTING]
-    )
+    res = _run_hidden(["powercfg", "/qh", scheme, _LID_SUBGROUP, _LID_SETTING])
 
     if res.returncode != 0:
         return None
@@ -7532,10 +7568,22 @@ def _read_lid_values():
 
 def _write_lid_values(scheme: str, plugged_in: int, battery: int) -> bool:
     steps = [
-        ["powercfg", "/setacvalueindex", scheme, _LID_SUBGROUP,
-         _LID_SETTING, str(plugged_in)],
-        ["powercfg", "/setdcvalueindex", scheme, _LID_SUBGROUP,
-         _LID_SETTING, str(battery)],
+        [
+            "powercfg",
+            "/setacvalueindex",
+            scheme,
+            _LID_SUBGROUP,
+            _LID_SETTING,
+            str(plugged_in),
+        ],
+        [
+            "powercfg",
+            "/setdcvalueindex",
+            scheme,
+            _LID_SUBGROUP,
+            _LID_SETTING,
+            str(battery),
+        ],
         # The new values apply only once the plan is re-applied.
         ["powercfg", "/setactive", scheme],
     ]
@@ -7681,9 +7729,7 @@ def _set_lid_mode_locked(mode: str) -> dict:
             "original_battery": battery,
         }
 
-    target = _lid_target(
-        mode, state["original_plugged_in"], state["original_battery"]
-    )
+    target = _lid_target(mode, state["original_plugged_in"], state["original_battery"])
 
     previous_state = _load_power_state()
 
@@ -7737,9 +7783,7 @@ def _device_list(kind: str) -> set:
         return set()
 
     return {
-        line.strip().lower()
-        for line in (res.stdout or "").splitlines()
-        if line.strip()
+        line.strip().lower() for line in (res.stdout or "").splitlines() if line.strip()
     }
 
 
@@ -7748,8 +7792,7 @@ def _wake_info_uncached() -> dict:
         return {"status": "not_supported", "reason": "not_windows"}
 
     res = _run_hidden(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-         _WAKE_PS_SCRIPT],
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", _WAKE_PS_SCRIPT],
         timeout=30,
     )
 
@@ -7768,23 +7811,17 @@ def _wake_info_uncached() -> dict:
     adapters = as_list(data.get("adapters"))
     ips = as_list(data.get("ips"))
     magic = {
-        str(m.get("Name")): str(m.get("Value"))
-        for m in as_list(data.get("magic"))
+        str(m.get("Name")): str(m.get("Value")) for m in as_list(data.get("magic"))
     }
 
     local_ip = get_local_ip()
-    ip_entry = next(
-        (e for e in ips if str(e.get("IPAddress")) == local_ip), None
-    )
+    ip_entry = next((e for e in ips if str(e.get("IPAddress")) == local_ip), None)
 
     adapter = None
 
     if ip_entry is not None:
         adapter = next(
-            (
-                a for a in adapters
-                if a.get("ifIndex") == ip_entry.get("InterfaceIndex")
-            ),
+            (a for a in adapters if a.get("ifIndex") == ip_entry.get("InterfaceIndex")),
             None,
         )
 
@@ -8104,10 +8141,25 @@ async def _serve_all(servers) -> None:
         for server, label in servers
     }
 
-    while pending:
-        done, _ = await asyncio.wait(
-            list(pending), return_when=asyncio.FIRST_COMPLETED
+    # R-15: laptop-side relay client — lets the phone reach this
+    # laptop over the J-Cloud relay when there is no tunnel URL.
+    # Its task intentionally lives outside `pending`: server exits
+    # must stay driven by the uvicorn servers only.
+    try:
+        from relay_client import start_relay_client
+
+        start_relay_client(
+            backend_url=ONLINE_BACKEND_URL,
+            get_access_token=lambda: _online_user_token,
+            refresh_access_token=refresh_online_access_token,
+            get_device_id=get_or_create_device_id,
+            local_port=8000,
         )
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Relay client failed to start: %s", exc)
+
+    while pending:
+        done, _ = await asyncio.wait(list(pending), return_when=asyncio.FIRST_COMPLETED)
 
         stop_all = False
 

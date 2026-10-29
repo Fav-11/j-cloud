@@ -5938,11 +5938,104 @@ def create_relay_session(
         expires_at.isoformat(),
     )
 
-    return {
+    response = {
         "relay_session_id": str(session_id),
         "role": body.role,
         "expires_at": expires_at.isoformat(),
     }
+
+    # Tell the caller where the relay listens, so neither client
+    # hardcodes the relay's address.
+    relay_host = (os.getenv("RELAY_PUBLIC_HOST") or "").strip()
+    relay_port = (os.getenv("RELAY_PUBLIC_PORT") or "").strip()
+
+    if relay_host and relay_port:
+        response["relay_host"] = relay_host
+        response["relay_port"] = int(relay_port)
+
+    return response
+
+
+# ---------------------------------------------------------
+# Client-facing: pending sessions waiting for a laptop
+# ---------------------------------------------------------
+
+
+@app.get("/api/v1/relay/sessions/pending")
+def list_pending_relay_sessions(
+    device_id: str = "",
+    user: dict = Depends(get_current_user),
+):
+    """
+    Relay sessions this laptop can still join.
+
+    The PHONE creates the session, so the laptop needs a way to
+    discover it: it polls this endpoint with its own device_id.
+    Scoped by user_id AND laptop_device_id, so one account's laptop
+    can never see another account's (or another laptop's) sessions.
+    """
+
+    user_id = user["user_id"]
+
+    device_id = (device_id or "").strip()
+
+    if not device_id:
+        raise HTTPException(status_code=400, detail="device_id is required.")
+
+    now = datetime.datetime.utcnow()
+
+    with get_db() as conn:
+
+        try:
+
+            with conn.cursor() as cursor:
+
+                cursor.execute(
+                    """
+                    SELECT id, expires_at
+                    FROM relay_sessions
+                    WHERE user_id = %s
+                      AND laptop_device_id = %s
+                      AND status = 'pending'
+                      AND revoked_at IS NULL
+                      AND expires_at > %s
+                    ORDER BY expires_at
+                    """,
+                    (user_id, device_id, now),
+                )
+
+                rows = cursor.fetchall()
+
+        except HTTPException:
+            raise
+
+        except Exception:
+            logger.exception(
+                "RELAY PENDING LIST FAILED for user_id=%s", user_id
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Unable to list pending relay sessions.",
+            )
+
+    sessions = [
+        {
+            "relay_session_id": str(row["id"]),
+            "expires_at": row["expires_at"].isoformat(),
+        }
+        for row in rows
+    ]
+
+    response = {"sessions": sessions}
+
+    relay_host = (os.getenv("RELAY_PUBLIC_HOST") or "").strip()
+    relay_port = (os.getenv("RELAY_PUBLIC_PORT") or "").strip()
+
+    if relay_host and relay_port:
+        response["relay_host"] = relay_host
+        response["relay_port"] = int(relay_port)
+
+    return response
 
 
 # ---------------------------------------------------------
