@@ -2725,6 +2725,10 @@ class SetPasswordRequest(BaseModel):
     new_password: str
 
 
+class VerifyEmailRequest(BaseModel):
+    id_token: str
+
+
 def _google_error(status_code: int, code: str, message: str) -> HTTPException:
     return HTTPException(
         status_code=status_code,
@@ -3234,6 +3238,77 @@ def set_password(
     return {"ok": True}
 
 
+@app.post("/api/v1/auth/verify-email")
+def verify_email(
+    body: VerifyEmailRequest,
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    """
+    Mark the signed-in account's email as verified using a fresh Google
+    ID token.
+
+    The Google token proves control of an email only when its verified
+    email is the same email stored on this J-Cloud account. The token
+    itself is never persisted or logged, and the verification timestamp
+    is written only once.
+    """
+
+    _google_ip_gate(request)
+
+    claims = _verify_google_id_token(body.id_token)
+
+    # Freshness comes from Google's signed issue time compared with
+    # THIS server's clock - nothing the phone sends is trusted for it.
+    if int(time.time()) - claims["iat"] > GOOGLE_REAUTH_MAX_AGE_S:
+        raise _google_error(
+            401,
+            "google_reauth_required",
+            "Please sign in with Google again, then verify your email "
+            "within 5 minutes.",
+        )
+
+    if claims["email"] != str(user.get("email") or "").strip().lower():
+        raise _google_error(
+            403,
+            "google_email_mismatch",
+            "Choose the Google account that uses this J-Cloud email address.",
+        )
+
+    with get_db() as conn:
+
+        with conn.cursor() as cursor:
+
+            cursor.execute(
+                """
+                UPDATE users
+                SET email_verified_at = COALESCE(
+                    email_verified_at,
+                    CURRENT_TIMESTAMP
+                )
+                WHERE id = %s AND LOWER(email) = LOWER(%s)
+                RETURNING email_verified_at
+                """,
+                (user["user_id"], claims["email"]),
+            )
+
+            row = cursor.fetchone()
+
+            if row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Token has expired or is invalid",
+                )
+
+        conn.commit()
+
+    return {
+        "ok": True,
+        "email_verified": True,
+        "email_verified_at": row["email_verified_at"],
+    }
+
+
 @app.get("/api/v1/auth/methods")
 def auth_methods(
     user: dict = Depends(get_current_user),
@@ -3705,11 +3780,36 @@ def get_user_profile(
 
     subscription = get_subscription_status(user["user_id"])
 
+    with get_db() as conn:
+
+        with conn.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT email_verified_at
+                FROM users
+                WHERE id = %s
+                """,
+                (user["user_id"],),
+            )
+
+            row = cursor.fetchone()
+
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has expired or is invalid",
+        )
+
+    email_verified_at = row["email_verified_at"]
+
     return {
         "user": {
             "id": user["user_id"],
             "email": user["email"],
             "username": user["username"],
+            "email_verified": email_verified_at is not None,
+            "email_verified_at": email_verified_at,
         },
         "subscription": subscription,
     }
