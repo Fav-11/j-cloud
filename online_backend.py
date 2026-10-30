@@ -94,6 +94,10 @@ BASIC_DOWNLOAD_LIMIT = 10
 
 BASIC_LAPTOP_LIMIT = 1
 
+# Seven-day full-access trial for accounts created after rollout.
+# Written once at account creation; never reset by login or reinstall.
+TRIAL_DURATION_DAYS = 7
+
 # Fixed advisory-lock key guarding schema initialization.
 INIT_DB_LOCK_KEY = 8123471
 
@@ -1710,6 +1714,54 @@ def get_current_user(
 # =========================================================
 
 
+def _trial_is_active(trial_started_at, trial_expires_at, now=None) -> bool:
+    """
+    True when a trial window exists and has not expired.
+
+    Pure: no database access and no writes. Every decision uses this
+    helper, so the trial cannot be extended by a client clock - the
+    timestamps are always the ones stored by the backend.
+    """
+
+    if not trial_started_at or not trial_expires_at:
+        return False
+
+    if isinstance(trial_expires_at, str):
+        trial_expires_at = datetime.datetime.fromisoformat(trial_expires_at)
+
+    now = now or datetime.datetime.utcnow()
+
+    return now < trial_expires_at
+
+
+def _trial_days_remaining(trial_expires_at) -> int:
+    """Whole days left in the trial, rounded up, never negative."""
+
+    if isinstance(trial_expires_at, str):
+        trial_expires_at = datetime.datetime.fromisoformat(trial_expires_at)
+
+    seconds = (
+        trial_expires_at - datetime.datetime.utcnow()
+    ).total_seconds()
+
+    if seconds <= 0:
+        return 0
+
+    return int(math.ceil(seconds / 86400))
+
+
+def _iso_or_none(value):
+    """Serialize a timestamp for JSON, leaving strings untouched."""
+
+    if value is None:
+        return None
+
+    if isinstance(value, str):
+        return value
+
+    return value.isoformat()
+
+
 def _plan_from_row(row) -> dict:
     """
     Derive the effective plan from an already-read subscription row.
@@ -1722,10 +1774,12 @@ def _plan_from_row(row) -> dict:
 
     Mirrors the resolution order in get_subscription_status:
 
-        Premium -> Basic -> Locked
+        paid Premium -> active trial -> Basic -> Locked
 
     including the lazy Premium-expiry downgrade, but reports that
-    downgrade to the caller instead of writing it.
+    downgrade to the caller instead of writing it. A trial is
+    reported as the Premium access tier with is_trial=True; it is
+    never written into the paid columns.
     """
 
     if not row:
@@ -1733,11 +1787,19 @@ def _plan_from_row(row) -> dict:
             "plan": "Locked",
             "status": "inactive",
             "premium_expired": False,
+            "is_trial": False,
+            "trial_started_at": None,
+            "trial_expires_at": None,
+            "trial_days_remaining": None,
         }
 
     premium_active = row["premium_active"] == 1
 
     basic_owned = row["basic_owned"] == 1
+
+    trial_started_at = row["trial_started_at"]
+
+    trial_expires_at = row["trial_expires_at"]
 
     premium_expired = False
 
@@ -1761,6 +1823,24 @@ def _plan_from_row(row) -> dict:
             "plan": "Premium",
             "status": "active",
             "premium_expired": False,
+            "is_trial": False,
+            "trial_started_at": None,
+            "trial_expires_at": None,
+            "trial_days_remaining": None,
+        }
+
+    # An active trial grants Premium-equivalent access, but it is
+    # never reported as a paid Premium term: is_trial stays True and
+    # no payment column is written.
+    if _trial_is_active(trial_started_at, trial_expires_at):
+        return {
+            "plan": "Premium",
+            "status": "active",
+            "premium_expired": premium_expired,
+            "is_trial": True,
+            "trial_started_at": trial_started_at,
+            "trial_expires_at": trial_expires_at,
+            "trial_days_remaining": _trial_days_remaining(trial_expires_at),
         }
 
     if basic_owned:
@@ -1768,12 +1848,20 @@ def _plan_from_row(row) -> dict:
             "plan": "Basic",
             "status": "active",
             "premium_expired": premium_expired,
+            "is_trial": False,
+            "trial_started_at": None,
+            "trial_expires_at": None,
+            "trial_days_remaining": None,
         }
 
     return {
         "plan": "Locked",
         "status": "inactive",
         "premium_expired": premium_expired,
+        "is_trial": False,
+        "trial_started_at": None,
+        "trial_expires_at": None,
+        "trial_days_remaining": None,
     }
 
 
@@ -1807,13 +1895,73 @@ def _apply_premium_expiry(cursor, user_id: int, plan_result: dict) -> None:
     )
 
 
+def _insert_subscription_with_trial(cursor, user_id: int) -> None:
+    """
+    Create the one subscription row for a brand-new account.
+
+    The trial window is written once, inside the account-creation
+    transaction. Nothing else ever sets these columns: login,
+    reinstall or re-pairing cannot restart the trial, and rows that
+    existed before the migration stay NULL and never acquire one.
+
+    No payment field is written. premium_active remains 0 and no
+    Paystack reference exists, so a trial can never be mistaken for
+    a paid Premium term.
+    """
+
+    cursor.execute(
+        """
+        INSERT INTO subscriptions (
+            user_id,
+            plan_name,
+            status,
+            trial_started_at,
+            trial_expires_at
+        )
+        VALUES (
+            %s,
+            'Locked',
+            'inactive',
+            CURRENT_TIMESTAMP,
+            CURRENT_TIMESTAMP + make_interval(days => %s)
+        )
+        """,
+        (user_id, TRIAL_DURATION_DAYS),
+    )
+
+
+def _subscription_status_payload(plan_result) -> dict:
+    """Serialize the resolver result for /api/v1/subscriptions/status."""
+
+    if not plan_result:
+        return {
+            "plan": "Locked",
+            "status": "inactive",
+            "is_trial": False,
+            "trial_started_at": None,
+            "trial_expires_at": None,
+            "trial_days_remaining": None,
+        }
+
+    return {
+        "plan": plan_result["plan"],
+        "status": plan_result["status"],
+        "is_trial": plan_result.get("is_trial", False),
+        "trial_started_at": _iso_or_none(plan_result.get("trial_started_at")),
+        "trial_expires_at": _iso_or_none(plan_result.get("trial_expires_at")),
+        "trial_days_remaining": plan_result.get("trial_days_remaining"),
+    }
+
+
 def get_subscription_status(user_id: int):
     """
     Determine the user's current subscription.
 
     Priority:
 
-        Premium
+        paid Premium
+        ↓
+        active trial (Premium access, is_trial=True)
         ↓
         Basic
         ↓
@@ -1821,6 +1969,9 @@ def get_subscription_status(user_id: int):
 
     If Premium expires and Basic was previously purchased,
     the account automatically falls back to Basic.
+
+    Trial expiry is evaluated here on every read from the stored
+    server-side timestamps, never from a client clock.
     """
 
     with get_db() as conn:
@@ -1833,7 +1984,9 @@ def get_subscription_status(user_id: int):
                     status,
                     basic_owned,
                     premium_active,
-                    premium_expires_at
+                    premium_expires_at,
+                    trial_started_at,
+                    trial_expires_at
                 FROM subscriptions
                 WHERE user_id = %s
                 """,
@@ -1843,85 +1996,21 @@ def get_subscription_status(user_id: int):
             subscription = cursor.fetchone()
 
             if not subscription:
-                return {
-                    "plan": "Locked",
-                    "status": "inactive",
-                }
+                return _subscription_status_payload(None)
 
-            premium_active = subscription["premium_active"] == 1
+            plan_result = _plan_from_row(subscription)
 
-            basic_owned = subscription["basic_owned"] == 1
+            # Persist the lazy Premium downgrade on this connection,
+            # exactly as before. Trial expiry needs no write: it is
+            # derived from trial_expires_at on every read, so an
+            # expired trial immediately resolves to Basic or Locked.
+            if plan_result["premium_expired"]:
 
-            # -------------------------------------------------
-            # Check Premium expiry
-            # -------------------------------------------------
+                _apply_premium_expiry(cursor, user_id, plan_result)
 
-            if premium_active:
+                conn.commit()
 
-                expires_at = subscription["premium_expires_at"]
-
-                if expires_at:
-
-                    if isinstance(
-                        expires_at,
-                        str,
-                    ):
-                        expiry = datetime.datetime.fromisoformat(expires_at)
-                    else:
-                        expiry = expires_at
-
-                    now = datetime.datetime.utcnow()
-
-                    if now >= expiry:
-
-                        premium_active = False
-
-                        new_plan = "Basic" if basic_owned else "Locked"
-
-                        new_status = "active" if basic_owned else "inactive"
-
-                        cursor.execute(
-                            """
-                            UPDATE subscriptions
-                            SET
-                                premium_active = 0,
-                                plan_name = %s,
-                                status = %s,
-                                updated_at =
-                                    CURRENT_TIMESTAMP
-                            WHERE user_id = %s
-                            """,
-                            (
-                                new_plan,
-                                new_status,
-                                user_id,
-                            ),
-                        )
-
-                        conn.commit()
-
-            # -------------------------------------------------
-            # Determine current plan
-            # -------------------------------------------------
-
-            if premium_active:
-
-                return {
-                    "plan": "Premium",
-                    "status": "active",
-                }
-
-            if basic_owned:
-
-                return {
-                    "plan": "Basic",
-                    "status": "active",
-                }
-
-            return {
-                "plan": "Locked",
-                "status": "inactive",
-            }
+    return _subscription_status_payload(plan_result)
 
 
 # =========================================================
@@ -2085,6 +2174,8 @@ def usage_status(
                     basic_owned,
                     premium_active,
                     premium_expires_at,
+                    trial_started_at,
+                    trial_expires_at,
                     upload_count,
                     download_count,
                     usage_date
@@ -2240,6 +2331,8 @@ def consume_usage(
                         basic_owned,
                         premium_active,
                         premium_expires_at,
+                        trial_started_at,
+                        trial_expires_at,
                         upload_count,
                         download_count,
                         usage_date
@@ -2480,17 +2573,7 @@ def register_user(
             # Create Locked subscription
             # -------------------------------------------------
 
-            cursor.execute(
-                """
-                INSERT INTO subscriptions (
-                    user_id,
-                    plan_name,
-                    status
-                )
-                VALUES (%s, 'Locked', 'inactive')
-                """,
-                (user_id,),
-            )
+            _insert_subscription_with_trial(cursor, user_id)
 
         conn.commit()
 
@@ -2981,17 +3064,7 @@ def google_sign_in(
 
                         user = cursor.fetchone()
 
-                        cursor.execute(
-                            """
-                            INSERT INTO subscriptions (
-                                user_id,
-                                plan_name,
-                                status
-                            )
-                            VALUES (%s, 'Locked', 'inactive')
-                            """,
-                            (user["id"],),
-                        )
+                        _insert_subscription_with_trial(cursor, user["id"])
 
                         cursor.execute(
                             """
@@ -4070,7 +4143,9 @@ def register_device(
                         status,
                         basic_owned,
                         premium_active,
-                        premium_expires_at
+                        premium_expires_at,
+                        trial_started_at,
+                        trial_expires_at
                     FROM subscriptions
                     WHERE user_id = %s
                     """,
@@ -4519,7 +4594,9 @@ def reactivate_device(
                         status,
                         basic_owned,
                         premium_active,
-                        premium_expires_at
+                        premium_expires_at,
+                        trial_started_at,
+                        trial_expires_at
                     FROM subscriptions
                     WHERE user_id = %s
                     """,
@@ -5855,17 +5932,25 @@ def _relay_pseudo_device_id(device_id: str) -> str:
 
 def _relay_user_is_premium(cursor, user_id) -> bool:
     """
-    Lazy-expiry-aware Premium check on the CALLER'S cursor/transaction.
+    Lazy-expiry-aware Premium-EQUIVALENT check on the CALLER'S cursor.
 
-    Matches _plan_from_row's resolution: premium_active = 1 AND
-    (no expiry OR expiry in the future). plan_name is deliberately
-    NOT trusted - premium expiry is applied lazily elsewhere, so
-    these columns are the source of truth (1c design note).
+    True for either:
+
+      * paid Premium: premium_active = 1 AND (no expiry OR future), or
+      * an active seven-day trial.
+
+    plan_name is deliberately NOT trusted - paid expiry is applied
+    lazily elsewhere, and a trial is never written into the paid
+    columns. These columns are the source of truth (1c design note).
     """
 
     cursor.execute(
         """
-        SELECT premium_active, premium_expires_at
+        SELECT
+            premium_active,
+            premium_expires_at,
+            trial_started_at,
+            trial_expires_at
         FROM subscriptions
         WHERE user_id = %s
         """,
@@ -5874,18 +5959,26 @@ def _relay_user_is_premium(cursor, user_id) -> bool:
 
     row = cursor.fetchone()
 
-    if not row or row["premium_active"] != 1:
+    if not row:
         return False
 
-    expires_at = row["premium_expires_at"]
+    if row["premium_active"] == 1:
 
-    if not expires_at:
-        return True
+        expires_at = row["premium_expires_at"]
 
-    if isinstance(expires_at, str):
-        expires_at = datetime.datetime.fromisoformat(expires_at)
+        if not expires_at:
+            return True
 
-    return datetime.datetime.utcnow() < expires_at
+        if isinstance(expires_at, str):
+            expires_at = datetime.datetime.fromisoformat(expires_at)
+
+        if datetime.datetime.utcnow() < expires_at:
+            return True
+
+    return _trial_is_active(
+        row["trial_started_at"],
+        row["trial_expires_at"],
+    )
 
 
 def _relay_devices_for_user(cursor, user_id, device_ids) -> dict:
@@ -6529,10 +6622,10 @@ def relay_revocation_list(request: Request):
 # Service endpoint: session-entitlement (1c)
 #
 # Reports live relay sessions whose owner no longer satisfies
-# Premium eligibility. Premium expiry is LAZY in this codebase
-# (downgraded only when someone reads the subscription), so the
-# check is computed from the columns - premium_active = 0 OR
-# premium_expires_at <= now - never from plan_name.
+# Premium-EQUIVALENT eligibility (paid Premium or an active trial).
+# Paid expiry is LAZY in this codebase (downgraded only when someone
+# reads the subscription), so the check is computed from the columns -
+# premium_active/expiry plus the trial window - never from plan_name.
 # ---------------------------------------------------------
 
 
@@ -6560,10 +6653,17 @@ def relay_session_entitlement(request: Request):
                       AND rs.created_at > %s
                       AND rs.status IN ('pending', 'established')
                       AND NOT (
-                            COALESCE(s.premium_active, 0) = 1
-                            AND (
-                                s.premium_expires_at IS NULL
-                                OR s.premium_expires_at > CURRENT_TIMESTAMP
+                            (
+                                COALESCE(s.premium_active, 0) = 1
+                                AND (
+                                    s.premium_expires_at IS NULL
+                                    OR s.premium_expires_at > CURRENT_TIMESTAMP
+                                )
+                            )
+                            OR (
+                                s.trial_started_at IS NOT NULL
+                                AND s.trial_expires_at IS NOT NULL
+                                AND s.trial_expires_at > CURRENT_TIMESTAMP
                             )
                       )
                     """,
