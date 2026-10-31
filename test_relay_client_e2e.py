@@ -31,12 +31,22 @@ RELAY_R5 = pathlib.Path(__file__).resolve().parent.parent / "relay_r5"
 sys.path.insert(0, str(RELAY_R5))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from relay_client import RelayClient  # noqa: E402
+from relay_client import RelayClient, e2e_decrypt, e2e_encrypt  # noqa: E402
 
 # The relay is started as a subprocess (its main()) like phase3 does.
 
 _LAPTOP_DEVICE_ID = "laptop-e2e-1"
 _PHONE_DEVICE_ID = "phone-e2e-1"
+
+# Test stand-in for the backend's derived session key (relay fix #1):
+# both the laptop client and the fake phone mint against this mock, so
+# they share the key the way production tokens are minted.
+import base64  # noqa: E402
+
+
+class _E2ESessionKey:
+    b64 = base64.b64encode(bytes(range(32))).decode("ascii")
+    raw = base64.b64decode(b64)
 
 _STATE_LOCK = threading.Lock()
 _STATE = {
@@ -111,14 +121,25 @@ def _run_backend(port: int) -> None:
             body = json.loads(raw)
             token = "t" + uuid.uuid4().hex
             token = token + "a" * (43 - len(token))
+            relay_session = self.path.split("/")[5]
             with _STATE_LOCK:
                 _STATE["tokens"][token] = {
-                    "session": self.path.split("/")[5],
+                    "session": relay_session,
                     "role": body["role"],
                     "device": body["device_id"],
                     "used": False,
                 }
-            self._serve(200, {"relay_token": token, "expires_in": 120})
+            self._serve(
+                200,
+                {
+                    "relay_token": token,
+                    "expires_in": 120,
+                    # Same deterministic derivation the real backend
+                    # performs (relay fix #1): scalar-free stand-in so
+                    # both roles get the identical traffic key.
+                    "session_key": _E2ESessionKey.b64,
+                },
+            )
 
         def _serve_validate(self, raw):
             in_body = json.loads(raw)
@@ -262,6 +283,7 @@ async def fake_phone(relay_port: int, backend_port: int) -> dict:
         {"role": "phone", "device_id": _PHONE_DEVICE_ID},
     )
     relay_token = minted["relay_token"]
+    e2e_key = _E2ESessionKey.raw
 
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
@@ -288,11 +310,15 @@ async def fake_phone(relay_port: int, backend_port: int) -> dict:
     )
 
     writer.write(
-        _jcr_frame(0x02, _mux(0x00, 1, request) + _mux(0x01, 1, b""))
+        _jcr_frame(
+            0x02,
+            _mux(0x00, 1, e2e_encrypt(e2e_key, request))
+            + _mux(0x01, 1, b""),
+        )
     )
     await writer.drain()
 
-    results["get"] = await _collect_stream(reader, 1)
+    results["get"] = await _collect_stream(reader, 1, e2e_key)
 
     # ---- POST with a body over a second stream ------------------------
     post_request = (
@@ -305,10 +331,12 @@ async def fake_phone(relay_port: int, backend_port: int) -> dict:
         b"hello"
     )
 
-    writer.write(_jcr_frame(0x02, _mux(0x00, 2, post_request)))
+    writer.write(
+        _jcr_frame(0x02, _mux(0x00, 2, e2e_encrypt(e2e_key, post_request)))
+    )
     await writer.drain()
 
-    results["post"] = await _collect_stream(reader, 2)
+    results["post"] = await _collect_stream(reader, 2, e2e_key)
 
     writer.close()
     try:
@@ -319,7 +347,7 @@ async def fake_phone(relay_port: int, backend_port: int) -> dict:
     return results
 
 
-async def _collect_stream(reader, stream_id: int) -> bytes:
+async def _collect_stream(reader, stream_id: int, e2e_key: bytes) -> bytes:
     buf = b""
     loop = asyncio.get_event_loop()
 
@@ -360,7 +388,8 @@ async def _collect_stream(reader, stream_id: int) -> bytes:
                 continue
 
             if etype == 0x00:
-                buf += data
+                # Laptop DATA payloads are E2E-encrypted (relay fix #1).
+                buf += e2e_decrypt(e2e_key, data)
             elif etype == 0x01:
                 return buf
             elif etype == 0x02:

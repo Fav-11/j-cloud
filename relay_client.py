@@ -32,14 +32,18 @@ No secrets are logged. Tokens live only in memory.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
+import secrets
 import ssl
 import struct
 import time
 
 import requests
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 logger = logging.getLogger("relay_client")
 
@@ -64,6 +68,54 @@ _MSG_REJECT = 0x05
 _JCR_HEADER = struct.Struct(">4sBBHI")
 _MAX_TRANSPORT_PAYLOAD = 65535                # spec §9.4 MSG_TRANSPORT max
 
+# E2E tunnel encryption (relay security fix #1).
+#
+# The relay terminates TLS on both legs, so MSG_TRANSPORT payloads are
+# otherwise readable (and writable) by the relay operator. The phone
+# and the laptop instead share a per-session traffic key from the
+# online backend (see online_backend._derive_relay_session_key) and
+# every mux DATA payload is AES-256-GCM encrypted between them:
+#
+#     u8  version   _E2E_VERSION (currently 1)
+#     12B nonce     random per message (secrets module)
+#     ct+tag        AES-256-GCM ciphertext, 16-byte tag appended
+#
+# HALF_CLOSE / ABORT carry no payload and are sent unencrypted. A
+# payload that fails to decrypt (wrong version, truncated, tampered,
+# key mismatch) aborts only that stream, never the whole session.
+_E2E_VERSION = 0x01
+_E2E_NONCE_BYTES = 12
+_E2E_TAG_BYTES = 16
+_E2E_HEADER_BYTES = 1 + _E2E_NONCE_BYTES  # version + nonce
+_E2E_OVERHEAD = _E2E_HEADER_BYTES + _E2E_TAG_BYTES
+
+
+def e2e_encrypt(session_key: bytes, plaintext: bytes) -> bytes:
+    """Encrypt one mux DATA payload. Shared wire format with the app."""
+
+    nonce = secrets.token_bytes(_E2E_NONCE_BYTES)
+    # AESGCM.encrypt appends the 16-byte tag to the ciphertext.
+    ciphertext = AESGCM(session_key).encrypt(nonce, plaintext, None)
+
+    return (
+        bytes([_E2E_VERSION]) + nonce + ciphertext
+    )
+
+
+def e2e_decrypt(session_key: bytes, payload: bytes) -> bytes:
+    """Decrypt one mux DATA payload. Raises on any integrity failure."""
+
+    if len(payload) < _E2E_OVERHEAD:
+        raise InvalidTag()  # too short to be a valid ciphertext
+
+    if payload[0] != _E2E_VERSION:
+        raise InvalidTag()  # unknown format version: fail closed
+
+    nonce = payload[1:_E2E_HEADER_BYTES]
+
+    return AESGCM(session_key).decrypt(nonce, payload[_E2E_HEADER_BYTES:], None)
+
+
 # Custom User-Agent: default Python client signatures are blocked by
 # Cloudflare in front of the online backend (error 1010, see relay fix).
 _HTTP_UA = "jcloud-laptop-relay/1.0"
@@ -84,6 +136,7 @@ class RelayClient:
         relay_port: int = 0,
         tls_insecure: bool = False,
         max_concurrent_sessions: int = 2,
+        e2e_enabled: bool = True,
     ) -> None:
         self._backend_url = backend_url.rstrip("/")
         self._get_access_token = get_access_token
@@ -95,6 +148,11 @@ class RelayClient:
         self._relay_port = relay_port
         self._tls_insecure = tls_insecure
         self._max_concurrent = max_concurrent_sessions
+        # E2E encrypt can be turned off only for targeted debugging; the
+        # default is ON so a misconfigured deployment fails closed.
+        self._e2e_enabled = e2e_enabled or os.getenv(
+            "RELAY_E2E_DISABLED", "0"
+        ) != "1"
 
         self._active_tasks: set[asyncio.Task] = set()
         # session_id -> monotonic time of last join attempt: a session
@@ -174,7 +232,9 @@ class RelayClient:
 
         return response
 
-    def _mint_token(self, session_id: str) -> str:
+    def _mint_token(self, session_id: str) -> tuple[str, bytes]:
+        """Mint the laptop token; also fetch the E2E traffic key."""
+
         response = self._backend_request(
             "POST",
             f"/api/v1/relay/sessions/{session_id}/token",
@@ -189,12 +249,30 @@ class RelayClient:
                 f"Relay token mint failed ({response.status_code})"
             )
 
-        relay_token = response.json().get("relay_token")
+        data = response.json()
+        relay_token = data.get("relay_token")
 
         if not relay_token:
             raise RuntimeError("Relay token mint returned no token.")
 
-        return relay_token
+        session_key_b64 = data.get("session_key")
+
+        if not session_key_b64:
+            # Fail closed: without the traffic key the tunnel would be
+            # plaintext, which is what fix #1 removes.
+            raise RuntimeError(
+                "Relay token mint returned no E2E session key"
+            )
+
+        try:
+            session_key = base64.b64decode(session_key_b64, validate=True)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError("Bad E2E session key from backend") from exc
+
+        if len(session_key) != 32:
+            raise RuntimeError("E2E session key has the wrong length")
+
+        return relay_token, session_key
 
     # ------------------------ poll loop ----------------------------
 
@@ -263,7 +341,7 @@ class RelayClient:
     async def _join_session(self, session_id: str) -> None:
         loop = asyncio.get_event_loop()
 
-        relay_token = await loop.run_in_executor(
+        relay_token, session_key = await loop.run_in_executor(
             None, lambda: self._mint_token(session_id)
         )
 
@@ -278,7 +356,7 @@ class RelayClient:
             writer.write(self._jcr_frame(_MSG_AUTH, auth_payload))
             await writer.drain()
 
-            await self._bridge_session(reader, writer)
+            await self._bridge_session(reader, writer, session_key)
         finally:
             writer.close()
 
@@ -316,6 +394,7 @@ class RelayClient:
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
+        session_key: bytes,
     ) -> None:
         """Demux TRANSPORT payloads to local TCP conns; mux replies back."""
         local_conns: dict[int, tuple[asyncio.StreamReader, asyncio.StreamWriter]] = {}
@@ -348,6 +427,22 @@ class RelayClient:
             if conn is not None:
                 conn[1].close()
 
+        def encrypt_data(chunk: bytes) -> bytes:
+            """Wrap one DATA payload for the phone (no-op if disabled)."""
+
+            if not self._e2e_enabled:
+                return chunk
+
+            return e2e_encrypt(session_key, chunk)
+
+        def decrypt_data(payload: bytes) -> bytes:
+            """Unwrap one DATA payload from the phone (raises on tamper)."""
+
+            if not self._e2e_enabled:
+                return payload
+
+            return e2e_decrypt(session_key, payload)
+
         async def pump_local_to_phone(stream_id: int, sock_reader, sock_writer):
             try:
                 while True:
@@ -360,8 +455,13 @@ class RelayClient:
                         )
                         return
 
+                    encrypted = encrypt_data(chunk)
+
                     await send_envelopes(
-                        _MUX_HEADER.pack(MUX_DATA, stream_id, len(chunk)) + chunk
+                        _MUX_HEADER.pack(
+                            MUX_DATA, stream_id, len(encrypted)
+                        )
+                        + encrypted
                     )
             except (ConnectionError, OSError):
                 try:
@@ -412,6 +512,22 @@ class RelayClient:
                 mux_buf = mux_buf[7 + elen:]
 
                 if etype == MUX_DATA:
+                    # Unwrap the phone's E2E payload first: everything
+                    # below (marker injection, local conn) sees only
+                    # plaintext. A bad payload aborts just this stream.
+                    try:
+                        decrypted = decrypt_data(data)
+                    except Exception:  # noqa: BLE001  (incl. InvalidTag)
+                        logger.warning(
+                            "Relay stream %d: E2E decrypt failed; aborting "
+                            "stream", stream_id
+                        )
+                        close_stream(stream_id)
+                        await send_envelopes(
+                            _MUX_HEADER.pack(MUX_ABORT, stream_id, 0)
+                        )
+                        continue
+
                     conn = local_conns.get(stream_id)
 
                     if conn is None:
@@ -432,15 +548,19 @@ class RelayClient:
 
                         # Tag the bridged request as remote access
                         # (same classification as cloudflared traffic).
-                        if data[:1] and b"\r\n" in data[4:4096]:
-                            head, rest = data.split(b"\r\n", 1)
-                            data = (
+                        # Unconditional per stream (relay fix #3): a long
+                        # request line must still get the marker, otherwise
+                        # the loopback API misclassifies it as local and
+                        # bypasses Premium/export gates.
+                        if decrypted[:1]:
+                            head, rest = decrypted.split(b"\r\n", 1)
+                            decrypted = (
                                 head
                                 + b"\r\nX-JCloud-Relay: 1\r\n"
                                 + rest
                             )
 
-                    conn[1].write(data)
+                    conn[1].write(decrypted)
 
                 elif etype == MUX_HALF_CLOSE:
                     conn = local_conns.get(stream_id)
@@ -478,6 +598,7 @@ def start_relay_client(
         relay_host=os.getenv("RELAY_PUBLIC_HOST", ""),
         relay_port=int(os.getenv("RELAY_PUBLIC_PORT", "0") or 0),
         tls_insecure=os.getenv("RELAY_TLS_INSECURE", "0") == "1",
+        e2e_enabled=os.getenv("RELAY_E2E_DISABLED", "0") != "1",
     )
 
     return asyncio.ensure_future(client.run())

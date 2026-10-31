@@ -1,6 +1,7 @@
 # online_backend.py
 
 import asyncio
+import base64
 import datetime
 import hashlib
 import hmac
@@ -6232,6 +6233,41 @@ def list_pending_relay_sessions(
 
 
 # ---------------------------------------------------------
+# E2E tunnel traffic key (relay security fix #1).
+#
+# The relay terminates TLS on both legs, so without a shared secret
+# between the phone and the laptop the relay operator could read the
+# tunneled HTTP traffic (including the laptop session token). The
+# phone and the laptop now encrypt every mux DATA payload between
+# themselves with AES-256-GCM under this key.
+#
+# The key is DERIVED, never stored: HKDF-SHA256 over the backend's
+# JWT secret with the relay session id as salt. Both roles receive
+# the same 32-byte key in the token-mint response, so the relay only
+# ever sees ciphertext. No schema change, no migration.
+# ---------------------------------------------------------
+
+_RELAY_KEY_INFO = b"jcloud-relay-e2e-traffic-key-v1"
+
+
+def _derive_relay_session_key(relay_session_id: str) -> str:
+    """Deterministic 32-byte traffic key (base64) for one relay session."""
+
+    # HKDF extract: PRK = HMAC-SHA256(salt, IKM).
+    prk = hmac.new(
+        relay_session_id.encode("ascii"),
+        SECRET_KEY.encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+
+    # HKDF expand: a single 32-byte output block is enough here
+    # (SHA-256 covers up to 255 * 32 bytes; we only need one).
+    okm = hmac.new(prk, _RELAY_KEY_INFO + b"\x01", hashlib.sha256).digest()
+
+    return base64.b64encode(okm[:32]).decode("ascii")
+
+
+# ---------------------------------------------------------
 # Client-facing: exchange a session for a single-use token
 # ---------------------------------------------------------
 
@@ -6368,6 +6404,10 @@ def issue_relay_token(
     return {
         "relay_token": relay_token,
         "expires_in": RELAY_TOKEN_TTL_SECONDS,
+        # E2E tunnel traffic key for this session (relay fix #1). Same
+        # value for both roles: it is derived from the session id, not
+        # stored, and only authenticated session members receive it.
+        "session_key": _derive_relay_session_key(str(session_uuid)),
     }
 
 
