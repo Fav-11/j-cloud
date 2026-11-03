@@ -39,6 +39,7 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
+from starlette.middleware.base import BaseHTTPMiddleware
 from PIL import Image, ImageDraw
 from pydantic import BaseModel
 from sqlalchemy import (
@@ -654,6 +655,54 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+
+# =========================================================
+# Upload Size Limit Middleware
+# =========================================================
+#
+# F-2 Fix: Reject oversized uploads before the body is read.
+# FastAPI/Starlette may buffer the entire request body before the handler runs,
+# so we check Content-Length header here and reject with 413 if too large.
+# This prevents memory/disk exhaustion from LAN attackers.
+#
+
+
+class UploadSizeLimitMiddleware(BaseHTTPMiddleware):
+    """
+    Middleware that checks Content-Length for the upload endpoint
+    and rejects with 413 if the declared size exceeds MAX_UPLOAD_BYTES.
+    
+    This provides defense-in-depth alongside the handler's streaming check,
+    ensuring oversized uploads are rejected before any body is read.
+    """
+    
+    async def dispatch(self, request, call_next):
+        if request.url.path == "/api/v1/files/upload":
+            content_length = request.headers.get("content-length")
+            if content_length is not None:
+                try:
+                    length = int(content_length)
+                    if length > MAX_UPLOAD_BYTES:
+                        logger.warning(
+                            "Upload rejected: Content-Length %d exceeds limit %d",
+                            length, MAX_UPLOAD_BYTES
+                        )
+                        return JSONResponse(
+                            status_code=413,
+                            content={
+                                "detail": "File is too large. The maximum upload size is "
+                                f"{MAX_UPLOAD_BYTES // (1024 * 1024)} MB."
+                            },
+                        )
+                except ValueError:
+                    # Invalid Content-Length - let the handler decide
+                    pass
+        
+        return await call_next(request)
+
+
+app.add_middleware(UploadSizeLimitMiddleware)
 
 
 # =========================================================

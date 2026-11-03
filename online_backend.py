@@ -32,6 +32,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.middleware.base import BaseHTTPMiddleware
 from psycopg.rows import dict_row
 from pydantic import BaseModel, EmailStr
 
@@ -156,6 +157,16 @@ RATE_LIMIT_WINDOW_HOURS = 24
 IP_DECAY_MINUTES = 10
 IP_DISCARD_MINUTES = 60
 
+# =========================================================
+# Request Body Size Limit
+# =========================================================
+#
+# Prevent DoS via unbounded request bodies.
+# All JSON routes should have small bodies.
+# The Flutter client sends small payloads; large uploads go
+# through server.py (local laptop) which has its own limit.
+#
+MAX_BODY_BYTES = 1 * 1024 * 1024  # 1 MB
 
 # =========================================================
 # Trusted Proxy Configuration
@@ -221,6 +232,56 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+
+# =========================================================
+# Request Body Limit Middleware
+# =========================================================
+#
+# Reject requests with bodies larger than MAX_BODY_BYTES.
+# Prevents memory/DoS attacks from unbounded request bodies.
+#
+
+class BodySizeLimitMiddleware(BaseHTTPMiddleware):
+    """ASGI middleware that rejects oversized request bodies."""
+
+    async def dispatch(self, request, call_next):
+        # Check Content-Length header first (fast path)
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                length = int(content_length)
+                if length > MAX_BODY_BYTES:
+                    logger.warning(
+                        "Request body too large: %d bytes (limit: %d)",
+                        length,
+                        MAX_BODY_BYTES,
+                    )
+                    return JSONResponse(
+                        {"detail": "Request body too large"},
+                        status_code=413,
+                    )
+            except ValueError:
+                pass  # Invalid header, let the handler deal with it
+
+        # Read the body to check actual size (needed for chunked/transfer)
+        # The body is cached in request._body by Starlette
+        body = await request.body()
+        if len(body) > MAX_BODY_BYTES:
+            logger.warning(
+                "Request body too large: %d bytes (limit: %d)",
+                len(body),
+                MAX_BODY_BYTES,
+            )
+            return JSONResponse(
+                {"detail": "Request body too large"},
+                status_code=413,
+            )
+
+        return await call_next(request)
+
+
+app.add_middleware(BodySizeLimitMiddleware)
 
 
 # =========================================================
@@ -4087,6 +4148,51 @@ def logout_all(
 
 
 # =========================================================
+# Delete Account
+# =========================================================
+#
+# Permanently deletes the authenticated user's account and all
+# associated data (devices, sessions, subscriptions, payments).
+# This is a high-privilege operation that requires the user to
+# be authenticated. The CASCADE foreign keys take care of
+# cleaning up related rows.
+#
+
+@app.delete("/api/v1/account")
+def delete_account(
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+    email = user.get("email", "unknown")
+
+    logger.info(
+        "Account deletion requested for user_id=%s email=%s", user_id, email
+    )
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            # Delete the user - CASCADE handles all related rows
+            cursor.execute(
+                """
+                DELETE FROM users
+                WHERE id = %s
+                """,
+                (user_id,)
+            )
+            deleted_count = cursor.rowcount
+        conn.commit()
+
+    logger.info(
+        "Account deleted for user_id=%s email=%s", user_id, email
+    )
+
+    return {
+        "status": "success",
+        "message": "Account deleted successfully.",
+    }
+
+
+# =========================================================
 # Device Registration
 # =========================================================
 
@@ -6025,6 +6131,25 @@ def _relay_devices_for_user(cursor, user_id, device_ids) -> dict:
 # ---------------------------------------------------------
 
 
+def _normalize_fingerprint(raw: str) -> str:
+    """Normalize a SHA-256 certificate fingerprint to 64 lowercase hex.
+
+    Accepts colon-separated ("4a:3b:...") or bare hex; returns '' for
+    anything that is not exactly 32 bytes of hex, so a misconfigured
+    value can never be mistaken for a valid pin.
+    """
+
+    compact = (raw or "").strip().lower().replace(":", "")
+
+    if not compact or len(compact) != 64:
+        return ""
+
+    if not all(c in "0123456789abcdef" for c in compact):
+        return ""
+
+    return compact
+
+
 @app.post("/api/v1/relay/sessions")
 def create_relay_session(
     body: RelaySessionCreate,
@@ -6146,6 +6271,22 @@ def create_relay_session(
     if relay_host and relay_port:
         response["relay_host"] = relay_host
         response["relay_port"] = int(relay_port)
+
+    # F-1: the phone pins the relay's TLS certificate. The SHA-256 of
+    # the relay certificate's DER encoding is configured on the backend
+    # (RELAY_TLS_FINGERPRINT, ops-provided alongside the relay's cert
+    # file) and delivered here, over this authenticated HTTPS response,
+    # together with the relay address it belongs to. Clients refuse the
+    # relay when it is absent, so certificate rotation is: replace the
+    # relay cert, update this env, restart the backend — the next
+    # session creation picks up the new value. No client-side trust
+    # store to migrate.
+    relay_fingerprint = _normalize_fingerprint(
+        os.getenv("RELAY_TLS_FINGERPRINT") or ""
+    )
+
+    if relay_fingerprint:
+        response["relay_tls_fingerprint"] = relay_fingerprint
 
     return response
 

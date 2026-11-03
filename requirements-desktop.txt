@@ -1,0 +1,35 @@
+# J-Cloud laptop server runtime dependencies.
+#
+# This is the exact dependency set that gets frozen into JCloudServer.exe by
+# PyInstaller. It is deliberately narrower than requirements.txt, which also
+# covers the hosted online backend (online_backend.py) and its Alembic
+# migrations. Those backend-only packages (psycopg, psycopg-pool, alembic,
+# PyJWT, argon2-cffi, email-validator, fastapi-cli, fastapi-cloud-cli) are NOT
+# part of the laptop app and must not be added here.
+#
+# server.py also imports relay_client.py, which needs requests + cryptography.
+# cryptography is required by relay_client.py (AESGCM) and by server.py's LAN
+# HTTPS certificate handling (cryptography.x509).
+# python-multipart is required at runtime by the FastAPI upload route that
+# uses UploadFile / File(...).
+#
+# Build interpreter: CPython 3.14, 64-bit. This is the interpreter the laptop
+# server is developed and run against today (venv\Scripts\python.exe), so the
+# frozen build matches the runtime the app is actually tested on.
+#
+# Keep the version caps of packages listed in BOTH this file and
+# requirements.txt in step with each other.
+
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+pydantic>=2.7,<3.0
+python-multipart>=0.0.9,<0.1
+
+requests>=2.31,<3.0
+cryptography>=50.0,<52.0
+
+SQLAlchemy>=2.0,<3.0
+
+Pillow>=10.3,<13.0
+
+pystray>=0.19,<1.0

@@ -1,0 +1,30 @@
+J-Cloud Laptop Server - License Agreement
+==========================================
+
+Copyright (c) 2024 J-Cloud. All rights reserved.
+
+This software is provided "as is", without warranty of any kind, express or
+implied, including but not limited to the warranties of merchantability,
+fitness for a particular purpose and noninfringement. In no event shall the
+authors or copyright holders be liable for any claim, damages or other
+liability, whether in an action of contract, tort or otherwise, arising from,
+out of or in connection with the software or the use or other dealings in
+the software.
+
+Third-party components:
+- Python (PSF License)
+- PyInstaller (GPL with runtime exception)
+- FastAPI (MIT License)
+- Uvicorn (BSD License)
+- Pydantic (MIT License)
+- SQLAlchemy (MIT License)
+- Requests (Apache 2.0 License)
+- Cryptography (Apache 2.0 / BSD License)
+- Pillow (HPND License)
+- pystray (MIT License)
+- python-multipart (MIT License)
+- cloudflared (Apache 2.0 License)
+
+See individual component licenses for details.
+
+By installing this software, you agree to these terms.

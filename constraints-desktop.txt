@@ -1,0 +1,56 @@
+# Pinned versions for the J-Cloud Windows desktop build.
+#
+# Generated from the tested development environment (venv\Scripts\python.exe,
+# CPython 3.14.7, 64-bit) by walking the dependency closure of
+# requirements-desktop.txt.
+#
+# Why this file exists:
+# The version ranges in requirements-desktop.txt are policy, not a build input.
+# Measured during Phase A, a clean install of that manifest resolved to newer
+# releases than the ones the laptop server is actually run against:
+#     fastapi   0.141.1 -> 0.162.0
+#     SQLAlchemy 2.0.52 -> 2.1.6
+#     starlette  1.6.0  -> 1.10.0
+#     uvicorn   0.52.4  -> 0.54.0
+#     pydantic  2.13.5  -> 2.14.2
+# The packaged application must be built from the versions the app is tested
+# with. Otherwise packaging introduces the instability it is meant to remove.
+#
+# Install the desktop build environment with:
+#     pip install -r requirements-desktop.txt -c constraints-desktop.txt
+#
+# When deliberately upgrading a dependency, upgrade it in the tested
+# environment first, re-verify the app, then regenerate these pins and widen
+# the matching cap in requirements-desktop.txt.
+
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anyio==4.15.1
+certifi==2026.7.22
+cffi==2.1.1
+charset-normalizer==3.5.1
+click==8.5.0
+cryptography==50.0.2
+fastapi==0.141.1
+greenlet==3.5.5
+h11==0.16.0
+httptools==0.8.0
+idna==3.19
+pillow==12.3.0
+pycparser==3.0
+pydantic==2.13.5
+pydantic-core==2.46.5
+pystray==0.19.5
+python-dotenv==1.2.3
+python-multipart==0.0.32
+pyyaml==6.0.3
+requests==2.34.2
+six==1.17.0
+sqlalchemy==2.0.52
+starlette==1.6.0
+typing-extensions==4.16.0
+typing-inspection==0.4.4
+urllib3==2.7.0
+uvicorn==0.52.4
+watchfiles==1.2.0
+websockets==17.1
