@@ -17,8 +17,11 @@ import subprocess
 import sys
 import threading
 import uuid
+import winreg
 from datetime import datetime, timedelta
 from typing import List, Optional
+
+import psutil
 
 import pystray
 import requests
@@ -3003,6 +3006,24 @@ class CreateFolderRequest(BaseModel):
     folder_name: str
 
 
+class CopyRequest(BaseModel):
+
+    source_paths: List[str]
+
+    destination_directory: str
+
+    conflict_resolution: Optional[str] = "rename"  # rename, replace, skip
+
+
+class MoveRequest(BaseModel):
+
+    source_paths: List[str]
+
+    destination_directory: str
+
+    conflict_resolution: Optional[str] = "rename"  # rename, replace, skip
+
+
 # =========================================================
 # System & Setup Endpoints
 # =========================================================
@@ -3044,6 +3065,105 @@ def root(current_user: dict = Depends(require_auth)):
 def get_tunnel_url_endpoint(current_user: dict = Depends(require_auth)):
 
     return {"tunnel_url": get_tunnel_url()}
+
+
+@app.get("/api/v1/system/info")
+def get_system_info(current_user: dict = Depends(require_auth)):
+    """Get system information including CPU, RAM, disk, and Windows info."""
+    try:
+        # CPU info
+        cpu_percent = psutil.cpu_percent(interval=0.5)
+        cpu_count_logical = psutil.cpu_count(logical=True)
+        cpu_count_physical = psutil.cpu_count(logical=False)
+        
+        # Get CPU model name (Windows)
+        cpu_model = "Unknown"
+        try:
+            import platform
+            cpu_model = platform.processor() or "Unknown"
+        except:
+            pass
+
+        # RAM info
+        ram = psutil.virtual_memory()
+        ram_total = ram.total
+        ram_used = ram.used
+        ram_available = ram.available
+        ram_percent = ram.percent
+
+        # Disk info for all drives
+        disks = []
+        partitions = psutil.disk_partitions(all=False)
+        for partition in partitions:
+            try:
+                usage = psutil.disk_usage(partition.mountpoint)
+                disks.append({
+                    "device": partition.device,
+                    "mountpoint": partition.mountpoint,
+                    "fstype": partition.fstype,
+                    "total_bytes": usage.total,
+                    "used_bytes": usage.used,
+                    "free_bytes": usage.free,
+                    "usage_percent": round((usage.used / usage.total) * 100, 1) if usage.total > 0 else 0,
+                })
+            except (PermissionError, OSError):
+                # Skip drives that can't be accessed
+                continue
+
+        # Windows info
+        windows_version = "Unknown"
+        windows_build = "Unknown"
+        windows_edition = "Unknown"
+        computer_name = "Unknown"
+        
+        try:
+            import platform
+            windows_version = platform.version() or "Unknown"
+            windows_build = platform.release() or "Unknown"
+            # Get Windows edition
+            try:
+                import winreg
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as key:
+                    try:
+                        windows_edition = winreg.QueryValueEx(key, "ProductName")[0]
+                    except:
+                        pass
+            except:
+                pass
+            computer_name = platform.node() or "Unknown"
+        except:
+            pass
+
+        return {
+            "username": current_user.get("email", "Unknown"),
+            "laptop_name": computer_name,
+            "os": f"Windows {windows_version}",
+            "reactivation_required": False,
+            "device_id": current_user.get("device_id", ""),
+            "cpu": {
+                "model": cpu_model,
+                "usage_percent": cpu_percent,
+                "cores_physical": cpu_count_physical,
+                "cores_logical": cpu_count_logical,
+            },
+            "ram": {
+                "total_bytes": ram_total,
+                "used_bytes": ram_used,
+                "available_bytes": ram_available,
+                "usage_percent": ram_percent,
+            },
+            "disk": disks,
+            "windows": {
+                "version": windows_version,
+                "build": windows_build,
+                "edition": windows_edition,
+                "computer_name": computer_name,
+            },
+        }
+    except Exception as e:
+        if kDebugMode:
+            print(f"Error getting system info: {e}")
+        raise HTTPException(status_code=500, detail="Failed to get system info")
 
 
 @app.get("/api/v1/storage")
@@ -6365,6 +6485,274 @@ def create_folder(
 
 
 # =========================================================
+# Copy Files/Folders
+# =========================================================
+
+
+def _resolve_conflict(dest_path: str, resolution: str) -> str:
+    """Resolve filename conflicts based on the chosen strategy."""
+    if resolution == "replace":
+        return dest_path
+    
+    if resolution == "skip":
+        return None  # Caller should skip this file
+    
+    # Default: rename with (1), (2), etc.
+    base_name = os.path.basename(dest_path)
+    parent = os.path.dirname(dest_path)
+    name, ext = os.path.splitext(base_name)
+    counter = 1
+    
+    while True:
+        new_name = f"{name} ({counter}){ext}"
+        new_path = os.path.join(parent, new_name)
+        if not os.path.exists(new_path):
+            return new_path
+        counter += 1
+
+
+def _copy_item(src: str, dst: str, conflict_resolution: str) -> dict:
+    """Copy a single file or folder. Returns result dict."""
+    try:
+        # Handle conflicts
+        if os.path.exists(dst):
+            resolved = _resolve_conflict(dst, conflict_resolution)
+            if resolved is None:
+                return {"source": src, "status": "skipped", "message": "File exists, skipped"}
+            dst = resolved
+        
+        if os.path.isdir(src):
+            shutil.copytree(src, dst)
+        else:
+            # Copy file in chunks to avoid loading large files into memory
+            with open(src, 'rb') as fsrc:
+                with open(dst, 'wb') as fdst:
+                    shutil.copyfileobj(fsrc, fdst, length=1024*1024)  # 1MB chunks
+        
+        return {"source": src, "destination": dst, "status": "success"}
+    except OSError as e:
+        logger.error("Copy failed '%s' -> '%s': %s", src, dst, e)
+        return {"source": src, "status": "error", "message": str(e)}
+
+
+def _move_item(src: str, dst: str, conflict_resolution: str) -> dict:
+    """Move a single file or folder. Returns result dict."""
+    try:
+        # Handle conflicts
+        if os.path.exists(dst):
+            resolved = _resolve_conflict(dst, conflict_resolution)
+            if resolved is None:
+                return {"source": src, "status": "skipped", "message": "File exists, skipped"}
+            dst = resolved
+        
+        # Use shutil.move which handles cross-device moves
+        shutil.move(src, dst)
+        
+        return {"source": src, "destination": dst, "status": "success"}
+    except OSError as e:
+        logger.error("Move failed '%s' -> '%s': %s", src, dst, e)
+        return {"source": src, "status": "error", "message": str(e)}
+
+
+@app.post("/api/v1/files/copy")
+def copy_files(
+    req: CopyRequest,
+    current_user: UserModel = Depends(require_subscription_access),
+    db: Session = Depends(get_db),
+):
+
+    # -----------------------------------------------------
+    # Validate destination directory
+    # -----------------------------------------------------
+
+    if not is_path_allowed(req.destination_directory, db):
+
+        raise HTTPException(
+            status_code=403,
+            detail=("Access denied: destination " "is outside allowed folders."),
+        )
+
+    dest_dir = _canonical_path(req.destination_directory)
+
+    if not os.path.exists(dest_dir) or not os.path.isdir(dest_dir):
+
+        raise HTTPException(status_code=400, detail="Invalid destination directory.")
+
+    # -----------------------------------------------------
+    # Validate conflict resolution
+    # -----------------------------------------------------
+
+    valid_resolutions = ["rename", "replace", "skip"]
+    conflict_resolution = req.conflict_resolution or "rename"
+    if conflict_resolution not in valid_resolutions:
+        conflict_resolution = "rename"
+
+    # -----------------------------------------------------
+    # Process each source path
+    # -----------------------------------------------------
+
+    results = []
+    for source_path in req.source_paths:
+        # Security check
+        if not is_path_allowed(source_path, db):
+            results.append({
+                "source": source_path,
+                "status": "error",
+                "message": "Access denied: source is outside allowed folders."
+            })
+            continue
+        
+        source_path = _canonical_path(source_path)
+        
+        if not os.path.exists(source_path):
+            results.append({
+                "source": source_path,
+                "status": "error",
+                "message": "Source not found."
+            })
+            continue
+        
+        # Prevent copying a folder into itself or its subdirectory
+        if os.path.isdir(source_path):
+            src_canonical = _canonical_path(source_path)
+            dst_canonical = _canonical_path(dest_dir)
+            # Check if destination is inside source
+            try:
+                common = os.path.commonpath([src_canonical, dst_canonical])
+                if common == src_canonical:
+                    results.append({
+                        "source": source_path,
+                        "status": "error",
+                        "message": "Cannot copy a folder into itself."
+                    })
+                    continue
+            except ValueError:
+                pass  # Different drives on Windows
+        
+        # Build destination path
+        dest_path = os.path.join(dest_dir, os.path.basename(source_path))
+        
+        result = _copy_item(source_path, dest_path, conflict_resolution)
+        results.append(result)
+
+    # Count successes and failures
+    success_count = sum(1 for r in results if r["status"] == "success")
+    error_count = sum(1 for r in results if r["status"] == "error")
+    skipped_count = sum(1 for r in results if r["status"] == "skipped")
+
+    logger.info("Copy operation: %d success, %d errors, %d skipped", success_count, error_count, skipped_count)
+
+    return {
+        "status": "completed",
+        "results": results,
+        "summary": {
+            "success": success_count,
+            "errors": error_count,
+            "skipped": skipped_count,
+        }
+    }
+
+
+@app.post("/api/v1/files/move")
+def move_files(
+    req: MoveRequest,
+    current_user: UserModel = Depends(require_subscription_access),
+    db: Session = Depends(get_db),
+):
+
+    # -----------------------------------------------------
+    # Validate destination directory
+    # -----------------------------------------------------
+
+    if not is_path_allowed(req.destination_directory, db):
+
+        raise HTTPException(
+            status_code=403,
+            detail=("Access denied: destination " "is outside allowed folders."),
+        )
+
+    dest_dir = _canonical_path(req.destination_directory)
+
+    if not os.path.exists(dest_dir) or not os.path.isdir(dest_dir):
+
+        raise HTTPException(status_code=400, detail="Invalid destination directory.")
+
+    # -----------------------------------------------------
+    # Validate conflict resolution
+    # -----------------------------------------------------
+
+    valid_resolutions = ["rename", "replace", "skip"]
+    conflict_resolution = req.conflict_resolution or "rename"
+    if conflict_resolution not in valid_resolutions:
+        conflict_resolution = "rename"
+
+    # -----------------------------------------------------
+    # Process each source path
+    # -----------------------------------------------------
+
+    results = []
+    for source_path in req.source_paths:
+        # Security check
+        if not is_path_allowed(source_path, db):
+            results.append({
+                "source": source_path,
+                "status": "error",
+                "message": "Access denied: source is outside allowed folders."
+            })
+            continue
+        
+        source_path = _canonical_path(source_path)
+        
+        if not os.path.exists(source_path):
+            results.append({
+                "source": source_path,
+                "status": "error",
+                "message": "Source not found."
+            })
+            continue
+        
+        # Prevent moving a folder into itself or its subdirectory
+        if os.path.isdir(source_path):
+            src_canonical = _canonical_path(source_path)
+            dst_canonical = _canonical_path(dest_dir)
+            # Check if destination is inside source
+            try:
+                common = os.path.commonpath([src_canonical, dst_canonical])
+                if common == src_canonical:
+                    results.append({
+                        "source": source_path,
+                        "status": "error",
+                        "message": "Cannot move a folder into itself."
+                    })
+                    continue
+            except ValueError:
+                pass  # Different drives on Windows
+        
+        # Build destination path
+        dest_path = os.path.join(dest_dir, os.path.basename(source_path))
+        
+        result = _move_item(source_path, dest_path, conflict_resolution)
+        results.append(result)
+
+    # Count successes and failures
+    success_count = sum(1 for r in results if r["status"] == "success")
+    error_count = sum(1 for r in results if r["status"] == "error")
+    skipped_count = sum(1 for r in results if r["status"] == "skipped")
+
+    logger.info("Move operation: %d success, %d errors, %d skipped", success_count, error_count, skipped_count)
+
+    return {
+        "status": "completed",
+        "results": results,
+        "summary": {
+            "success": success_count,
+            "errors": error_count,
+            "skipped": skipped_count,
+        }
+    }
+
+
+# =========================================================
 # F10: Save a laptop file to the user's own cloud (phase 1a)
 # =========================================================
 #
@@ -7506,18 +7894,103 @@ def startup_resume_exports():
 
 @app.get("/api/v1/system/info")
 def get_system_info(current_user: UserModel = Depends(require_auth)):
+    """Return comprehensive system information for the laptop."""
+    
+    # CPU information
+    cpu_info = {}
+    try:
+        cpu_info = {
+            "model": psutil.cpu_info().brand_raw if hasattr(psutil, 'cpu_info') else "Unknown",
+            "usage_percent": psutil.cpu_percent(interval=0.5),
+            "cores_physical": psutil.cpu_count(logical=False),
+            "cores_logical": psutil.cpu_count(logical=True),
+        }
+    except Exception as e:
+        logger.warning("Could not get CPU info: %s", e)
+        cpu_info = {
+            "model": "Unknown",
+            "usage_percent": 0.0,
+            "cores_physical": None,
+            "cores_logical": None,
+        }
 
-    # "reactivation_required" is True when the Online Backend has
-    # told us this laptop was removed from the account and must be
-    # reactivated. The Flutter app reads it here and offers the
-    # reactivate action. "device_id" is the stable laptop id the
-    # reactivate call operates on.
+    # RAM information
+    ram_info = {}
+    try:
+        mem = psutil.virtual_memory()
+        ram_info = {
+            "total_bytes": mem.total,
+            "used_bytes": mem.used,
+            "available_bytes": mem.available,
+            "usage_percent": mem.percent,
+        }
+    except Exception as e:
+        logger.warning("Could not get RAM info: %s", e)
+        ram_info = {
+            "total_bytes": 0,
+            "used_bytes": 0,
+            "available_bytes": 0,
+            "usage_percent": 0.0,
+        }
+
+    # Disk information
+    disk_info = []
+    try:
+        for partition in psutil.disk_partitions(all=False):
+            try:
+                usage = psutil.disk_usage(partition.mountpoint)
+                disk_info.append({
+                    "device": partition.device,
+                    "mountpoint": partition.mountpoint,
+                    "fstype": partition.fstype,
+                    "total_bytes": usage.total,
+                    "used_bytes": usage.used,
+                    "free_bytes": usage.free,
+                    "usage_percent": round((usage.used / usage.total) * 100, 1) if usage.total > 0 else 0.0,
+                })
+            except (PermissionError, OSError):
+                # Skip partitions we can't access
+                continue
+    except Exception as e:
+        logger.warning("Could not get disk info: %s", e)
+
+    # Windows information
+    windows_info = {}
+    try:
+        if os.name == "nt":
+            import platform
+            windows_info = {
+                "version": platform.version(),
+                "build": platform.win32_ver()[1],  # build number
+                "edition": platform.win32_edition() if hasattr(platform, 'win32_edition') else "Unknown",
+                "computer_name": socket.gethostname(),
+            }
+        else:
+            windows_info = {
+                "version": "N/A",
+                "build": "N/A",
+                "edition": "N/A",
+                "computer_name": socket.gethostname(),
+            }
+    except Exception as e:
+        logger.warning("Could not get Windows info: %s", e)
+        windows_info = {
+            "version": "Unknown",
+            "build": "Unknown",
+            "edition": "Unknown",
+            "computer_name": socket.gethostname(),
+        }
+
     return {
         "username": current_user.username,
         "laptop_name": socket.gethostname(),
         "os": os.name,
         "reactivation_required": is_reactivation_required(),
         "device_id": get_or_create_device_id(),
+        "cpu": cpu_info,
+        "ram": ram_info,
+        "disk": disk_info,
+        "windows": windows_info,
     }
 
 
