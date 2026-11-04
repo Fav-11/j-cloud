@@ -3161,8 +3161,7 @@ def get_system_info(current_user: dict = Depends(require_auth)):
             },
         }
     except Exception as e:
-        if kDebugMode:
-            print(f"Error getting system info: {e}")
+        print(f"Error getting system info: {e}")
         raise HTTPException(status_code=500, detail="Failed to get system info")
 
 
