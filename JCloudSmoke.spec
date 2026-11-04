@@ -1,6 +1,6 @@
-# -*- mode: python ; coding: utf-8 -*-
+﻿# -*- mode: python ; coding: utf-8 -*-
 import os
-PROJECT_ROOT = os.getcwd()
+PROJECT_ROOT = r'C:\Users\FAV-11\Documents\j-cloud project'
 a = Analysis(
     [os.path.join(PROJECT_ROOT, 'smoke.py')],
     pathex=[PROJECT_ROOT],
@@ -31,7 +31,7 @@ exe = EXE(
     exclude_binaries=True,
     name='JCloudSmoke',
     debug=False, bootloader_ignore_signals=False, strip=False, upx=True,
-    console=True,
+    console=True,  # Console so we can see output if needed
     disable_windowed_traceback=False, argv_emulation=False,
     target_arch=None, codesign_identity=None, entitlements_file=None,
 )
