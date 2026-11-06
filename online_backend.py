@@ -4769,13 +4769,16 @@ def register_device(
 
                     ON CONFLICT (device_id)
                     DO UPDATE SET
+                        user_id = EXCLUDED.user_id,
                         device_name = EXCLUDED.device_name,
                         local_ip = EXCLUDED.local_ip,
                         tunnel_url = EXCLUDED.tunnel_url,
-                        last_seen = CURRENT_TIMESTAMP
+                        last_seen = CURRENT_TIMESTAMP,
+                        status = 'active'
                     WHERE
-                        devices.status = 'active'
-                        AND devices.user_id = EXCLUDED.user_id
+                        devices.status = 'revoked'
+                        OR (devices.status = 'active'
+                            AND devices.user_id = EXCLUDED.user_id)
                     """,
                     (
                         user_id,
@@ -4794,15 +4797,10 @@ def register_device(
                 )
 
                 # ---------------------------------------------
-                # A revoked device is deliberately NOT reactivated
-                # by normal registration, so the upsert writes
-                # nothing and rowcount is 0.
-                #
-                # Report that honestly rather than returning a
-                # success the client cannot rely on.
-                #
-                # Reactivation is an explicit, authorized action:
-                # POST /api/v1/devices/{device_id}/reactivate
+                # Rowcount is 0 only if the device is active and belongs
+                # to a different user (cannot steal an active device).
+                # Revoked devices (from deleted accounts) are claimed
+                # by the new user here.
                 # ---------------------------------------------
 
                 if registered_rowcount == 0:
@@ -4810,9 +4808,8 @@ def register_device(
                     raise HTTPException(
                         status_code=409,
                         detail=(
-                            "This laptop has been removed from your "
-                            "account. Reactivate it before it can "
-                            "register again."
+                            "This laptop is already registered to another "
+                            "active account. Contact support if this is an error."
                         ),
                     )
 
