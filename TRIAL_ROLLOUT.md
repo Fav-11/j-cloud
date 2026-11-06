@@ -1,6 +1,14 @@
 # J-Cloud — Seven-Day Full-Access Trial
 ## Stage 5/6 — Implementation Complete, Rollout Report
 
+> **Superseded in one respect.** The trial is no longer started automatically
+> at registration. New accounts receive `trial_eligible = TRUE` (migration
+> `0011`) and activate the seven-day trial explicitly, after email
+> verification, through `POST /api/v1/subscriptions/trial/activate`. The
+> trial metadata, resolution order, expiry and downgrade behaviour described
+> below are unchanged. See `EMAIL_VERIFICATION_ROLLOUT.md` for the current
+> rollout procedure.
+
 **Status:** implemented on disk, unit-tested, analyzer-clean.
 **Not deployed.** Migration `0010` has not been applied to any database, and no backend
 code has been released.

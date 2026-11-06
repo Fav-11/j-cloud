@@ -1957,14 +1957,20 @@ def _apply_premium_expiry(cursor, user_id: int, plan_result: dict) -> None:
     )
 
 
-def _insert_subscription_with_trial(cursor, user_id: int) -> None:
+def _insert_subscription_row(cursor, user_id: int) -> None:
     """
-    Create the one subscription row for a brand-new account.
+    Create the one subscription row for a brand-new account, WITHOUT
+    starting the trial.
 
-    The trial window is written once, inside the account-creation
-    transaction. Nothing else ever sets these columns: login,
-    reinstall or re-pairing cannot restart the trial, and rows that
-    existed before the migration stay NULL and never acquire one.
+    The row starts Locked/inactive with both trial timestamps NULL.
+    trial_eligible = TRUE marks the account as allowed to activate the
+    seven-day trial later, through POST /api/v1/subscriptions/trial/activate,
+    after its email is verified. Nothing the client sends can set or
+    change the marker; only this helper (new accounts) and the activation
+    endpoint (which clears it) write it.
+
+    Rows that existed before migration 0011 keep trial_eligible = FALSE,
+    so no pre-rollout account can claim a trial.
 
     No payment field is written. premium_active remains 0 and no
     Paystack reference exists, so a trial can never be mistaken for
@@ -1978,22 +1984,30 @@ def _insert_subscription_with_trial(cursor, user_id: int) -> None:
             plan_name,
             status,
             trial_started_at,
-            trial_expires_at
+            trial_expires_at,
+            trial_eligible
         )
         VALUES (
             %s,
             'Locked',
             'inactive',
-            CURRENT_TIMESTAMP,
-            CURRENT_TIMESTAMP + make_interval(days => %s)
+            NULL,
+            NULL,
+            TRUE
         )
         """,
-        (user_id, TRIAL_DURATION_DAYS),
+        (user_id,),
     )
 
 
-def _subscription_status_payload(plan_result) -> dict:
-    """Serialize the resolver result for /api/v1/subscriptions/status."""
+def _subscription_status_payload(plan_result, trial_eligible=False) -> dict:
+    """Serialize the resolver result for /api/v1/subscriptions/status.
+
+    trial_eligible is read straight from the subscription row by the
+    caller and passed through; the resolver itself never interprets
+    it. It is TRUE only for accounts created after migration 0011
+    that have not yet activated their trial.
+    """
 
     if not plan_result:
         return {
@@ -2003,6 +2017,7 @@ def _subscription_status_payload(plan_result) -> dict:
             "trial_started_at": None,
             "trial_expires_at": None,
             "trial_days_remaining": None,
+            "trial_eligible": bool(trial_eligible),
         }
 
     return {
@@ -2012,6 +2027,7 @@ def _subscription_status_payload(plan_result) -> dict:
         "trial_started_at": _iso_or_none(plan_result.get("trial_started_at")),
         "trial_expires_at": _iso_or_none(plan_result.get("trial_expires_at")),
         "trial_days_remaining": plan_result.get("trial_days_remaining"),
+        "trial_eligible": bool(trial_eligible),
     }
 
 
@@ -2048,7 +2064,8 @@ def get_subscription_status(user_id: int):
                     premium_active,
                     premium_expires_at,
                     trial_started_at,
-                    trial_expires_at
+                    trial_expires_at,
+                    trial_eligible
                 FROM subscriptions
                 WHERE user_id = %s
                 """,
@@ -2072,7 +2089,10 @@ def get_subscription_status(user_id: int):
 
                 conn.commit()
 
-    return _subscription_status_payload(plan_result)
+    return _subscription_status_payload(
+        plan_result,
+        trial_eligible=subscription["trial_eligible"],
+    )
 
 
 # =========================================================
@@ -2085,6 +2105,241 @@ def subscription_status(
     user: dict = Depends(get_current_user),
 ):
     return get_subscription_status(user["user_id"])
+
+
+# =========================================================
+# Free Trial Activation (migration 0011)
+# =========================================================
+#
+# The trial is no longer started automatically at registration.
+# A new account gets trial_eligible = TRUE (set here, never by the
+# client) and activates the seven-day trial explicitly through
+# this endpoint, after its email has been verified.
+#
+# Preconditions, all checked inside ONE transaction on the row-locked
+# subscription row:
+#
+#   1. users.email_verified_at IS NOT NULL (read from the database,
+#      never from the token or the client)
+#   2. subscriptions.trial_eligible = TRUE
+#   3. both trial timestamps are NULL (never activated before)
+#   4. no currently-active PAID Premium entitlement
+#
+# Concurrency: the UPDATE re-states every condition in its WHERE
+# clause, so two parallel requests can never both start a trial -
+# the loser's UPDATE matches zero rows and the trial timestamps
+# written by the winner are left untouched.
+
+
+def _trial_activation_error(sub_row, email_verified_at) -> Optional[HTTPException]:
+    """
+    Pure precondition check for trial activation.
+
+    Returns the coded HTTPException to raise, or None when every
+    precondition holds. `sub_row` is the FOR UPDATE-locked subscription
+    row; `email_verified_at` is the value read from users in the same
+    transaction. No database access, no writes.
+    """
+
+    if email_verified_at is None:
+        return _google_error(
+            403,
+            "email_verification_required",
+            "Verify your email address to activate your free trial.",
+        )
+
+    if not sub_row:
+        return HTTPException(
+            status_code=404,
+            detail="Subscription record not found for this user.",
+        )
+
+    # Checked BEFORE the eligibility marker: a trial that already ran
+    # (active or expired) has trial_eligible = FALSE, but its real
+    # story is "already activated", not "never eligible". The trial
+    # timestamps are immutable once written.
+    if (
+        sub_row["trial_started_at"] is not None
+        or sub_row["trial_expires_at"] is not None
+    ):
+        return HTTPException(
+            status_code=409,
+            detail="The free trial has already been activated for this "
+            "account.",
+        )
+
+    if sub_row["trial_eligible"] not in (True, 1):
+        return HTTPException(
+            status_code=403,
+            detail="This account is not eligible for a free trial.",
+        )
+
+    # Reuse the shared resolver on the locked row: a currently-active
+    # paid Premium term (not a trial - that cannot exist here, the
+    # timestamps are NULL) makes trial activation inappropriate.
+    plan_result = _plan_from_row(sub_row)
+
+    if plan_result["plan"] == "Premium" and not plan_result["is_trial"]:
+        return HTTPException(
+            status_code=409,
+            detail="This account already has an active Premium "
+            "subscription.",
+        )
+
+    return None
+
+
+@app.post("/api/v1/subscriptions/trial/activate")
+def activate_free_trial(
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+
+    with get_db() as conn:
+
+        try:
+
+            with conn.cursor() as cursor:
+
+                # ---------------------------------------------
+                # Email verification state, straight from the
+                # database row for this authenticated user.
+                # ---------------------------------------------
+
+                cursor.execute(
+                    """
+                    SELECT email_verified_at
+                    FROM users
+                    WHERE id = %s
+                    """,
+                    (user_id,),
+                )
+
+                user_row = cursor.fetchone()
+
+                if not user_row:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Token has expired or is invalid",
+                    )
+
+                email_verified_at = user_row["email_verified_at"]
+
+                # ---------------------------------------------
+                # Lock the subscription row for the decision.
+                # ---------------------------------------------
+
+                cursor.execute(
+                    """
+                    SELECT
+                        plan_name,
+                        status,
+                        basic_owned,
+                        premium_active,
+                        premium_expires_at,
+                        trial_started_at,
+                        trial_expires_at,
+                        trial_eligible
+                    FROM subscriptions
+                    WHERE user_id = %s
+                    FOR UPDATE
+                    """,
+                    (user_id,),
+                )
+
+                sub_row = cursor.fetchone()
+
+                error = _trial_activation_error(sub_row, email_verified_at)
+
+                if error is not None:
+                    raise error
+
+                # ---------------------------------------------
+                # Atomic activation. Every precondition is
+                # restated in the WHERE clause, so a concurrent
+                # request that already activated matches zero
+                # rows here and cannot extend or restart the
+                # trial. trial_eligible is cleared so the marker
+                # can only ever be TRUE once per account.
+                # ---------------------------------------------
+
+                cursor.execute(
+                    """
+                    UPDATE subscriptions
+                    SET
+                        trial_started_at = CURRENT_TIMESTAMP,
+                        trial_expires_at = CURRENT_TIMESTAMP
+                            + make_interval(days => %s),
+                        trial_eligible = FALSE,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE
+                        user_id = %s
+                        AND trial_eligible = TRUE
+                        AND trial_started_at IS NULL
+                        AND trial_expires_at IS NULL
+                    """,
+                    (TRIAL_DURATION_DAYS, user_id),
+                )
+
+                if cursor.rowcount != 1:
+
+                    # Lost a race with a parallel activation (or the
+                    # row changed between SELECT and UPDATE). Nothing
+                    # was written; the existing state stands.
+                    raise HTTPException(
+                        status_code=409,
+                        detail="The free trial has already been activated "
+                        "for this account.",
+                    )
+
+                # Read back the authoritative timestamps that were
+                # written, on this same transaction.
+                cursor.execute(
+                    """
+                    SELECT trial_started_at, trial_expires_at
+                    FROM subscriptions
+                    WHERE user_id = %s
+                    """,
+                    (user_id,),
+                )
+
+                trial_row = cursor.fetchone()
+
+            conn.commit()
+
+        except HTTPException:
+            conn.rollback()
+            raise
+
+        except Exception:
+            conn.rollback()
+
+            logger.exception(
+                "TRIAL ACTIVATION FAILED for user_id=%s", user_id
+            )
+
+            raise HTTPException(
+                status_code=500,
+                detail="Unable to activate the free trial.",
+            )
+
+    logger.info(
+        "Free trial activated for user_id=%s (expires %s)",
+        user_id,
+        trial_row["trial_expires_at"],
+    )
+
+    return {
+        "status": "success",
+        "plan": "Premium",
+        "is_trial": True,
+        "trial_started_at": _iso_or_none(trial_row["trial_started_at"]),
+        "trial_expires_at": _iso_or_none(trial_row["trial_expires_at"]),
+        "trial_days_remaining": _trial_days_remaining(
+            trial_row["trial_expires_at"]
+        ),
+        "trial_eligible": False,
+    }
 
 
 # =========================================================
@@ -2635,7 +2890,7 @@ def register_user(
             # Create Locked subscription
             # -------------------------------------------------
 
-            _insert_subscription_with_trial(cursor, user_id)
+            _insert_subscription_row(cursor, user_id)
 
         conn.commit()
 
@@ -3126,7 +3381,7 @@ def google_sign_in(
 
                         user = cursor.fetchone()
 
-                        _insert_subscription_with_trial(cursor, user["id"])
+                        _insert_subscription_row(cursor, user["id"])
 
                         cursor.execute(
                             """
@@ -4848,6 +5103,54 @@ def initialize_payment(
             detail="Invalid subscription plan.",
         )
 
+    # -----------------------------------------------------
+    # Email-verification gate (server-enforced, both plans).
+    #
+    # The state comes from the authenticated user's DATABASE row,
+    # never from the token or the client, and it is checked BEFORE
+    # Paystack is contacted. Flutter cannot bypass this by calling
+    # the API directly. Existing entitlements and renewal logic are
+    # untouched: this gates NEW purchases only.
+    # -----------------------------------------------------
+
+    with get_db() as conn:
+
+        with conn.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT email_verified_at
+                FROM users
+                WHERE id = %s
+                """,
+                (user["user_id"],),
+            )
+
+            gate_row = cursor.fetchone()
+
+    if not gate_row:
+
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has expired or is invalid",
+        )
+
+    if gate_row["email_verified_at"] is None:
+
+        logger.info(
+            "Payment initialize refused (email unverified) for "
+            "user_id=%s plan=%s.",
+            user["user_id"],
+            plan_name,
+        )
+
+        raise _google_error(
+            403,
+            "email_verification_required",
+            "Verify your email address before purchasing a "
+            "subscription.",
+        )
+
     url = "https://api.paystack.co/" "transaction/initialize"
 
     headers = {
@@ -5272,7 +5575,7 @@ def _coerce_int(value) -> Optional[int]:
         return None
 
 
-def _refuse_paid_payment(
+def _record_refused_payment(
     reference: str,
     reason: str,
     *,
@@ -5284,12 +5587,11 @@ def _refuse_paid_payment(
     paystack_email: Optional[str] = None,
 ) -> None:
     """
-    Record a payment Paystack CONFIRMED but we refuse to honour,
-    then raise a non-2xx so the webhook shows as failed in Paystack.
+    Record a payment Paystack CONFIRMED but we are refusing to honour.
 
-    Always raises. Recording is best-effort: if the database write
-    itself fails, the error is logged and the non-2xx is still
-    returned, so Paystack redelivers and the write is retried.
+    Best-effort and never raises: if the database write itself fails,
+    the error is logged and the caller still raises its own response,
+    so Paystack redelivers and the write is retried.
 
     No email is stored - the reference is enough to find the
     customer in the Paystack dashboard.
@@ -5350,6 +5652,36 @@ def _refuse_paid_payment(
             reference,
             reason,
         )
+
+
+def _refuse_paid_payment(
+    reference: str,
+    reason: str,
+    *,
+    user_id: Optional[int] = None,
+    plan_name: Optional[str] = None,
+    amount_received=None,
+    amount_expected: Optional[int] = None,
+    currency=None,
+    paystack_email: Optional[str] = None,
+) -> None:
+    """
+    Record a refused payment, then raise HTTP 422 so the webhook shows
+    as failed in Paystack and is redelivered.
+
+    Always raises.
+    """
+
+    _record_refused_payment(
+        reference,
+        reason,
+        user_id=user_id,
+        plan_name=plan_name,
+        amount_received=amount_received,
+        amount_expected=amount_expected,
+        currency=currency,
+        paystack_email=paystack_email,
+    )
 
     raise HTTPException(
         status_code=422,
@@ -5592,7 +5924,7 @@ async def paystack_webhook(
 
             email_cursor.execute(
                 """
-                SELECT email
+                SELECT email, email_verified_at
                 FROM users
                 WHERE id = %s
                 """,
@@ -5625,6 +5957,37 @@ async def paystack_webhook(
             amount_received=received_amount,
             amount_expected=expected_amount,
             currency=received_currency,
+        )
+
+    # -----------------------------------------------------
+    # Email-verification gate (approved Decision B).
+    #
+    # Checked LAST, after Paystack confirmation and every existing
+    # transaction check succeeded, so a genuine payment for an
+    # unverified account is PRESERVED: recorded in
+    # paystack_rejected_payments with reason email_unverified and
+    # answerable later through /subscriptions/reconcile after the
+    # account verifies. No refund is issued and the payment is
+    # never described as failed.
+    #
+    # HTTP 422 is a deliberate non-2xx: the existing webhook retry
+    # policy treats it as an unhandled delivery, so Paystack
+    # redelivers. If the account verifies in the meantime, the
+    # redelivered webhook applies the entitlement normally; if not,
+    # this same refusal is re-recorded (attempts increment).
+    # -----------------------------------------------------
+
+    if user_row["email_verified_at"] is None:
+
+        _refuse_paid_payment(
+            reference,
+            "email_unverified",
+            user_id=user_id,
+            plan_name=plan_name,
+            amount_received=received_amount,
+            amount_expected=expected_amount,
+            currency=received_currency,
+            paystack_email=paystack_email,
         )
 
     # -----------------------------------------------------
@@ -5835,7 +6198,7 @@ def verify_subscription_payment(
 
             email_cursor.execute(
                 """
-                SELECT email
+                SELECT email, email_verified_at
                 FROM users
                 WHERE id = %s
                 """,
@@ -5864,6 +6227,49 @@ def verify_subscription_payment(
         raise HTTPException(
             status_code=403,
             detail="That payment does not belong to your account.",
+        )
+
+    # -----------------------------------------------------
+    # Email-verification gate (approved Decision B).
+    #
+    # The payment is Paystack-confirmed and belongs to this
+    # account, but the account is unverified, so the entitlement
+    # is NOT activated. The confirmed payment is preserved:
+    #   * recorded in paystack_rejected_payments with reason
+    #     email_unverified (best-effort, same mechanism as the
+    #     webhook - reviewable and reconcilable), and
+    #   * NEVER inserted into paystack_transactions, so the
+    #     reference stays pending and a retry after verification
+    #     revalidates with Paystack and applies normally.
+    # The coded 403 (not 422) tells Flutter to show the verify-
+    # email flow rather than a payment failure.
+    # -----------------------------------------------------
+
+    if user_row["email_verified_at"] is None:
+
+        logger.info(
+            "Verify reference %s withheld (email unverified) for "
+            "user_id=%s; payment preserved for reconciliation.",
+            reference,
+            user_id,
+        )
+
+        _record_refused_payment(
+            reference,
+            "email_unverified",
+            user_id=user_id,
+            plan_name=plan_name,
+            amount_received=verified_transaction.get("amount"),
+            amount_expected=expected_amount,
+            currency=verified_transaction.get("currency"),
+            paystack_email=paystack_email,
+        )
+
+        raise _google_error(
+            403,
+            "email_verification_required",
+            "Verify your email address to apply this payment. Your "
+            "payment is safe and will be applied after verification.",
         )
 
     # -----------------------------------------------------
@@ -5904,6 +6310,312 @@ def verify_subscription_payment(
                 status_code=500,
                 detail="We could not confirm that payment.",
             )
+
+    subscription = get_subscription_status(user_id)
+
+    return {
+        "status": "success",
+        "applied": applied_now,
+        "plan": subscription["plan"],
+        "subscription_status": subscription["status"],
+    }
+
+
+# =========================================================
+# Pending-Payment Reconciliation (approved Decision B)
+# =========================================================
+#
+# A payment Paystack confirmed for an account that was UNVERIFIED
+# at the time is preserved (paystack_rejected_payments, reason
+# email_unverified) instead of being activated or refunded.
+#
+# This endpoint lets THAT user apply their own preserved payment
+# after verifying their email. It never depends on Paystack
+# redelivering the original webhook.
+#
+# Security boundaries, identical to /subscriptions/verify:
+#
+#   * the caller must be authenticated; only the caller's own
+#     payment can ever reconcile, because the Paystack customer
+#     email must match the CALLER's registered email, and the
+#     initialize-time metadata user_id (set server-side) must
+#     match the caller's id when present;
+#   * the transaction is re-verified directly with Paystack and
+#     every normal check (status, currency, plan, exact amount)
+#     re-runs - a payment refused for any other reason stays
+#     refused here too;
+#   * the account must now be verified in the DATABASE;
+#   * application goes through _apply_paystack_entitlement, whose
+#     UNIQUE reference makes this idempotent - a reference applied
+#     by a late webhook can never be applied twice.
+#
+# Outcome recording: each attempt bumps attempts/last_seen_at on
+# the email_unverified rejection row while it is pending. On a
+# successful application the rejection row is removed - the
+# authoritative record of the payment becomes the
+# paystack_transactions row - and the outcome is logged. Owner
+# review (paystack_rejected_payments) therefore lists only
+# payments still awaiting action.
+
+
+class ReconcilePaymentRequest(BaseModel):
+    reference: str
+
+
+@app.post("/api/v1/subscriptions/reconcile")
+def reconcile_pending_payment(
+    body: ReconcilePaymentRequest,
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+
+    reference = (body.reference or "").strip()
+
+    if not reference:
+
+        raise HTTPException(
+            status_code=400,
+            detail="A payment reference is required.",
+        )
+
+    # -----------------------------------------------------
+    # Ask Paystack directly. A temporary outage answers 503 and
+    # destroys nothing: the pending payment stays exactly as it
+    # was and the user retries later.
+    # -----------------------------------------------------
+
+    verified_transaction = verify_paystack_transaction(reference)
+
+    if not verified_transaction:
+
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Payment check is temporarily unavailable. "
+                "Your payment is safe - try again in a moment."
+            ),
+        )
+
+    if verified_transaction.get("status") != "success":
+
+        raise HTTPException(
+            status_code=400,
+            detail="That payment was not completed.",
+        )
+
+    if verified_transaction.get("currency") != "NGN":
+
+        raise HTTPException(
+            status_code=400,
+            detail="We could not confirm that payment.",
+        )
+
+    verified_metadata = _paystack_metadata_dict(
+        verified_transaction.get("metadata")
+    )
+
+    plan_name = (
+        str(verified_metadata.get("plan_name") or "")
+        .strip()
+        .lower()
+    )
+
+    if plan_name == "basic":
+
+        expected_amount = BASIC_PRICE_NGN * 100
+
+    elif plan_name == "premium":
+
+        expected_amount = PREMIUM_PRICE_NGN * 100
+
+    else:
+
+        raise HTTPException(
+            status_code=400,
+            detail="We could not confirm that payment.",
+        )
+
+    if _coerce_int(verified_transaction.get("amount")) != expected_amount:
+
+        raise HTTPException(
+            status_code=400,
+            detail="We could not confirm that payment.",
+        )
+
+    # -----------------------------------------------------
+    # Ownership 1: initialize-time metadata user_id. It was set
+    # server-side at initialize; if it names a different account,
+    # this payment is not the caller's.
+    # -----------------------------------------------------
+
+    metadata_user_id = _coerce_int(verified_metadata.get("user_id"))
+
+    if metadata_user_id is not None and metadata_user_id != user_id:
+
+        logger.warning(
+            "Reconcile reference %s metadata user_id=%s does not match "
+            "caller user_id=%s.",
+            reference,
+            metadata_user_id,
+            user_id,
+        )
+
+        raise HTTPException(
+            status_code=403,
+            detail="That payment does not belong to your account.",
+        )
+
+    # -----------------------------------------------------
+    # Ownership 2: the Paystack customer email must match the
+    # authenticated account's registered email.
+    # -----------------------------------------------------
+
+    paystack_customer = verified_transaction.get("customer", {})
+
+    paystack_email = (
+        str(paystack_customer.get("email") or "")
+        if isinstance(paystack_customer, dict)
+        else ""
+    )
+
+    paystack_email = paystack_email.strip().lower()
+
+    with get_db() as conn:
+
+        try:
+
+            with conn.cursor() as cursor:
+
+                cursor.execute(
+                    """
+                    SELECT email, email_verified_at
+                    FROM users
+                    WHERE id = %s
+                    """,
+                    (user_id,),
+                )
+
+                user_row = cursor.fetchone()
+
+            if not user_row:
+
+                raise HTTPException(
+                    status_code=400,
+                    detail="We could not confirm that payment.",
+                )
+
+            registered_email = (user_row["email"] or "").strip().lower()
+
+            if not paystack_email or paystack_email != registered_email:
+
+                logger.warning(
+                    "Reconcile reference %s email does not belong to "
+                    "user_id=%s.",
+                    reference,
+                    user_id,
+                )
+
+                raise HTTPException(
+                    status_code=403,
+                    detail="That payment does not belong to your account.",
+                )
+
+            # -------------------------------------------------
+            # The whole point: the account must NOW be verified.
+            # -------------------------------------------------
+
+            if user_row["email_verified_at"] is None:
+
+                raise _google_error(
+                    403,
+                    "email_verification_required",
+                    "Verify your email address to apply this payment.",
+                )
+
+            # -------------------------------------------------
+            # Record the attempt on the pending rejection row,
+            # if one exists (best-effort, same transaction).
+            # -------------------------------------------------
+
+            cursor.execute(
+                """
+                UPDATE paystack_rejected_payments
+                SET
+                    attempts = attempts + 1,
+                    last_seen_at = CURRENT_TIMESTAMP
+                WHERE
+                    reference = %s
+                    AND reason = 'email_unverified'
+                """,
+                (reference,),
+            )
+
+            # -------------------------------------------------
+            # Apply through the ONE idempotent entitlement path.
+            # A reference the webhook already applied returns
+            # False here - no duplicate entitlement, no second
+            # Premium term.
+            # -------------------------------------------------
+
+            applied_now = _apply_paystack_entitlement(
+                cursor,
+                reference,
+                user_id,
+                plan_name,
+                expected_amount,
+            )
+
+            # Resolution: the payment is now handled (either applied
+            # by this call, or already applied by a late webhook), so
+            # remove the pending rejection row and keep the owner
+            # review queue listing only outstanding payments. The
+            # paystack_transactions row is the authoritative record.
+            cursor.execute(
+                """
+                DELETE FROM paystack_rejected_payments
+                WHERE
+                    reference = %s
+                    AND reason = 'email_unverified'
+                """,
+                (reference,),
+            )
+
+            conn.commit()
+
+        except HTTPException:
+
+            conn.rollback()
+            raise
+
+        except Exception:
+
+            conn.rollback()
+
+            logger.exception(
+                "Reconcile could not apply entitlement for reference %s.",
+                reference,
+            )
+
+            raise HTTPException(
+                status_code=500,
+                detail="We could not confirm that payment.",
+            )
+
+    if applied_now:
+        logger.info(
+            "Reconciled preserved payment %s for user_id=%s after email "
+            "verification (plan=%s).",
+            reference,
+            user_id,
+            plan_name,
+        )
+    else:
+        logger.info(
+            "Reconcile reference %s for user_id=%s was already applied; "
+            "no change.",
+            reference,
+            user_id,
+        )
 
     subscription = get_subscription_status(user_id)
 

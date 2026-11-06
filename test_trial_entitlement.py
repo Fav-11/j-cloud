@@ -230,6 +230,7 @@ class PlanResolutionTests(unittest.TestCase):
                 "trial_started_at",
                 "trial_expires_at",
                 "trial_days_remaining",
+                "trial_eligible",
             },
         )
         self.assertTrue(payload["is_trial"])
@@ -318,15 +319,20 @@ class TrialInsertTests(unittest.TestCase):
             self.sql = sql
             self.params = params
 
-    def test_new_account_gets_a_seven_day_window_and_no_paid_fields(self):
+    def test_new_account_gets_null_trial_window_eligible_and_no_paid_fields(self):
+        # Migration-0011 behaviour: the trial is NOT started at
+        # registration. The row is Locked with both trial timestamps
+        # NULL and trial_eligible TRUE; activation happens later
+        # through /api/v1/subscriptions/trial/activate.
         cursor = self._Cursor()
 
-        backend._insert_subscription_with_trial(cursor, 42)
+        backend._insert_subscription_row(cursor, 42)
 
         self.assertIn("trial_started_at", cursor.sql)
         self.assertIn("trial_expires_at", cursor.sql)
-        self.assertIn("make_interval(days => %s)", cursor.sql)
-        self.assertEqual(cursor.params, (42, 7))
+        self.assertIn("trial_eligible", cursor.sql)
+        self.assertNotIn("make_interval", cursor.sql)
+        self.assertEqual(cursor.params, (42,))
 
         # The trial must never masquerade as a paid Premium term.
         self.assertNotIn("premium_active", cursor.sql)
