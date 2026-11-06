@@ -1768,6 +1768,35 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    # -----------------------------------------------------
+    # Check if the user still exists (account may have been deleted).
+    # -----------------------------------------------------
+
+    user_id = payload.get("user_id")
+    if user_id is not None:
+        try:
+            with get_db() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT 1 FROM users WHERE id = %s",
+                        (user_id,),
+                    )
+                    if cursor.fetchone() is None:
+                        raise HTTPException(
+                            status_code=status.HTTP_401_UNAUTHORIZED,
+                            detail="Token has been revoked.",
+                            headers={"WWW-Authenticate": "Bearer"},
+                        )
+        except (psycopg.Error, OSError) as exc:
+            logger.error(
+                "User existence check failed: %s",
+                exc,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Authentication is temporarily unavailable.",
+            )
+
     return payload
 
 
@@ -3997,6 +4026,62 @@ def get_device_status(
             }
 
 
+@app.get("/api/v1/devices/{device_id}/revocation-check")
+def device_revocation_check(
+    device_id: str,
+    user: dict = Depends(get_current_user),
+):
+    """
+    Check for revocation events affecting this device or account.        Returns any revocation events (device_revoked or account_deleted) for the
+    authenticated user's device or account. The laptop can poll this endpoint    to detect account deletion or device revocation even when the device
+    row has already been deleted (404 on status endpoint).    """
+    user_id = user["user_id"]
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            # Check for device-specific revocation events
+            cursor.execute("""
+                SELECT kind, reason, revoked_at, source_ref
+                FROM jcloud_notify_private.revocation_events
+                WHERE user_id = %s AND device_id = %s
+                ORDER BY revoked_at DESC
+                LIMIT 10
+                """, (user_id, device_id))
+            device_events = cursor.fetchall()
+
+            # Check for account-level revocation events
+            cursor.execute("""
+                SELECT kind, reason, revoked_at, source_ref
+                FROM jcloud_notify_private.revocation_events
+                WHERE user_id = %s AND device_id IS NULL
+                ORDER BY revoked_at DESC
+                LIMIT 5
+                """, (user_id,))
+            account_events = cursor.fetchall()
+
+    events = []
+    for row in device_events:
+        events.append({
+            "kind": row["kind"],
+            "reason": row["reason"],
+            "revoked_at": row["revoked_at"].isoformat() if row["revoked_at"] else None,
+            "source_ref": row["source_ref"],
+        })
+    for row in account_events:
+        events.append({
+            "kind": row["kind"],
+            "reason": row["reason"],
+            "revoked_at": row["revoked_at"].isoformat() if row["revoked_at"] else None,
+            "source_ref": row["source_ref"],
+        })
+
+    return {
+        "device_id": device_id,
+        "revoked": len(events) > 0,
+        "events": events,
+    }
+
+
 @app.post("/api/v1/auth/phone-refresh")
 def phone_refresh(request: PhoneRefreshRequest, http_request: Request):
     refresh_token = request.refresh_token.strip()
@@ -4409,9 +4494,25 @@ def logout_all(
 # Permanently deletes the authenticated user's account and all
 # associated data (devices, sessions, subscriptions, payments).
 # This is a high-privilege operation that requires the user to
-# be authenticated. The CASCADE foreign keys take care of
-# cleaning up related rows.
+# be authenticated.
 #
+# Operations performed in a single transaction:
+#   1. Identify all devices belonging to the account.
+#   2. Explicitly revoke each device (marks status='revoked').
+#   3. Revoke all laptop refresh tokens for those devices.
+#   4. Invalidate all relay sessions for those devices.
+#   5. Record durable revocation events for each device and for the account.
+#   6. Queue account_deletion notifications for active phone registrations.
+#   7. Delete the user (CASCADE handles remaining related rows).
+#
+# The revocation_events table (created by migration 0013) survives the
+# user deletion because it has NO foreign key to users. This ensures the
+# relay's revocation poller and any late notification workers can still
+# discover the revocations.
+#
+# The account_deletion notification kind is also allowed in the outbox
+# CHECK constraint (migration 0013), so the notification worker can
+# deliver the event even after the user row is gone.
 
 @app.delete("/api/v1/account")
 def delete_account(
@@ -4426,7 +4527,101 @@ def delete_account(
 
     with get_db() as conn:
         with conn.cursor() as cursor:
-            # Delete the user - CASCADE handles all related rows
+            # -------------------------------------------------
+            # 1. Identify all devices belonging to this account.
+            # -------------------------------------------------
+            cursor.execute(
+                """
+                SELECT device_id
+                FROM devices
+                WHERE user_id = %s
+                """,
+                (user_id,),
+            )
+            device_rows = cursor.fetchall()
+            device_ids = [row["device_id"] for row in device_rows]
+
+            # -------------------------------------------------
+            # 2. Explicitly revoke each device.
+            # -------------------------------------------------
+            for device_id in device_ids:
+                cursor.execute(
+                    """
+                    UPDATE devices
+                    SET status = 'revoked'
+                    WHERE device_id = %s
+                      AND user_id = %s
+                    """,
+                    (device_id, user_id),
+                )
+
+                # ---------------------------------------------
+                # 3. Revoke all laptop refresh tokens for this device.
+                # ---------------------------------------------
+                cursor.execute(
+                    """
+                    UPDATE refresh_tokens
+                    SET revoked = TRUE
+                    WHERE user_id = %s
+                      AND device_id = %s
+                      AND revoked = FALSE
+                    """,
+                    (user_id, device_id),
+                )
+
+                # ---------------------------------------------
+                # 4. Invalidate all relay sessions for this device.
+                # ---------------------------------------------
+                cursor.execute(
+                    """
+                    UPDATE relay_sessions
+                    SET status = 'revoked',
+                        revoked_at = CURRENT_TIMESTAMP
+                    WHERE user_id = %s
+                      AND revoked_at IS NULL
+                      AND (phone_device_id = %s OR laptop_device_id = %s)
+                    """,
+                    (user_id, device_id, device_id),
+                )
+
+                # ---------------------------------------------
+                # 5a. Record durable device revocation event.
+                #     This survives user deletion (no FK to users).
+                # ---------------------------------------------
+                cursor.execute(
+                    """
+                    INSERT INTO jcloud_notify_private.revocation_events
+                        (user_id, device_id, kind, reason, source_ref)
+                    VALUES (%s, %s, 'device_revoked',
+                            'Account deleted by user',
+                            'account_deletion:%s')
+                    """,
+                    (user_id, device_id, user_id),
+                )
+
+            # -------------------------------------------------
+            # 5b. Record durable account deletion event.
+            # -------------------------------------------------
+            cursor.execute(
+                """
+                INSERT INTO jcloud_notify_private.revocation_events
+                    (user_id, device_id, kind, reason, source_ref)
+                VALUES (%s, NULL, 'account_deleted',
+                        'Account deleted by user',
+                        'account_deletion:%s')
+                """,
+                (user_id, user_id),
+            )
+
+            # -------------------------------------------------
+            # 6. Queue account_deletion notifications for phones.
+            # -------------------------------------------------
+            from jcloud_notification_events import enqueue_account_deletion
+            enqueue_account_deletion(cursor, user_id, device_ids)
+
+            # -------------------------------------------------
+            # 7. Delete the user - CASCADE handles remaining rows.
+            # -------------------------------------------------
             cursor.execute(
                 """
                 DELETE FROM users
@@ -4438,7 +4633,8 @@ def delete_account(
         conn.commit()
 
     logger.info(
-        "Account deleted for user_id=%s email=%s", user_id, email
+        "Account deleted for user_id=%s email=%s (devices revoked: %d)",
+        user_id, email, len(device_ids)
     )
 
     return {

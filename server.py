@@ -1671,6 +1671,25 @@ def require_auth(
                 # Online backend must successfully verify device
                 # ---------------------------------------------
 
+                if status_response.status_code == 404:
+                    # Device not found - account deleted or device revoked
+                    logger.warning(
+                        "Online device not found (404): account deleted or device revoked for device_id=%s",
+                        device_id,
+                    )
+                    _clear_device_status(device_id)
+                    device.is_active = False
+                    db.query(SessionModel).filter(
+                        SessionModel.device_id == device.id
+                    ).delete(synchronize_session=False)
+                    db.commit()
+                    raise HTTPException(
+                        status_code=401,
+                        detail=(
+                            "This device has been revoked. " "Please pair the laptop again."
+                        ),
+                    )
+
                 if status_response.status_code != 200:
 
                     logger.warning(
@@ -7663,8 +7682,105 @@ def _send_presence(state: str, timeout: float, allow_refresh: bool = True):
     return response.status_code
 
 
+def _check_revocation_events(timeout: float = 10) -> bool:
+    """
+    Check for account deletion or device revocation events.
+    Returns True if a revocation was detected and handled.
+    """
+    if not _online_user_token:
+        return False
+    device_id = get_or_create_device_id()
+    url = f"{ONLINE_BACKEND_URL}/api/v1/devices/{device_id}/revocation-check"
+
+    def get():
+        return requests.get(
+            url,
+            headers={"Authorization": f"Bearer {_online_user_token}"},
+            timeout=timeout,
+        )
+
+    response = get()
+    if response.status_code == 401:
+        if refresh_online_access_token():
+            response = get()
+        else:
+            logger.warning(
+                "Unable to refresh online access token while checking revocation events."
+            )
+            return False
+
+    if response.status_code == 404:
+        # Device not found - account deleted or device revoked
+        logger.warning(
+            "Revocation check: device not found (404) for device_id=%s",
+            device_id,
+        )
+        _handle_revocation(device_id)
+        return True
+
+    if response.status_code != 200:
+        logger.warning(
+            "Revocation check failed: %s - %s",
+            response.status_code,
+            response.text,
+        )
+        return False
+
+    try:
+        data = response.json()
+        if data.get("revoked"):
+            events = data.get("events", [])
+            for event in events:
+                logger.warning(
+                    "REVOCATION EVENT DETECTED: device_id=%s kind=%s reason=%s revoked_at=%s",
+                    device_id,
+                    event.get("kind"),
+                    event.get("reason"),
+                    event.get("revoked_at"),
+                )
+            _handle_revocation(device_id)
+            return True
+    except Exception as e:
+        logger.warning("Failed to parse revocation check response: %s", e)
+        return False
+
+    return False
+
+
+def _handle_revocation(device_id: str) -> None:
+    """Handle detected revocation - invalidate local state."""
+    # Clear cached device status so it can't be resurrected
+    _clear_device_status(device_id)
+
+    # Invalidate online tokens
+    global _online_user_token, _online_refresh_token
+    _online_user_token = None
+    _online_refresh_token = None
+    save_online_user_token("")
+    save_online_refresh_token("")
+
+    # Disable the local device in the database
+    db = SessionLocal()
+    try:
+        device = db.query(DeviceModel).filter(DeviceModel.device_token == device_id).first()
+        if device:
+            device.is_active = False
+            # Delete all local sessions for this device
+            db.query(SessionModel).filter(
+                SessionModel.device_id == device.id
+            ).delete(synchronize_session=False)
+            db.commit()
+            logger.warning("Disabled local device and cleared sessions for device_id=%s", device_id)
+    except Exception as e:
+        logger.error("Failed to disable local device: %s", e)
+        db.rollback()
+    finally:
+        db.close()
+
+
 def _presence_loop() -> None:
     last = None
+    revocation_check_counter = 0
     while True:
         try:
             code = _send_presence("online", 10)
@@ -7679,6 +7795,15 @@ def _presence_loop() -> None:
             # Logged only when the result changes, never every minute.
             logger.info("Laptop check-in: %s", now)
             last = now
+
+        # Check for revocation events every 5 minutes (5 iterations of 60-second loop)
+        revocation_check_counter += 1
+        if revocation_check_counter >= 5:
+            revocation_check_counter = 0
+            if _check_revocation_events():
+                logger.warning("Revocation detected during presence check-in, stopping presence loop")
+                break
+
         if _presence_stop.wait(PRESENCE_INTERVAL_SECONDS):
             return
 
@@ -7695,6 +7820,15 @@ def _report_presence_stopping() -> None:
 
 @app.on_event("startup")
 def startup_presence_heartbeat():
+    # Check for revocation events on startup
+    if _online_user_token:
+        try:
+            if _check_revocation_events():
+                logger.warning("Revocation detected on startup, presence heartbeat not started")
+                return
+        except Exception as e:
+            logger.info("Revocation check on startup failed (%s)", type(e).__name__)
+    
     try:
         threading.Thread(
             target=_presence_loop, name="presence-heartbeat", daemon=True

@@ -18,7 +18,7 @@ MAX_FUTURE=30
 MAX_ATTEMPTS=8
 ALLOWED_STATUSES=frozenset(('fcm_accepted','fcm_rejected','send_outcome_unknown','sender_unavailable'))
 # B2b automatic account events. b1_test is NOT an event kind.
-EVENT_KINDS=frozenset(('payment_success','cloud_save_done','cloud_save_failed','laptop_offline','laptop_online','payment_review','server_restarted'))  # B2c cloud saves, B2d laptop presence, B2e payment review, B2f server restart
+EVENT_KINDS=frozenset(('payment_success','cloud_save_done','cloud_save_failed','laptop_offline','laptop_online','payment_review','server_restarted','account_deletion'))  # B2c cloud saves, B2d laptop presence, B2e payment review, B2f server restart, account deletion
 
 @dataclass(frozen=True)
 class VerifiedWake:

@@ -151,6 +151,19 @@ def enqueue_server_restarted(cursor, user_id, device_id, restart_id):
         return 0
 
 
+def enqueue_account_deletion(cursor, user_id, device_ids):
+    """Never raises. Queues account_deletion notification for all active phones.
+    Source key includes all device_ids so retries dedupe."""
+    try:
+        if not device_ids:
+            return 0
+        source_ref = "account_deletion:" + ":".join(sorted(device_ids))
+        return _enqueue(cursor, "account_deletion", user_id, source_ref)
+    except Exception:
+        logger.warning("Account deletion notification was not queued for user_id=%s.", user_id)
+        return 0
+
+
 def enqueue_cloud_save(cursor, user_id, device_id, job_id, outcome):
     """Never raises. Source key is per laptop + job, so laptop retries dedupe."""
     try:
