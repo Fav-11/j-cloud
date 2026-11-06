@@ -109,13 +109,24 @@ class PgOutbox:
                     WHERE event_id=%s''',(job['event_id'],))
                 if cur.fetchone()['claimed_at'] is not None:
                     return 'received',None
-                cur.execute('''SELECT r.fcm_token FROM public.jcloud_push_registrations r
-                    WHERE r.id=%s AND r.user_id=%s AND r.family_id=%s
-                      AND r.state='active' AND r.fcm_token IS NOT NULL
-                      AND EXISTS (SELECT 1 FROM public.phone_sessions p
-                        WHERE p.user_id=r.user_id AND p.family_id=r.family_id AND NOT p.revoked
-                        AND p.expires_at>(CURRENT_TIMESTAMP AT TIME ZONE 'UTC'))''',
-                    (job['registration_id'],job['user_id'],job['family_id']))
+                # account_deletion notifications survive user deletion (user_id is NULL after delete).
+                # Query by registration_id + family_id only since registration_id is PK.
+                if job['kind'] == 'account_deletion':
+                    cur.execute('''SELECT r.fcm_token FROM public.jcloud_push_registrations r
+                        WHERE r.id=%s AND r.family_id=%s
+                          AND r.state='active' AND r.fcm_token IS NOT NULL
+                          AND EXISTS (SELECT 1 FROM public.phone_sessions p
+                            WHERE p.family_id=r.family_id AND NOT p.revoked
+                            AND p.expires_at>(CURRENT_TIMESTAMP AT TIME ZONE 'UTC'))''',
+                        (job['registration_id'],job['family_id']))
+                else:
+                    cur.execute('''SELECT r.fcm_token FROM public.jcloud_push_registrations r
+                        WHERE r.id=%s AND r.user_id=%s AND r.family_id=%s
+                          AND r.state='active' AND r.fcm_token IS NOT NULL
+                          AND EXISTS (SELECT 1 FROM public.phone_sessions p
+                            WHERE p.user_id=r.user_id AND p.family_id=r.family_id AND NOT p.revoked
+                            AND p.expires_at>(CURRENT_TIMESTAMP AT TIME ZONE 'UTC'))''',
+                        (job['registration_id'],job['user_id'],job['family_id']))
                 row=cur.fetchone()
                 return ('send',row['fcm_token']) if row else ('suppressed',None)
             if job['kind'] != 'b1_test':
