@@ -1413,26 +1413,7 @@ def try_pair_device(
         return new_device
 
     # -----------------------------------------------------
-    # Device belongs to another account
-    # -----------------------------------------------------
-
-    if existing.user_id != user.id:
-
-        logger.warning(
-            "Device token reuse across accounts blocked " "(device_id=%s).", existing.id
-        )
-
-        raise HTTPException(
-            status_code=403,
-            detail=("This device is already paired " "to a different account."),
-        )
-
-    # -----------------------------------------------------
-    # Device was revoked
-    # -----------------------------------------------------
-
-    # -----------------------------------------------------
-    # Previously revoked locally
+    # Device was revoked (allow reclaim by any user)
     # -----------------------------------------------------
 
     if not existing.is_active:
@@ -1447,12 +1428,29 @@ def try_pair_device(
 
         existing.is_active = True
 
+        existing.user_id = user.id
+
         existing.device_name = device_name or existing.device_name or "Unnamed device"
 
         db.commit()
         db.refresh(existing)
 
         return existing
+
+    # -----------------------------------------------------
+    # Device belongs to another account (and is active)
+    # -----------------------------------------------------
+
+    if existing.user_id != user.id:
+
+        logger.warning(
+            "Device token reuse across accounts blocked " "(device_id=%s).", existing.id
+        )
+
+        raise HTTPException(
+            status_code=403,
+            detail=("This device is already paired " "to a different account."),
+        )
 
     # -----------------------------------------------------
     # Update device name if necessary
