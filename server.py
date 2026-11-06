@@ -18,7 +18,7 @@ import sys
 import threading
 import uuid
 import winreg
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 import psutil
@@ -60,6 +60,30 @@ from sqlalchemy.orm import (
     relationship,
     sessionmaker,
 )
+
+# =========================================================
+# D56 cleanup: timezone-aware UTC "now"
+# =========================================================
+
+
+def _utcnow() -> datetime:
+    """Replacement for the deprecated datetime.utcnow().
+
+    datetime.utcnow() is scheduled for removal in a future Python
+    version, but its NAIVE UTC value is what every comparison and
+    every SQLAlchemy DateTime column in this server relies on.
+    ``datetime.now(timezone.utc)`` is the non-deprecated way to
+    get the same instant; dropping the tzinfo keeps the stored and
+    compared values naive exactly as before, so nothing downstream
+    (DB rows, session expiry checks, pairing TTLs) changes.
+
+    Call ``_utcnow()`` everywhere in this file instead of
+    ``datetime.utcnow()`` - including as a bare reference such as
+    ``Column(DateTime, default=_utcnow)``.
+    """
+
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
 
 # =========================================================
 # App Directory Resolution
@@ -246,7 +270,7 @@ PAIRING_CODE_TTL = timedelta(minutes=5)
 
 _pairing_code = f"{secrets.randbelow(1_000_000):06d}"
 
-_pairing_code_expires_at = datetime.utcnow() + PAIRING_CODE_TTL
+_pairing_code_expires_at = _utcnow() + PAIRING_CODE_TTL
 
 
 # =========================================================
@@ -525,7 +549,7 @@ PAIRING_CODE_TTL = timedelta(minutes=5)
 
 _pairing_code = f"{secrets.randbelow(1_000_000):06d}"
 
-_pairing_code_expires_at = datetime.utcnow() + PAIRING_CODE_TTL
+_pairing_code_expires_at = _utcnow() + PAIRING_CODE_TTL
 
 
 # =========================================================
@@ -557,7 +581,7 @@ class UserModel(Base):
 
     password_salt = Column(String, nullable=False)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=_utcnow)
 
     devices = relationship("DeviceModel", back_populates="owner")
 
@@ -575,7 +599,7 @@ class DeviceModel(Base):
 
     is_active = Column(Boolean, default=True)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=_utcnow)
 
     user_id = Column(Integer, ForeignKey("users.id"))
 
@@ -593,7 +617,7 @@ class SessionModel(Base):
 
     device_id = Column(Integer, ForeignKey("devices.id"), nullable=True)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=_utcnow)
 
     expires_at = Column(DateTime, nullable=False)
 
@@ -783,7 +807,7 @@ def get_pairing_code():
     global _pairing_code
     global _pairing_code_expires_at
 
-    now = datetime.utcnow()
+    now = _utcnow()
 
     if now >= _pairing_code_expires_at:
 
@@ -857,7 +881,7 @@ def check_pairing_attempt(pairing_code: str, source: str = "unknown"):
 
     with _pairing_security_lock:
 
-        now = datetime.utcnow()
+        now = _utcnow()
 
         _prune_pairing_sources(now)
 
@@ -1058,7 +1082,7 @@ def _load_or_create_lan_certificate() -> str:
 
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "J-Cloud laptop")])
 
-    now = datetime.utcnow()
+    now = _utcnow()
 
     cert = (
         x509.CertificateBuilder()
@@ -1134,7 +1158,7 @@ def _raise_if_source_locked(source: str) -> None:
 
     with _pairing_security_lock:
 
-        now = datetime.utcnow()
+        now = _utcnow()
 
         entry = _pairing_sources.get(source)
 
@@ -1163,7 +1187,7 @@ def _record_pairing_failure(source: str) -> bool:
 
     with _pairing_security_lock:
 
-        now = datetime.utcnow()
+        now = _utcnow()
 
         _prune_pairing_sources(now)
 
@@ -1205,7 +1229,7 @@ def _get_live_pair_session(session_id: str, source: str) -> dict:
     if session is None:
         raise _pair_session_ended_error()
 
-    if datetime.utcnow() >= session["expires"]:
+    if _utcnow() >= session["expires"]:
         _pair_session = None
         raise _pair_session_ended_error()
 
@@ -1281,7 +1305,7 @@ def _current_check_code_text() -> Optional[str]:
         if (
             session is None
             or session["code"] is None
-            or datetime.utcnow() >= session["expires"]
+            or _utcnow() >= session["expires"]
         ):
             return None
 
@@ -1457,7 +1481,7 @@ def issue_session(db: Session, user_id: int, device_id: Optional[int] = None) ->
         token=token,
         user_id=user_id,
         device_id=device_id,
-        expires_at=(datetime.utcnow() + SESSION_LIFETIME),
+        expires_at=(_utcnow() + SESSION_LIFETIME),
     )
 
     db.add(session)
@@ -1502,7 +1526,7 @@ def require_auth(
     # Session expiration
     # -----------------------------------------------------
 
-    if session.expires_at < datetime.utcnow():
+    if session.expires_at < _utcnow():
 
         db.delete(session)
         db.commit()
@@ -1562,41 +1586,45 @@ def require_auth(
                 ),
             )
 
+        # -------------------------------------------------
+        # D56: a LAN request must not wait on the online backend
+        # on EVERY request. Each verification costs up to 10s when
+        # the online backend is slow (twice that when the access
+        # token needs a refresh), which blew past the phone's 15s
+        # request timeout and produced "TimeoutException" and
+        # "Connection closed before full header" errors in the app.
+        #
+        # A local request therefore skips the synchronous online
+        # re-check while a fresh cached ACTIVE verdict exists for
+        # its device - the same grace the outage fallback below
+        # already grants. It pays the online round trip at most
+        # once per DEVICE_STATUS_GRACE_SECONDS.
+        #
+        # A remote request keeps the strict rule: verified against
+        # the online backend on every request, never granted
+        # grace. A stale cache can never promote a revoked device,
+        # because a non-active verdict is still handled exactly
+        # as before whenever the check does run.
+        # -------------------------------------------------
+
+        skip_online_status_check = (
+            not is_remote_cloudflare_request(request)
+            and _cached_device_status(device_id) == "active"
+        )
+
         try:
 
-            status_response = requests.get(
-                f"{ONLINE_BACKEND_URL}/api/v1/devices/" f"{device_id}/status",
-                headers={"Authorization": f"Bearer {_online_user_token}"},
-                timeout=10,
-            )
+            if skip_online_status_check:
 
-            # -------------------------------------------------
-            # Access token expired → refresh and retry
-            # -------------------------------------------------
-
-            if status_response.status_code == 401:
-
-                logger.info(
-                    "Online access token expired while "
-                    "checking device status. Refreshing..."
+                logger.debug(
+                    "Online device status re-check skipped on fresh cached "
+                    "ACTIVE verdict for device_id=%s.",
+                    device_id,
                 )
 
-                if not refresh_online_access_token():
+                online_status = "active"
 
-                    logger.warning(
-                        "Unable to refresh online access "
-                        "token while checking device status."
-                    )
-
-                    raise CodedHTTPException(
-                        status_code=503,
-                        code="laptop_signin_renew_failed",
-                        detail=(
-                            "This laptop couldn't renew its sign-in to your My Cloud "
-                            "account. Check the laptop's internet connection. If this "
-                            "keeps happening, pair the laptop again."
-                        ),
-                    )
+            else:
 
                 status_response = requests.get(
                     f"{ONLINE_BACKEND_URL}/api/v1/devices/" f"{device_id}/status",
@@ -1604,30 +1632,64 @@ def require_auth(
                     timeout=10,
                 )
 
-            # -------------------------------------------------
-            # Online backend must successfully verify device
-            # -------------------------------------------------
+                # ---------------------------------------------
+                # Access token expired → refresh and retry
+                # ---------------------------------------------
 
-            if status_response.status_code != 200:
+                if status_response.status_code == 401:
 
-                logger.warning(
-                    "Online device status check failed: " "%s - %s",
-                    status_response.status_code,
-                    status_response.text,
-                )
+                    logger.info(
+                        "Online access token expired while "
+                        "checking device status. Refreshing..."
+                    )
 
-                raise CodedHTTPException(
-                    status_code=503,
-                    code="online_error",
-                    detail=(
-                        "My Cloud online couldn't confirm this phone right now. Try "
-                        "again in a moment."
-                    ),
-                )
+                    if not refresh_online_access_token():
 
-            online_device = status_response.json()
+                        logger.warning(
+                            "Unable to refresh online access "
+                            "token while checking device status."
+                        )
 
-            online_status = online_device.get("status")
+                        raise CodedHTTPException(
+                            status_code=503,
+                            code="laptop_signin_renew_failed",
+                            detail=(
+                                "This laptop couldn't renew its sign-in to your My Cloud "
+                                "account. Check the laptop's internet connection. If this "
+                                "keeps happening, pair the laptop again."
+                            ),
+                        )
+
+                    status_response = requests.get(
+                        f"{ONLINE_BACKEND_URL}/api/v1/devices/" f"{device_id}/status",
+                        headers={"Authorization": f"Bearer {_online_user_token}"},
+                        timeout=10,
+                    )
+
+                # ---------------------------------------------
+                # Online backend must successfully verify device
+                # ---------------------------------------------
+
+                if status_response.status_code != 200:
+
+                    logger.warning(
+                        "Online device status check failed: " "%s - %s",
+                        status_response.status_code,
+                        status_response.text,
+                    )
+
+                    raise CodedHTTPException(
+                        status_code=503,
+                        code="online_error",
+                        detail=(
+                            "My Cloud online couldn't confirm this phone right now. Try "
+                            "again in a moment."
+                        ),
+                    )
+
+                online_device = status_response.json()
+
+                online_status = online_device.get("status")
 
             # -------------------------------------------------
             # Device has been revoked online
@@ -3067,104 +3129,6 @@ def get_tunnel_url_endpoint(current_user: dict = Depends(require_auth)):
     return {"tunnel_url": get_tunnel_url()}
 
 
-@app.get("/api/v1/system/info")
-def get_system_info(current_user: dict = Depends(require_auth)):
-    """Get system information including CPU, RAM, disk, and Windows info."""
-    try:
-        # CPU info
-        cpu_percent = psutil.cpu_percent(interval=0.5)
-        cpu_count_logical = psutil.cpu_count(logical=True)
-        cpu_count_physical = psutil.cpu_count(logical=False)
-        
-        # Get CPU model name (Windows)
-        cpu_model = "Unknown"
-        try:
-            import platform
-            cpu_model = platform.processor() or "Unknown"
-        except:
-            pass
-
-        # RAM info
-        ram = psutil.virtual_memory()
-        ram_total = ram.total
-        ram_used = ram.used
-        ram_available = ram.available
-        ram_percent = ram.percent
-
-        # Disk info for all drives
-        disks = []
-        partitions = psutil.disk_partitions(all=False)
-        for partition in partitions:
-            try:
-                usage = psutil.disk_usage(partition.mountpoint)
-                disks.append({
-                    "device": partition.device,
-                    "mountpoint": partition.mountpoint,
-                    "fstype": partition.fstype,
-                    "total_bytes": usage.total,
-                    "used_bytes": usage.used,
-                    "free_bytes": usage.free,
-                    "usage_percent": round((usage.used / usage.total) * 100, 1) if usage.total > 0 else 0,
-                })
-            except (PermissionError, OSError):
-                # Skip drives that can't be accessed
-                continue
-
-        # Windows info
-        windows_version = "Unknown"
-        windows_build = "Unknown"
-        windows_edition = "Unknown"
-        computer_name = "Unknown"
-        
-        try:
-            import platform
-            windows_version = platform.version() or "Unknown"
-            windows_build = platform.release() or "Unknown"
-            # Get Windows edition
-            try:
-                import winreg
-                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as key:
-                    try:
-                        windows_edition = winreg.QueryValueEx(key, "ProductName")[0]
-                    except:
-                        pass
-            except:
-                pass
-            computer_name = platform.node() or "Unknown"
-        except:
-            pass
-
-        return {
-            "username": current_user.get("email", "Unknown"),
-            "laptop_name": computer_name,
-            "os": f"Windows {windows_version}",
-            "reactivation_required": False,
-            "device_id": current_user.get("device_id", ""),
-            "cpu": {
-                "model": cpu_model,
-                "usage_percent": cpu_percent,
-                "cores_physical": cpu_count_physical,
-                "cores_logical": cpu_count_logical,
-            },
-            "ram": {
-                "total_bytes": ram_total,
-                "used_bytes": ram_used,
-                "available_bytes": ram_available,
-                "usage_percent": ram_percent,
-            },
-            "disk": disks,
-            "windows": {
-                "version": windows_version,
-                "build": windows_build,
-                "edition": windows_edition,
-                "computer_name": computer_name,
-            },
-        }
-    except Exception as e:
-        print(f"Error getting system info: {e}")
-        raise HTTPException(status_code=500, detail="Failed to get system info")
-
-
 @app.get("/api/v1/storage")
 def get_storage_info(current_user: UserModel = Depends(require_auth)):
 
@@ -4562,7 +4526,7 @@ def pair_start(request: Request):
         "source": source,
         "nonce": laptop_nonce,
         "code": None,
-        "expires": datetime.utcnow() + PAIR_SESSION_TTL,
+        "expires": _utcnow() + PAIR_SESSION_TTL,
         "wrong": 0,
     }
 
@@ -6840,9 +6804,9 @@ class ExportJobModel(Base):
 
     session_saved = Column(Boolean, default=False)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=_utcnow)
 
-    updated_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=_utcnow)
 
 
 # Additive: creates only the new table, leaves every other table as it is.
@@ -7015,7 +6979,7 @@ def _export_update(job_id: str, **fields) -> None:
             return
         for key, value in fields.items():
             setattr(job, key, value)
-        job.updated_at = datetime.utcnow()
+        job.updated_at = _utcnow()
         db.commit()
     finally:
         db.close()
@@ -7536,7 +7500,7 @@ def _export_run(job_id: str, resume: bool = False) -> None:
                 "sent_bytes": row.sent_bytes or 0,
             }
             row.status = "running"
-            row.updated_at = datetime.utcnow()
+            row.updated_at = _utcnow()
             db.commit()
         finally:
             db.close()
@@ -7823,7 +7787,7 @@ def cancel_export(
 
     job.status = "cancelled"
     job.message = "Cancelled."
-    job.updated_at = datetime.utcnow()
+    job.updated_at = _utcnow()
     db.commit()
     _export_forget_session(job_id)
 
@@ -7860,12 +7824,12 @@ def startup_resume_exports():
                 job.message = (
                     "The laptop restarted before the save finished. Start it again."
                 )
-                job.updated_at = datetime.utcnow()
+                job.updated_at = _utcnow()
                 _export_forget_session(job.id)
                 continue
 
             job.status = "queued"
-            job.updated_at = datetime.utcnow()
+            job.updated_at = _utcnow()
             _export_runtime[job.id] = {
                 "url": url,
                 "cancel": threading.Event(),
@@ -7932,27 +7896,6 @@ def get_system_info(current_user: UserModel = Depends(require_auth)):
             "usage_percent": 0.0,
         }
 
-    # Disk information
-    disk_info = []
-    try:
-        for partition in psutil.disk_partitions(all=False):
-            try:
-                usage = psutil.disk_usage(partition.mountpoint)
-                disk_info.append({
-                    "device": partition.device,
-                    "mountpoint": partition.mountpoint,
-                    "fstype": partition.fstype,
-                    "total_bytes": usage.total,
-                    "used_bytes": usage.used,
-                    "free_bytes": usage.free,
-                    "usage_percent": round((usage.used / usage.total) * 100, 1) if usage.total > 0 else 0.0,
-                })
-            except (PermissionError, OSError):
-                # Skip partitions we can't access
-                continue
-    except Exception as e:
-        logger.warning("Could not get disk info: %s", e)
-
     # Windows information
     windows_info = {}
     try:
@@ -7988,7 +7931,6 @@ def get_system_info(current_user: UserModel = Depends(require_auth)):
         "device_id": get_or_create_device_id(),
         "cpu": cpu_info,
         "ram": ram_info,
-        "disk": disk_info,
         "windows": windows_info,
     }
 
@@ -8729,7 +8671,18 @@ if __name__ == "__main__":
     servers = [
         (
             uvicorn.Server(
-                uvicorn.Config(app, host=HTTP_BIND_HOST, port=8000, reload=False)
+                uvicorn.Config(
+                    app,
+                    host=HTTP_BIND_HOST,
+                    port=8000,
+                    reload=False,
+                    # D56: keep idle keep-alive connections open longer
+                    # than the phone's connection pool reuses them for,
+                    # so the app stops hitting "Connection closed before
+                    # full header was received" when the 5s default
+                    # keep-alive window races a re-used connection.
+                    timeout_keep_alive=90,
+                )
             ),
             "HTTP on port 8000",
         )
@@ -8749,6 +8702,10 @@ if __name__ == "__main__":
                         # in the HTTP server.
                         lifespan="off",
                         reload=False,
+                        # D56: same rationale as the HTTP server above -
+                        # a re-used pooled connection must not be closed
+                        # by the server mid-request.
+                        timeout_keep_alive=90,
                     )
                 ),
                 f"HTTPS on port {LAN_HTTPS_PORT}",
