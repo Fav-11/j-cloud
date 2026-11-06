@@ -20,6 +20,7 @@ $Logs      = Join-Path $Root 'logs'
 $RunnerLog = Join-Path $Logs 'background_runner.log'
 $PidFile   = Join-Path $Logs 'server.pid'
 $StopFlag  = Join-Path $Logs 'stop_requested.flag'
+$RestartFlag = Join-Path $Logs 'restart_requested.flag'
 $Note      = Join-Path ([Environment]::GetFolderPath('Desktop')) 'JCLOUD_SERVER_STOPPED.txt'
 
 if (-not (Test-Path $Logs)) {
@@ -75,6 +76,7 @@ $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONUNBUFFERED = '1'
 
 Remove-Item $StopFlag -ErrorAction SilentlyContinue
+Remove-Item $RestartFlag -ErrorAction SilentlyContinue
 Remove-Item $Note -ErrorAction SilentlyContinue
 
 $crashes = New-Object System.Collections.Generic.List[datetime]
@@ -110,8 +112,21 @@ try {
 
         if (Test-Path $StopFlag) {
             Remove-Item $StopFlag -ErrorAction SilentlyContinue
+            Remove-Item $RestartFlag -ErrorAction SilentlyContinue
             Write-RunnerLog 'Stop was requested. Not restarting.'
             break
+        }
+
+        # A tray restart rebuilds the server inside its own process, so the
+        # flag is normally cleared before the process exits. If the process
+        # did stop during that restart, start it again at once and do not
+        # count it as a crash: the 5-in-10-minutes limit and the 10 second
+        # delay belong to unexpected crashes only.
+        if (Test-Path $RestartFlag) {
+            Remove-Item $RestartFlag -ErrorAction SilentlyContinue
+            Stop-OrphanTunnel
+            Write-RunnerLog 'Server stopped during a tray restart. Starting it again now.'
+            continue
         }
 
         if ($code -eq 0) {

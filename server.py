@@ -25,6 +25,7 @@ import psutil
 
 import pystray
 import requests
+from jcloud_restart import RestartController, probe_health, run_server_loop
 from fastapi import (
     Depends,
     FastAPI,
@@ -2755,12 +2756,221 @@ def stop_cloudflare_tunnel():
 
     _tunnel_process = None
 
+    # A restart starts a replacement tunnel. Clear the old URL so the
+    # replacement's URL is published instead of being ignored as busy.
+    _set_tunnel_url(None)
+
 
 # =========================================================
 # System Tray
 # =========================================================
 
 _tray_icon: pystray.Icon | None = None
+
+# =========================================================
+# Controlled restart (system tray)
+# =========================================================
+
+# The serve loop publishes its current uvicorn servers here so the tray
+# can ask them to stop gracefully. The process itself (and therefore the
+# tray icon) stays alive across the restart.
+_SERVERS_LOCK = threading.Lock()
+_active_servers: list = []
+
+# Set when the tray accepts a restart, cleared once the old servers have
+# stopped and the loop is ready to start again.
+_restart_pending = threading.Event()
+
+# Also written to disk: the Windows runner uses it as a fallback if this
+# process dies during a requested restart (it then starts it again at
+# once instead of treating the exit as a crash).
+_RESTART_FLAG = os.path.join(LOG_DIR, "restart_requested.flag")
+_RESTART_LOG = os.path.join(LOG_DIR, "server_restart.log")
+_HEALTH_URL = "http://127.0.0.1:8000/api/v1/health"
+
+
+def _current_servers() -> list:
+
+    with _SERVERS_LOCK:
+        return list(_active_servers)
+
+
+def _write_restart_log(message: str) -> None:
+
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        line = f"{datetime.now().isoformat(timespec='seconds')} {message}\n"
+        with open(_RESTART_LOG, "a", encoding="utf-8") as handle:
+            handle.write(line)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Could not write the restart log: %s", exc)
+
+
+def _notify_tray(message: str, title: str = "J-Cloud Server") -> None:
+
+    icon = _tray_icon
+
+    if icon is None:
+        return
+
+    try:
+        icon.notify(message, title)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not show the tray notification: %s", exc)
+
+
+_restart_controller = RestartController(
+    servers_provider=_current_servers,
+    probe=lambda: probe_health(_HEALTH_URL),
+    notify=_notify_tray,
+    log=logger.info,
+)
+
+
+def _confirm_server_restart() -> bool:
+    """Native Yes/No confirmation, matching the tray's other dialogs."""
+
+    try:
+        result = ctypes.windll.user32.MessageBoxW(
+            0,
+            "Restart the J-Cloud server now?\n\n"
+            "Transfers that are running may be interrupted.",
+            "J-Cloud Server",
+            0x00000004 | 0x00000020,  # MB_YESNO | MB_ICONQUESTION
+        )
+        return result == 6  # IDYES
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Could not show the restart confirmation: %s", exc)
+        return False
+
+
+def _begin_server_restart(reason: str) -> tuple[bool, str]:
+    """Start a restart unless one is already running.
+
+    Shared by the tray item and the phone endpoint. The caller has
+    already asked the user for confirmation.
+    """
+
+    accepted, why = _restart_controller.request()
+
+    if not accepted:
+        return False, why
+
+    _restart_pending.set()
+
+    try:
+        with open(_RESTART_FLAG, "w", encoding="utf-8") as handle:
+            handle.write(datetime.now().isoformat(timespec="seconds"))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not write the restart flag: %s", exc)
+
+    _write_restart_log(f"Restart requested by {reason}.")
+
+    icon = _tray_icon
+
+    if icon is not None:
+        try:
+            icon.title = "J-Cloud Server - restarting..."
+            icon.update_menu()
+        except Exception:  # noqa: BLE001
+            pass
+
+    return True, ""
+
+
+def _on_tray_restart_server(icon, item):
+
+    if _restart_controller.busy:
+        return
+
+    if not _confirm_server_restart():
+        logger.info("Restart cancelled by the user.")
+        return
+
+    accepted, reason = _begin_server_restart("the system tray")
+
+    if not accepted:
+        logger.warning("Restart refused: %s", reason)
+        _notify_tray(reason)
+
+
+def _report_server_restarted() -> None:
+    """B2f: tell the online backend this laptop's server came back.
+
+    The account's other paired phones then get one generic push. Sends
+    only the laptop id and a random restart id - no reason, address or
+    session data. Best-effort, in its own thread: a failure here can
+    never delay or undo the restart.
+    """
+
+    def send():
+        try:
+            if not _online_user_token:
+                return
+
+            url = f"{ONLINE_BACKEND_URL}/api/v1/notifications/b2/laptop-restart"
+            body = {
+                "device_id": get_or_create_device_id(),
+                "restart_id": uuid.uuid4().hex,
+            }
+
+            def post():
+                return requests.post(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {_online_user_token}",
+                        "Content-Type": "application/json",
+                    },
+                    json=body,
+                    timeout=10,
+                )
+
+            response = post()
+            if response.status_code == 401 and refresh_online_access_token():
+                response = post()
+            if response.status_code not in (200, 202):
+                logger.info(
+                    "Restart notice not queued (HTTP %s)", response.status_code
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.info("Restart notice not sent (%s)", type(e).__name__)
+
+    try:
+        threading.Thread(target=send, name="restart-notice", daemon=True).start()
+    except Exception as e:  # noqa: BLE001
+        logger.info("Restart notice not started (%s)", type(e).__name__)
+
+
+def _verify_restart() -> None:
+    """Health-check the restarted server, then clear the restart state."""
+
+    healthy = _restart_controller.verify()
+
+    if healthy:
+        try:
+            os.remove(_RESTART_FLAG)
+        except FileNotFoundError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not clear the restart flag: %s", exc)
+
+        # Only a healthy server is announced to the other devices.
+        _report_server_restarted()
+
+    _write_restart_log(
+        "Restart verified; the server is healthy."
+        if healthy
+        else "Restart failed; the server did not pass its health check."
+    )
+
+    icon = _tray_icon
+
+    if icon is not None:
+        try:
+            icon.title = "J-Cloud Server"
+            icon.update_menu()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _make_tray_image() -> Image.Image:
@@ -2777,6 +2987,9 @@ def _make_tray_image() -> Image.Image:
 
 
 def _tray_status_text() -> str:
+
+    if _restart_controller.busy:
+        return "Restarting the server..."
 
     tunnel = get_tunnel_url()
 
@@ -2878,19 +3091,30 @@ def _on_tray_show_pairing_code(icon, item):
         logger.error("Could not display the pairing code: %s", e)
 
 
-def start_tray_icon():
+def _build_tray_menu() -> "pystray.Menu":
 
-    global _tray_icon
-
-    menu = pystray.Menu(
+    return pystray.Menu(
         pystray.MenuItem(lambda item: _tray_status_text(), None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Show pairing code", _on_tray_show_pairing_code),
         pystray.MenuItem("Copy remote URL", _on_tray_copy_tunnel_url),
         pystray.MenuItem("Open logs folder", _on_tray_open_logs),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem(
+            "Restart Server",
+            _on_tray_restart_server,
+            enabled=lambda item: not _restart_controller.busy,
+        ),
+        pystray.Menu.SEPARATOR,
         pystray.MenuItem("Quit J-Cloud Server", _on_tray_quit),
     )
+
+
+def start_tray_icon():
+
+    global _tray_icon
+
+    menu = _build_tray_menu()
 
     _tray_icon = pystray.Icon("j_cloud", _make_tray_image(), "J-Cloud Server", menu)
 
@@ -8395,6 +8619,28 @@ def set_power_lid_mode(
     return {"lid": lid}
 
 
+@app.post("/api/v1/system/restart", status_code=202)
+async def restart_laptop_server(current_user: UserModel = Depends(require_auth)):
+    """Restart the laptop server from the paired phone.
+
+    The reply leaves before the graceful shutdown starts: uvicorn waits
+    for in-flight requests, so the phone receives the 202. The tray
+    health-checks the replacement and notifies on the laptop. A second
+    request while the restart runs is refused with 409.
+    """
+
+    accepted, reason = _begin_server_restart("the My Cloud app")
+
+    if not accepted:
+        raise CodedHTTPException(
+            status_code=409,
+            code="restart_in_progress",
+            detail=reason,
+        )
+
+    return {"status": "restarting"}
+
+
 @app.post("/api/v1/system/reactivate")
 def reactivate_laptop(current_user: UserModel = Depends(require_auth)):
 
@@ -8646,27 +8892,18 @@ async def _serve_all(servers) -> None:
 # Start Server
 # =========================================================
 
-if __name__ == "__main__":
 
-    print()
+def _build_uvicorn_servers(run_startup: bool):
+    """The HTTP (and optional HTTPS) servers with the usual settings.
 
-    print("================================")
-
-    # S9 Stage 3: pairing uses a check code made per request.
-    print("To pair a phone: in the My Cloud app tap Start pairing.")
-
-    print("The check code appears in a pop-up and in the tray.")
-
-    print("================================")
-
-    print()
-
-    import asyncio
+    Only the first build runs the FastAPI startup events. A tray restart
+    keeps the tunnel, tray icon and background workers running, so those
+    one-time steps must not run twice.
+    """
 
     import uvicorn
 
-    # S9: the laptop's own key and certificate for same-Wi-Fi HTTPS.
-    init_lan_certificate()
+    lifespan = "on" if run_startup else "off"
 
     servers = [
         (
@@ -8675,6 +8912,7 @@ if __name__ == "__main__":
                     app,
                     host=HTTP_BIND_HOST,
                     port=8000,
+                    lifespan=lifespan,
                     reload=False,
                     # D56: keep idle keep-alive connections open longer
                     # than the phone's connection pool reuses them for,
@@ -8712,4 +8950,71 @@ if __name__ == "__main__":
             )
         )
 
-    asyncio.run(_serve_all(servers))
+    return servers
+
+
+def _serve_forever() -> None:
+    """Serve, then serve again after a tray restart, in this process.
+
+    A restart stops the old uvicorn servers gracefully, stops the tunnel,
+    starts a fresh tunnel, and serves again with the same configuration.
+    The process, the tray icon and the Windows runner are untouched, so
+    no second server can ever be started.
+    """
+
+    import asyncio
+
+    def _publish(servers) -> None:
+
+        with _SERVERS_LOCK:
+            _active_servers[:] = [server for server, _label in servers]
+
+    def _clear() -> None:
+
+        with _SERVERS_LOCK:
+            _active_servers.clear()
+
+    def _start_tunnel() -> None:
+
+        start_cloudflare_tunnel(local_port=8000)
+
+    def _log_restart(message: str) -> None:
+
+        logger.info(message)
+        _write_restart_log(message)
+
+    run_server_loop(
+        build_servers=_build_uvicorn_servers,
+        serve=lambda servers: asyncio.run(_serve_all(servers)),
+        publish_servers=_publish,
+        clear_servers=_clear,
+        restart_pending=_restart_pending,
+        start_tunnel=_start_tunnel,
+        stop_tunnel=stop_cloudflare_tunnel,
+        verify_restart=_verify_restart,
+        run_in_background=lambda target: threading.Thread(
+            target=target, daemon=True
+        ).start(),
+        log=_log_restart,
+    )
+
+
+if __name__ == "__main__":
+
+    print()
+
+    print("================================")
+
+    # S9 Stage 3: pairing uses a check code made per request.
+    print("To pair a phone: in the My Cloud app tap Start pairing.")
+
+    print("The check code appears in a pop-up and in the tray.")
+
+    print("================================")
+
+    print()
+
+    # S9: the laptop's own key and certificate for same-Wi-Fi HTTPS.
+    init_lan_certificate()
+
+    _serve_forever()

@@ -37,6 +37,11 @@ class LaptopPresence(BaseModel):
     device_id: str
     state: str
 
+
+class LaptopRestart(BaseModel):
+    device_id: str
+    restart_id: str
+
 logger = logging.getLogger("jcloud.notifications")
 MAX_PHONES = 10
 EVENT_LIFETIME_MINUTES = 60
@@ -136,6 +141,16 @@ DEVICE_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 LAPTOP_EVENTS_PER_HOUR = 120
 
 
+def enqueue_server_restarted(cursor, user_id, device_id, restart_id):
+    """Never raises. Source key is per laptop + restart, so retries dedupe."""
+    try:
+        return _enqueue(cursor, "server_restarted", user_id,
+                        "restart:" + device_id + ":" + restart_id)
+    except Exception:
+        logger.warning("Restart notification was not queued for user_id=%s.", user_id)
+        return 0
+
+
 def enqueue_cloud_save(cursor, user_id, device_id, job_id, outcome):
     """Never raises. Source key is per laptop + job, so laptop retries dedupe."""
     try:
@@ -186,6 +201,35 @@ def install_laptop_events(app, get_current_user, get_db):
                     raise HTTPException(status_code=403,
                                         detail="This laptop is not active on this account.")
                 queued = enqueue_cloud_save(cur, uid, req.device_id, req.job_id, req.outcome)
+        return {"queued": queued}
+
+    # B2f: the laptop restarted its server and passed its health check.
+    # Other paired phones get one generic notice; the laptop itself and the
+    # triggering device keep their own in-app feedback. The payload carries
+    # only {device_id, restart_id} - no reason, address or session data.
+    @app.post("/api/v1/notifications/b2/laptop-restart", status_code=202)
+    def laptop_restart(req: LaptopRestart, user=Depends(get_current_user)):
+        if (DEVICE_ID.fullmatch(req.device_id) is None
+                or JOB_ID.fullmatch(req.restart_id) is None):
+            raise HTTPException(status_code=400, detail="Invalid laptop restart event.")
+        uid = user.get("user_id") if isinstance(user, dict) else None
+        if type(uid) is not int or uid < 1:
+            raise HTTPException(status_code=401, detail="Not authenticated.")
+        if not allow(uid):
+            raise HTTPException(status_code=429, detail="Too many laptop events.")
+        from jcloud_notification_outbox import enabled, worker_key
+        if not enabled() or worker_key() is None:
+            return {"queued": 0}
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT 1 FROM devices
+                    WHERE device_id=%s AND user_id=%s AND status='active'""",
+                    (req.device_id, uid))
+                if cur.fetchone() is None:
+                    raise HTTPException(status_code=403,
+                                        detail="This laptop is not active on this account.")
+                queued = enqueue_server_restarted(
+                    cur, uid, req.device_id, req.restart_id)
         return {"queued": queued}
 
 
