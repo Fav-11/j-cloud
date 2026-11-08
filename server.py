@@ -1606,9 +1606,17 @@ def require_auth(
         # as before whenever the check does run.
         # -------------------------------------------------
 
+        # Relay traffic (X-JCloud-Relay) is tunneled through the laptop's
+        # own relay client — it's local traffic, not public internet.
+        # Grant it the same cached-status grace as LAN requests.
+        is_relay_request = bool(request.headers.get("X-JCloud-Relay"))
+
         skip_online_status_check = (
-            not is_remote_cloudflare_request(request)
-            and _cached_device_status(device_id) == "active"
+            _cached_device_status(device_id) == "active"
+            and (
+                not is_remote_cloudflare_request(request)
+                or is_relay_request
+            )
         )
 
         try:
@@ -1774,13 +1782,17 @@ def require_auth(
             # ---------------------------------------------
 
             if (
-                not is_remote_cloudflare_request(request)
+                (
+                    not is_remote_cloudflare_request(request)
+                    or is_relay_request
+                )
                 and _cached_device_status(device_id) == "active"
             ):
 
                 logger.info(
-                    "Online backend unreachable; allowing LAN access "
+                    "Online backend unreachable; allowing %s access "
                     "on cached device status for device_id=%s.",
+                    "relay" if is_relay_request else "LAN",
                     device_id,
                 )
 
@@ -1938,7 +1950,7 @@ def is_remote_cloudflare_request(request: Request) -> bool:
 # Cloudflare Quick Tunnel Manager
 # =========================================================
 
-CLOUDFLARED_BINARY = "cloudflared"
+CLOUDFLARED_BINARY = os.path.join(APP_DIR, "cloudflared.exe")
 
 # Set when cloudflared is absent, so the tray can say WHY remote
 # access is unavailable rather than showing a vague status.
@@ -3551,6 +3563,10 @@ def require_subscription_access(
     request: Request, current_user: UserModel = Depends(require_auth)
 ) -> UserModel:
 
+    # Relay traffic is tunneled local traffic — use cached subscription
+    # like LAN, not force-closed remote checks.
+    is_relay_request = bool(request.headers.get("X-JCloud-Relay"))
+
     # Normal check:
     # Local access can use the existing subscription-cache behavior.
     subscription = get_online_subscription_status()
@@ -3558,7 +3574,7 @@ def require_subscription_access(
     # Remote Cloudflare access:
     # Always perform a fresh check and fail closed if the
     # Online Backend cannot verify the subscription.
-    if is_remote_cloudflare_request(request):
+    if is_remote_cloudflare_request(request) and not is_relay_request:
 
         subscription = get_online_subscription_status(
             force=True,

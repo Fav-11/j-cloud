@@ -6877,6 +6877,17 @@ RELAY_REVOCATION_RETENTION_HOURS = _int_env(
     "RELAY_REVOCATION_RETENTION_HOURS", 24
 )
 
+# Per-user cap on GENUINELY pending relay sessions. A phone losing
+# connectivity right after "create session" used to spam the pending
+# table; this bounds the damage without touching established sessions.
+# Counting excludes expired / redeemed / revoked rows, so old zombies
+# never block new sessions. When a create would exceed the cap, the
+# OLDEST pending rows are purged (the cleanup the phone now performs
+# itself too, via DELETE /api/v1/relay/sessions/{id}).
+RELAY_MAX_PENDING_SESSIONS_PER_USER = max(
+    1, _int_env("RELAY_MAX_PENDING_SESSIONS_PER_USER", 3)
+)
+
 
 class RelaySessionCreate(BaseModel):
     role: str                # 'phone' | 'laptop' - the CALLER's role
@@ -7105,6 +7116,57 @@ def create_relay_session(
                     (body.device_id, body.peer_device_id),
                 )
 
+                # Per-user pending cap (P2). Locking the user row makes
+                # concurrent creates for the same account serialize, so
+                # the count-then-purge below is atomic. Only rows still
+                # genuinely pending (not expired, not redeemed, not
+                # revoked) consume the cap - old zombies never block a
+                # fresh session.
+                cursor.execute(
+                    "SELECT id FROM users WHERE id = %s FOR UPDATE",
+                    (user_id,),
+                )
+
+                cap_now = datetime.datetime.utcnow()
+
+                cursor.execute(
+                    """
+                    SELECT id
+                    FROM relay_sessions
+                    WHERE user_id = %s
+                      AND status = 'pending'
+                      AND revoked_at IS NULL
+                      AND expires_at > %s
+                    ORDER BY created_at, id
+                    """,
+                    (user_id, cap_now),
+                )
+
+                pending_rows = cursor.fetchall()
+
+                overflow = len(pending_rows) - (
+                    RELAY_MAX_PENDING_SESSIONS_PER_USER - 1
+                )
+
+                if overflow > 0:
+
+                    oldest_ids = [row["id"] for row in pending_rows[:overflow]]
+
+                    cursor.execute(
+                        """
+                        DELETE FROM relay_sessions
+                        WHERE id = ANY(%s)
+                        """,
+                        (oldest_ids,),
+                    )
+
+                    logger.warning(
+                        "Relay pending cap reached: purged %s oldest "
+                        "pending session(s) user_id=%s",
+                        overflow,
+                        user_id,
+                    )
+
                 session_id = uuid.uuid4()
 
                 expires_at = datetime.datetime.utcnow() + datetime.timedelta(
@@ -7232,14 +7294,18 @@ def list_pending_relay_sessions(
 
                 cursor.execute(
                     """
-                    SELECT id, expires_at
-                    FROM relay_sessions
-                    WHERE user_id = %s
-                      AND laptop_device_id = %s
-                      AND status = 'pending'
-                      AND revoked_at IS NULL
-                      AND expires_at > %s
-                    ORDER BY expires_at
+                    SELECT s.id, s.expires_at, s.created_at,
+                           (SELECT MAX(t.created_at)
+                            FROM relay_tokens t
+                            WHERE t.relay_session_id = s.id)
+                               AS last_token_at
+                    FROM relay_sessions s
+                    WHERE s.user_id = %s
+                      AND s.laptop_device_id = %s
+                      AND s.status = 'pending'
+                      AND s.revoked_at IS NULL
+                      AND s.expires_at > %s
+                    ORDER BY s.expires_at
                     """,
                     (user_id, device_id, now),
                 )
@@ -7262,6 +7328,20 @@ def list_pending_relay_sessions(
         {
             "relay_session_id": str(row["id"]),
             "expires_at": row["expires_at"].isoformat(),
+            # When the session was created and when its most recent
+            # single-use token was minted. The laptop derives its
+            # freshness gate from "pair_from = max of both" (a phone
+            # that re-auths refreshes the mint time, so a late laptop
+            # may still pair safely). Additive fields only - existing
+            # clients read the same keys as before.
+            "created_at": (
+                row["created_at"].isoformat() if row["created_at"] else None
+            ),
+            "last_token_at": (
+                row["last_token_at"].isoformat()
+                if row["last_token_at"]
+                else None
+            ),
         }
         for row in rows
     ]
@@ -7276,6 +7356,212 @@ def list_pending_relay_sessions(
         response["relay_port"] = int(relay_port)
 
     return response
+
+
+# ---------------------------------------------------------
+# Client-facing: session status (pairing acknowledgement)
+#
+# The phone used to assume a session was usable the moment
+# POST /api/v1/relay/sessions returned. But the laptop's mint
+# latency (slow first connect ≈ 35 s observed) leaves the
+# session unpaired for a long time after creation, so the
+# phone now polls this additive, owner-only endpoint and
+# waits for "established" instead of guessing. No tokens are
+# ever returned here, and a session id from another account
+# is indistinguishable from a nonexistent one (404).
+# ---------------------------------------------------------
+
+
+@app.get("/api/v1/relay/sessions/{relay_session_id}")
+def get_relay_session(
+    relay_session_id: str,
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+
+    try:
+        session_uuid = uuid.UUID(relay_session_id)
+    except (ValueError, AttributeError):
+        raise HTTPException(
+            status_code=404, detail="Relay session not found."
+        )
+
+    with get_db() as conn:
+
+        try:
+
+            with conn.cursor() as cursor:
+
+                cursor.execute(
+                    """
+                    SELECT status, created_at, established_at,
+                           expires_at, revoked_at
+                    FROM relay_sessions
+                    WHERE id = %s AND user_id = %s
+                    """,
+                    (session_uuid, user_id),
+                )
+
+                session = cursor.fetchone()
+
+        except HTTPException:
+            raise
+
+        except Exception:
+            logger.exception(
+                "RELAY SESSION STATUS FAILED user_id=%s session=%s",
+                user_id,
+                relay_session_id,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Unable to read relay session status.",
+            )
+
+    if not session:
+        raise HTTPException(status_code=404, detail="Relay session not found.")
+
+    now = datetime.datetime.utcnow()
+
+    if session["revoked_at"] is not None or session["status"] == "revoked":
+        effective_status = "revoked"
+
+    elif session["status"] == "established":
+        effective_status = "established"
+
+    elif now >= session["expires_at"]:
+        # The TTL drives usability; the row merely lingers until the
+        # revocation poller's lazy sweep, so report the truth.
+        effective_status = "expired"
+
+    else:
+        effective_status = "pending"
+
+    seconds_remaining = max(
+        0, int((session["expires_at"] - now).total_seconds())
+    )
+
+    return {
+        "relay_session_id": str(session_uuid),
+        "status": effective_status,
+        "created_at": (
+            session["created_at"].isoformat() if session["created_at"] else None
+        ),
+        "established_at": (
+            session["established_at"].isoformat()
+            if session["established_at"]
+            else None
+        ),
+        "expires_at": session["expires_at"].isoformat(),
+        "seconds_remaining": seconds_remaining,
+    }
+
+
+# ---------------------------------------------------------
+# Client-facing: abandon a PENDING session (additive cleanup)
+#
+# The phone used to hang up without telling the backend,
+# leaving zombie pending rows that parked laptop join slots.
+# The owner may delete its own PENDING session here - never
+# an established or revoked one (409) and never another
+# account's (indistinguishable from nonexistent: 404).
+# Repeat calls are idempotent: once gone it is simply 404.
+# ---------------------------------------------------------
+
+
+@app.delete("/api/v1/relay/sessions/{relay_session_id}")
+def delete_relay_session(
+    relay_session_id: str,
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+
+    try:
+        session_uuid = uuid.UUID(relay_session_id)
+    except (ValueError, AttributeError):
+        raise HTTPException(
+            status_code=404, detail="Relay session not found."
+        )
+
+    with get_db() as conn:
+
+        try:
+
+            with conn.cursor() as cursor:
+
+                cursor.execute(
+                    """
+                    SELECT status, revoked_at
+                    FROM relay_sessions
+                    WHERE id = %s AND user_id = %s
+                    """,
+                    (session_uuid, user_id),
+                )
+
+                session = cursor.fetchone()
+
+                if not session:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Relay session not found.",
+                    )
+
+                if (
+                    session["status"] == "established"
+                    or session["status"] == "revoked"
+                    or session["revoked_at"] is not None
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "Only pending relay sessions can be "
+                            "deleted through this endpoint."
+                        ),
+                    )
+
+                cursor.execute(
+                    """
+                    DELETE FROM relay_sessions
+                    WHERE id = %s
+                      AND user_id = %s
+                      AND status = 'pending'
+                    """,
+                    (session_uuid, user_id),
+                )
+
+                if cursor.rowcount == 0:
+                    # Became established (or vanished) between the
+                    # read and the delete; treat as gone.
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Relay session not found.",
+                    )
+
+            conn.commit()
+
+        except HTTPException:
+            conn.rollback()
+            raise
+
+        except Exception:
+            conn.rollback()
+            logger.exception(
+                "RELAY SESSION DELETE FAILED user_id=%s session=%s",
+                user_id,
+                relay_session_id,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Unable to delete relay session.",
+            )
+
+    logger.info(
+        "Relay pending session deleted user_id=%s session=%s",
+        user_id,
+        relay_session_id,
+    )
+
+    return {"relay_session_id": str(session_uuid), "status": "deleted"}
 
 
 # ---------------------------------------------------------

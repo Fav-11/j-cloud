@@ -52,12 +52,13 @@ ShowUninstDetails show
 ;---------------------------------------------------------------
 ; Version Information
 ;---------------------------------------------------------------
-VIProductVersion "1.0.0.0"
+VIProductVersion "1.0.1.0"
 VIAddVersionKey "ProductName" "J-Cloud Laptop Server"
 VIAddVersionKey "CompanyName" "J-Cloud"
 VIAddVersionKey "LegalCopyright" "Copyright © 2024"
 VIAddVersionKey "FileDescription" "J-Cloud Laptop Server Installer"
-VIAddVersionKey "FileVersion" "1.0.0.0"
+VIAddVersionKey "FileVersion" "1.0.1.0"
+VIAddVersionKey "ProductVersion" "1.0.1.0"
 
 ;---------------------------------------------------------------
 ; Installer Sections
@@ -73,7 +74,7 @@ Section "MainApplication" SEC_MAIN
     
     ; Write installation directory to registry (for detection/updates)
     WriteRegStr HKLM "Software\J-Cloud" "InstallDir" "$INSTDIR"
-    WriteRegStr HKLM "Software\J-Cloud" "Version" "1.0.0"
+    WriteRegStr HKLM "Software\J-Cloud" "Version" "1.0.1"
     
     ; Create Start Menu shortcuts
     CreateDirectory "$SMPROGRAMS\J-Cloud"
