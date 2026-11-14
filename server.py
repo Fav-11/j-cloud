@@ -2532,10 +2532,11 @@ def _dpapi_decrypt(ciphertext: bytes) -> str | None:
 
 # S10 (4 Oct, owner decisions): a token or the pairing record is
 # never written unprotected. If protection fails, the save is
-# refused with a warning, and any older copy of that file is
-# removed so a stale secret is not left behind. Only the device id
-# (an identifier, not a secret) may still fall back to a plain file,
-# because a lost id would register this laptop again as a new one.
+# refused with a warning, and the existing file is left untouched
+# so a previously valid secret is never destroyed by a failed write.
+# Only the device id (an identifier, not a secret) may still fall
+# back to a plain file, because a lost id would register this laptop
+# again as a new one.
 #
 # Protection by platform:
 #   Windows : DPAPI (tied to this Windows account), as before.
@@ -2635,9 +2636,10 @@ def _write_secret(path: str, value: str, *, allow_unprotected: bool = False) -> 
 
     If protection is not possible:
       - allow_unprotected=True (device id only): plain file, as before.
-      - otherwise: any older copy is removed and SecretStorageError
-        is raised. Callers already catch and log it; the value stays
-        in memory for this run only.
+      - otherwise: the existing file is left untouched and
+        SecretStorageError is raised. Callers already catch and log it;
+        the value stays in memory for this run only, and the previous
+        valid token on disk is preserved.
     """
     if _store_protected(path, value):
         return
@@ -2653,16 +2655,11 @@ def _write_secret(path: str, value: str, *, allow_unprotected: bool = False) -> 
             f.write(value)
         return
 
-    try:
-        if os.path.exists(path):
-            os.remove(path)
-    except OSError as e:
-        logger.warning("Could not remove old %s: %s", name, e)
-
     logger.warning(
         "SECURITY: %s was NOT saved because it could not be protected "
-        "(%s). It is kept in memory until the server stops; you may need "
-        "to sign in or pair again after a restart.",
+        "(%s). The previous file, if any, is left untouched. It is kept "
+        "in memory until the server stops; you may need to sign in or "
+        "pair again after a restart.",
         name,
         _secret_protection(),
     )

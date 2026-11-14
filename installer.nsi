@@ -97,8 +97,8 @@ Section "MainApplication" SEC_MAIN
     CreateShortCut "$SMPROGRAMS\\J-Cloud\\J-Cloud Laptop Server.lnk" "$INSTDIR\\JCloudServer.exe" "" "$INSTDIR\\JCloudServer.exe" 0
     CreateShortCut "$SMPROGRAMS\\J-Cloud\\Uninstall.lnk" "$INSTDIR\\Uninstall.exe" "" "$INSTDIR\\Uninstall.exe" 0
 
-    ; Create Desktop shortcut (optional - ask user)
-    ; CreateShortCut "$DESKTOP\\J-Cloud Laptop Server.lnk" "$INSTDIR\\JCloudServer.exe" "" "$INSTDIR\\JCloudServer.exe" 0
+    ; Create Desktop shortcut (automatic, for the installing user)
+    CreateShortCut "$DESKTOP\\J-Cloud.lnk" "$INSTDIR\\JCloudServer.exe" "" "$INSTDIR\\JCloudServer.exe" 0
 SectionEnd
 
 ;---------------------------------------------------------------
@@ -118,7 +118,10 @@ Section "Uninstall"
     Delete "$SMPROGRAMS\\J-Cloud\\Uninstall.lnk"
     RMDir "$SMPROGRAMS\\J-Cloud"
 
-    ; Remove Desktop shortcut (if created)
+    ; Remove Desktop shortcut created by this installer
+    Delete "$DESKTOP\\J-Cloud.lnk"
+
+    ; Remove Desktop shortcut (backward compatibility with older installs)
     Delete "$DESKTOP\\J-Cloud Laptop Server.lnk"
 
     ; Remove installed files (preserves %LOCALAPPDATA%\J-Cloud user data)
