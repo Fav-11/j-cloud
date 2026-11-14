@@ -1090,8 +1090,8 @@ def check_pairing_attempt(pairing_code: str, source: str = "unknown"):
 # S9: laptop certificate and check-code pairing
 # =========================================================
 #
-# The laptop has its own key and certificate (lan_tls folder next to
-# j_cloud.db). The private key never leaves the laptop. Phones on the
+# The laptop has its own key and certificate (lan_tls folder inside the
+# user data directory). The private key never leaves the laptop. Phones on the
 # same Wi-Fi talk HTTPS to LAN_HTTPS_PORT and accept only this
 # certificate, which they save when they pair.
 #
@@ -1110,7 +1110,7 @@ def check_pairing_attempt(pairing_code: str, source: str = "unknown"):
 
 LAN_HTTPS_PORT = 8443
 
-LAN_TLS_DIR = os.path.join(APP_DIR, "lan_tls")
+LAN_TLS_DIR = os.path.join(USER_DATA_DIR, "lan_tls")
 
 LAN_CERT_FILE = os.path.join(LAN_TLS_DIR, "laptop_cert.pem")
 
