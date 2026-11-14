@@ -1,0 +1,14 @@
+# Kept out of `fastapi cloud deploy` uploads.
+#
+# The deploy archives this directory and honours .gitignore, but the
+# desktop build outputs below are not gitignored and are far too large
+# to ship with the backend (the installer alone is ~53 MB).
+dist/
+build/
+JCloudServer-Setup.exe
+JCloudSmoke.spec
+JCloudServer.spec
+*.log
+venv-build/
+.tooling/
+.vscode/

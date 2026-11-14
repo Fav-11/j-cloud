@@ -32,4 +32,6 @@ SQLAlchemy>=2.0,<3.0
 
 Pillow>=10.3,<13.0
 
+psutil>=6.0,<7.0
+
 pystray>=0.19,<1.0

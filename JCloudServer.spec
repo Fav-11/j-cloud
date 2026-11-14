@@ -54,6 +54,7 @@ a = Analysis(
         # - uvicorn.protocols.*: dynamically loaded protocol implementations
         # - watchfiles.main: used by uvicorn[standard] for reload (not in freeze)
         "pystray._win32",
+        "psutil",
         "python_multipart",
         "uvicorn.protocols.http.h11_impl",
         "uvicorn.protocols.http.httptools_impl",
@@ -97,13 +98,14 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=False,           # Windowed app (tray icon, no console window)
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=os.path.join(PROJECT_ROOT, "assets", "jc_logo.ico"),
 )
 
 coll = COLLECT(
@@ -111,7 +113,7 @@ coll = COLLECT(
     a.binaries,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name="JCloudServer",
 )

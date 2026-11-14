@@ -224,3 +224,22 @@ coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=True, upx_exclude=[], 
 Write-Log "=== BUILD COMPLETE ==="
 Write-Log "Executable: $ExePath"
 Write-Log "Run it with: $ExePath"
+
+# ---- Generate SHA-256 checksum ---------------------------------------
+$Sha256Path = "$ExePath.sha256"
+$hash = Get-FileHash -Path $ExePath -Algorithm SHA256
+$hashString = $hash.Hash
+Set-Content -Path $Sha256Path -Value "$hashString *JCloudServer.exe" -Encoding ASCII
+Write-Log "SHA-256 checksum: $hashString"
+Write-Log "Checksum saved to: $Sha256Path"
+
+# Also generate checksum for the installer if it exists
+$InstallerPath = Join-Path $DistDir "JCloudServer-Setup.exe"
+if (Test-Path $InstallerPath) {
+    $InstallerSha256Path = "$InstallerPath.sha256"
+    $installerHash = Get-FileHash -Path $InstallerPath -Algorithm SHA256
+    $installerHashString = $installerHash.Hash
+    Set-Content -Path $InstallerSha256Path -Value "$installerHashString *JCloudServer-Setup.exe" -Encoding ASCII
+    Write-Log "Installer SHA-256 checksum: $installerHashString"
+    Write-Log "Installer checksum saved to: $InstallerSha256Path"
+}

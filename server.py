@@ -19,12 +19,48 @@ import threading
 import uuid
 import winreg
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
+
+# Frozen windowed apps (PyInstaller with console=False) leave
+# sys.stdout / sys.stderr as None. Uvicorn's logging config calls
+# .isatty() on them, which crashes with AttributeError. Give them
+# a real (discarding) stream so logging can be configured. The app
+# still logs to its file handler in logs/j_cloud_server.log.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w")
 
 import psutil
 
 import pystray
 import requests
+
+if TYPE_CHECKING:
+    from typing import Protocol
+
+    class _TrayIconProtocol(Protocol):
+        def notify(self, message: str, title: str | None = None) -> None: ...
+
+        @property
+        def title(self) -> str: ...
+
+        @title.setter
+        def title(self, value: str) -> None: ...
+
+        def update_menu(self) -> None: ...
+
+        @property
+        def menu(self) -> object: ...
+
+        @menu.setter
+        def menu(self, value: object) -> None: ...
+
+        def run(self, setup: object = None) -> None: ...
+
+    _tray_icon: Optional[_TrayIconProtocol] = None
+else:
+    _tray_icon = None
 from jcloud_restart import RestartController, probe_health, run_server_loop
 from fastapi import (
     Depends,
@@ -100,6 +136,62 @@ def _get_app_dir() -> str:
 
 
 APP_DIR = _get_app_dir()
+
+
+# =========================================================
+# User Data Directory Resolution
+# =========================================================
+#
+# Credentials, tokens, databases, logs and configuration should
+# be stored in a user-specific location, not in the installation
+# directory. This ensures:
+# - Standard users can write without elevation
+# - Data survives application updates/uninstalls
+# - Data is backed up with user profile
+# - Follows Windows best practices
+# =========================================================
+
+
+def _get_user_data_dir() -> str:
+    """Get the user-specific data directory for J-Cloud.
+
+    An explicit ``MY_CLOUD_USER_DATA_DIR`` (or ``USER_DATA_DIR``) override
+    wins. Tests rely on this so their fixture data can never resolve to the
+    live ``%LOCALAPPDATA%\\J-Cloud`` credentials.
+
+    Otherwise uses %LOCALAPPDATA%\\J-Cloud on Windows, ~/.local/share/j-cloud
+    on Linux, and ~/Library/Application Support/J-Cloud on macOS.
+    """
+    override = os.environ.get("MY_CLOUD_USER_DATA_DIR") or os.environ.get(
+        "USER_DATA_DIR"
+    )
+
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA")
+        if not base:
+            base = os.path.expanduser(r"~\AppData\Local")
+        return os.path.join(base, "J-Cloud")
+    elif sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support/J-Cloud")
+    else:
+        base = os.environ.get("XDG_DATA_HOME")
+        if not base:
+            base = os.path.expanduser("~/.local/share")
+        return os.path.join(base, "j-cloud")
+
+
+USER_DATA_DIR = _get_user_data_dir()
+
+
+# Ensure the user data directory exists
+logger = logging.getLogger("j_cloud")
+try:
+    os.makedirs(USER_DATA_DIR, exist_ok=True)
+except Exception as e:
+    logger.warning("Could not create user data directory %s: %s", USER_DATA_DIR, e)
 
 
 # =========================================================
@@ -234,7 +326,7 @@ def _is_reserved_windows_name(name: str) -> bool:
 # Logging Setup
 # =========================================================
 
-LOG_DIR = os.path.join(APP_DIR, "logs")
+LOG_DIR = os.path.join(USER_DATA_DIR, "logs")
 
 os.makedirs(LOG_DIR, exist_ok=True)
 
@@ -278,7 +370,7 @@ _pairing_code_expires_at = _utcnow() + PAIRING_CODE_TTL
 # Database Setup
 # =========================================================
 
-DATABASE_URL = f"sqlite:///{os.path.join(APP_DIR, 'j_cloud.db')}"
+DATABASE_URL = f"sqlite:///{os.path.join(USER_DATA_DIR, 'j_cloud.db')}"
 
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 
@@ -327,12 +419,14 @@ def _normalise_root(path: str) -> str:
 
 
 def default_sandbox_root() -> str:
-    r"""The safe first-run default: <user home>\MyCloud.
+    r"""The safe first-run default: the Windows user profile directory.
 
-    Never the whole user profile.
+    Obtained dynamically via os.path.expanduser("~"). Never the whole
+    profile is authorised for access - only explicitly added subfolders
+    are served.
     """
 
-    return os.path.join(os.path.expanduser("~"), DEFAULT_ROOT_FOLDER_NAME)
+    return os.path.expanduser("~")
 
 
 def _load_sandbox_root():
@@ -343,7 +437,7 @@ def _load_sandbox_root():
     if env_root and env_root.strip():
         return _normalise_root(env_root)
 
-    stored = os.path.join(APP_DIR, SANDBOX_ROOT_FILENAME)
+    stored = os.path.join(USER_DATA_DIR, SANDBOX_ROOT_FILENAME)
 
     if os.path.exists(stored):
 
@@ -368,7 +462,7 @@ def _persist_sandbox_root(normalised: str) -> None:
 
     global SANDBOX_ROOT
 
-    stored = os.path.join(APP_DIR, SANDBOX_ROOT_FILENAME)
+    stored = os.path.join(USER_DATA_DIR, SANDBOX_ROOT_FILENAME)
 
     with open(stored, "w", encoding="utf-8") as handle:
         handle.write(normalised)
@@ -417,8 +511,10 @@ class CodedHTTPException(HTTPException):
 def ensure_sandbox_root() -> str:
     r"""Return the root, creating the safe default on first run.
 
-    The default is <user home>\MyCloud - a dedicated folder,
-    never the profile itself. Local (owner-side) call only.
+    The default is the Windows user profile directory (obtained dynamically
+    via os.path.expanduser("~")). The profile itself is the sandbox boundary,
+    not an authorised folder - only explicitly added subfolders are served.
+    Local (owner-side) call only.
     """
 
     global SANDBOX_ROOT
@@ -429,11 +525,11 @@ def ensure_sandbox_root() -> str:
     candidate = default_sandbox_root()
 
     try:
-        os.makedirs(candidate, exist_ok=True)
-
+        if not os.path.isdir(candidate):
+            os.makedirs(candidate, exist_ok=True)
     except OSError as exc:
 
-        logger.error("Could not create the default My Cloud folder: %s", exc)
+        logger.error("Could not access the default sandbox root: %s", exc)
 
         raise CodedHTTPException(
             status_code=503,
@@ -448,7 +544,7 @@ def ensure_sandbox_root() -> str:
 
     _persist_sandbox_root(normalised)
 
-    logger.info("Created default My Cloud folder: %s", normalised)
+    logger.info("Default sandbox root set to: %s", normalised)
 
     return normalised
 
@@ -487,7 +583,6 @@ def require_sandbox_root() -> str:
 
     return SANDBOX_ROOT
 
-
 def is_inside_sandbox(path: str) -> bool:
     """True when the resolved path stays inside the sandbox root."""
 
@@ -505,7 +600,7 @@ def is_inside_sandbox(path: str) -> bool:
 # Logging Setup
 # =========================================================
 
-LOG_DIR = os.path.join(APP_DIR, "logs")
+LOG_DIR = os.path.join(USER_DATA_DIR, "logs")
 
 os.makedirs(LOG_DIR, exist_ok=True)
 
@@ -557,7 +652,7 @@ _pairing_code_expires_at = _utcnow() + PAIRING_CODE_TTL
 # Database Setup
 # =========================================================
 
-DATABASE_URL = f"sqlite:///{os.path.join(APP_DIR, 'j_cloud.db')}"
+DATABASE_URL = f"sqlite:///{os.path.join(USER_DATA_DIR, 'j_cloud.db')}"
 
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 
@@ -1578,10 +1673,11 @@ def require_auth(
 
             raise CodedHTTPException(
                 status_code=503,
-                code="laptop_signin_missing",
+                code="laptop_signin_unavailable",
                 detail=(
-                    "This laptop isn't signed in to your My Cloud account. Pair "
-                    "it again from the app."
+                    "This laptop couldn't confirm its My Cloud sign-in right "
+                    "now. Your phone pairing is intact; please try again in a "
+                    "moment."
                 ),
             )
 
@@ -1659,11 +1755,12 @@ def require_auth(
 
                         raise CodedHTTPException(
                             status_code=503,
-                            code="laptop_signin_renew_failed",
+                            code="laptop_signin_unavailable",
                             detail=(
-                                "This laptop couldn't renew its sign-in to your My Cloud "
-                                "account. Check the laptop's internet connection. If this "
-                                "keeps happening, pair the laptop again."
+                                "This laptop couldn't renew its My Cloud "
+                                "sign-in right now. Your phone pairing is "
+                                "intact; check the laptop's internet connection "
+                                "and try again."
                             ),
                         )
 
@@ -1952,6 +2049,14 @@ def is_remote_cloudflare_request(request: Request) -> bool:
 
 CLOUDFLARED_BINARY = os.path.join(APP_DIR, "cloudflared.exe")
 
+# When frozen (PyInstaller one-folder build), bundled binaries live in
+# _internal/ beside the executable, not at the app root. Fall back to that
+# location so Quick Tunnel works after install without cloudflared on PATH.
+if getattr(sys, "frozen", False):
+    _internal_candidate = os.path.join(APP_DIR, "_internal", "cloudflared.exe")
+    if os.path.exists(_internal_candidate):
+        CLOUDFLARED_BINARY = _internal_candidate
+
 # Set when cloudflared is absent, so the tray can say WHY remote
 # access is unavailable rather than showing a vague status.
 _cloudflared_missing = False
@@ -2064,25 +2169,24 @@ def is_reactivation_required() -> bool:
 # ---------------------------------------------------------
 # State files.
 #
-# Resolved from APP_DIR so they follow the same rule as the
-# database and the log directory. In script mode APP_DIR is
-# __file__'s directory, so behaviour is unchanged; under a
-# packaged executable APP_DIR resolves beside the .exe and
-# these no longer land in the temporary bundle directory.
+# Resolved from USER_DATA_DIR so credentials are stored in a
+# user-specific location, not in the installation directory.
+# This allows standard users to write without elevation and
+# ensures data survives application updates/uninstalls.
 # ---------------------------------------------------------
 
 ONLINE_TOKEN_FILE = os.path.join(
-    APP_DIR,
+    USER_DATA_DIR,
     ".online_user_token",
 )
 
 REFRESH_TOKEN_FILE = os.path.join(
-    APP_DIR,
+    USER_DATA_DIR,
     ".online_refresh_token",
 )
 
 DEVICE_ID_FILE = os.path.join(
-    APP_DIR,
+    USER_DATA_DIR,
     ".device_id",
 )
 
@@ -2102,9 +2206,117 @@ DEVICE_ID_FILE = os.path.join(
 # ---------------------------------------------------------
 
 PAIRING_STATE_FILE = os.path.join(
-    APP_DIR,
+    USER_DATA_DIR,
     ".pairing_state",
 )
+
+# ---------------------------------------------------------
+# Quick Tunnel Remote Access Mode.
+#
+# Controls whether the Cloudflare Quick Tunnel starts automatically
+# ("automatic") or only when explicitly enabled by the user ("manual").
+# Persisted across restarts so the user's preference is respected.
+# ---------------------------------------------------------
+
+QUICK_TUNNEL_MODE_FILE = os.path.join(
+    USER_DATA_DIR,
+    ".quick_tunnel_mode",
+)
+
+DEFAULT_QUICK_TUNNEL_MODE = "automatic"  # Preserves existing behaviour for upgrades
+
+VALID_QUICK_TUNNEL_MODES = {"automatic", "manual"}
+
+# ---------------------------------------------------------
+# Auto-start preference.
+#
+# Controls whether the server starts automatically at Windows sign-in.
+# Persisted across restarts so the user's preference is respected.
+# ---------------------------------------------------------
+
+AUTO_START_FILE = os.path.join(
+    USER_DATA_DIR,
+    ".auto_start",
+)
+
+DEFAULT_AUTO_START = True  # Preserves existing behaviour for upgrades
+
+
+def load_auto_start() -> bool:
+    """Load the user's auto-start preference.
+
+    Returns True if auto-start is enabled, False otherwise.
+    Defaults to True for backward compatibility.
+    """
+    try:
+        if os.path.exists(AUTO_START_FILE):
+            with open(AUTO_START_FILE, "r", encoding="utf-8") as f:
+                value = f.read().strip().lower()
+                return value == "enabled"
+    except Exception as e:
+        logger.warning("Failed to load auto-start preference: %s", e)
+    return DEFAULT_AUTO_START
+
+
+def save_auto_start(enabled: bool) -> bool:
+    """Save the user's auto-start preference.
+
+    Returns True on success, False on failure.
+    """
+    try:
+        with open(AUTO_START_FILE, "w", encoding="utf-8") as f:
+            f.write("enabled" if enabled else "disabled")
+        logger.info("Auto-start preference saved: %s", "enabled" if enabled else "disabled")
+        return True
+    except Exception as e:
+        logger.error("Failed to save auto-start preference: %s", e)
+        return False
+
+
+def get_auto_start() -> bool:
+    """Get the current auto-start preference."""
+    return load_auto_start()
+
+
+def load_quick_tunnel_mode() -> str:
+    """Load the user's Quick Tunnel mode preference.
+
+    Returns "automatic" or "manual". Defaults to "automatic" for
+    backward compatibility with existing installations.
+    """
+    try:
+        if os.path.exists(QUICK_TUNNEL_MODE_FILE):
+            with open(QUICK_TUNNEL_MODE_FILE, "r", encoding="utf-8") as f:
+                mode = f.read().strip().lower()
+                if mode in VALID_QUICK_TUNNEL_MODES:
+                    return mode
+    except Exception as e:
+        logger.warning("Failed to load Quick Tunnel mode: %s", e)
+    return DEFAULT_QUICK_TUNNEL_MODE
+
+
+def save_quick_tunnel_mode(mode: str) -> bool:
+    """Save the user's Quick Tunnel mode preference.
+
+    Returns True on success, False on failure.
+    """
+    mode = mode.strip().lower()
+    if mode not in VALID_QUICK_TUNNEL_MODES:
+        logger.error("Invalid Quick Tunnel mode: %s", mode)
+        return False
+    try:
+        with open(QUICK_TUNNEL_MODE_FILE, "w", encoding="utf-8") as f:
+            f.write(mode)
+        logger.info("Quick Tunnel mode saved: %s", mode)
+        return True
+    except Exception as e:
+        logger.error("Failed to save Quick Tunnel mode: %s", e)
+        return False
+
+
+def get_quick_tunnel_mode() -> str:
+    """Get the current Quick Tunnel mode (cached or loaded)."""
+    return load_quick_tunnel_mode()
 
 
 def save_active_pairing(local_user_id: int, online_user_id: int | None = None):
@@ -2387,6 +2599,11 @@ def _store_protected(path: str, value: str) -> bool:
     """Save value with this platform's protection. False if not possible.
 
     Leaves an existing file untouched on failure.
+
+    Writes atomically (temp file + os.replace) so concurrent readers
+    never see a partially written or truncated file. This matters when
+    _read_secret() calls _upgrade_plain_secret() on a pre-existing
+    plain-text file under concurrent load.
     """
     if _secret_protection() == "dpapi":
         encrypted = _dpapi_encrypt(value)
@@ -2394,8 +2611,20 @@ def _store_protected(path: str, value: str) -> bool:
         if encrypted is None:
             return False
 
-        with open(path, "wb") as f:
-            f.write(DPAPI_MAGIC + encrypted)
+        # Unique per writer: two concurrent saves must never share a temp
+        # file, or one os.replace() can move the other's half-written data.
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(DPAPI_MAGIC + encrypted)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            return False
         return True
 
     return _write_owner_only(path, value.encode("utf-8"))
@@ -2742,12 +2971,19 @@ def start_cloudflare_tunnel(local_port: int, binary_path: str = CLOUDFLARED_BINA
 
     try:
 
+        # On Windows, CREATE_NO_WINDOW prevents cloudflared.exe from opening a
+        # visible black console window. On other platforms the flag is irrelevant
+        # and omitted (subprocess raises ValueError if creationflags is passed on
+        # non-Windows).
+        _creation_flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
         _tunnel_process = subprocess.Popen(
             [binary_path, "tunnel", "--url", f"http://127.0.0.1:{local_port}"],
-            stdout=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            creationflags=_creation_flags,
         )
 
     except FileNotFoundError:
@@ -2794,7 +3030,10 @@ def stop_cloudflare_tunnel():
 # System Tray
 # =========================================================
 
-_tray_icon: pystray.Icon | None = None
+# Set once the startup tray notification has been shown, so it is
+# displayed exactly once per process start and never on tray restarts
+# or subsequent health checks / menu refreshes.
+_startup_notified: bool = False
 
 # =========================================================
 # Controlled restart (system tray)
@@ -2846,6 +3085,21 @@ def _notify_tray(message: str, title: str = "J-Cloud Server") -> None:
         icon.notify(message, title)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Could not show the tray notification: %s", exc)
+
+
+def _notify_startup_once() -> None:
+
+    global _startup_notified
+
+    if _startup_notified:
+        return
+
+    _startup_notified = True
+
+    _notify_tray(
+        "J-Cloud has started running, right click the icon for more settings",
+        "J-Cloud",
+    )
 
 
 _restart_controller = RestartController(
@@ -2937,9 +3191,14 @@ def _report_server_restarted() -> None:
             if not _online_user_token:
                 return
 
+            device_id = get_or_create_device_id()
+
+            if not device_id:
+                return
+
             url = f"{ONLINE_BACKEND_URL}/api/v1/notifications/b2/laptop-restart"
             body = {
-                "device_id": get_or_create_device_id(),
+                "device_id": device_id,
                 "restart_id": uuid.uuid4().hex,
             }
 
@@ -3040,6 +3299,11 @@ def _tray_status_text() -> str:
 
         lines.append("Remote: not ready yet")
 
+    # Show Quick Tunnel mode
+    mode = get_quick_tunnel_mode()
+    mode_display = "Auto" if mode == "automatic" else "Manual"
+    lines.append(f"Quick Tunnel: {mode_display}")
+
     return "\n".join(lines)
 
 
@@ -3086,6 +3350,142 @@ def _on_tray_quit(icon, item):
     os._exit(0)
 
 
+def _is_tunnel_running() -> bool:
+    """Check if the cloudflared tunnel process is currently running."""
+    global _tunnel_process
+    return _tunnel_process is not None and _tunnel_process.poll() is None
+
+
+def _on_tray_enable_quick_tunnel(icon, item):
+    """Manually start the Quick Tunnel (for Manual mode)."""
+    if _is_tunnel_running():
+        logger.info("Quick Tunnel already running")
+        return
+    logger.info("Starting Quick Tunnel manually via tray")
+    start_cloudflare_tunnel(local_port=8000)
+    # Update tray menu to reflect new state
+    _refresh_tray_menu()
+
+
+def _on_tray_disable_quick_tunnel(icon, item):
+    """Manually stop the Quick Tunnel (for Manual mode)."""
+    if not _is_tunnel_running():
+        logger.info("Quick Tunnel not running")
+        return
+    logger.info("Stopping Quick Tunnel manually via tray")
+    stop_cloudflare_tunnel()
+    # Update tray menu to reflect new state
+    _refresh_tray_menu()
+
+
+def _refresh_tray_menu():
+    """Refresh the tray menu to reflect current tunnel state."""
+    global _tray_icon
+    if _tray_icon is not None:
+        _tray_icon.menu = _build_tray_menu()
+        _tray_icon.update_menu()
+
+
+def _on_tray_set_quick_tunnel_mode(icon, item):
+    """Toggle between Automatic and Manual Quick Tunnel mode."""
+    current = get_quick_tunnel_mode()
+    new_mode = "manual" if current == "automatic" else "automatic"
+    if save_quick_tunnel_mode(new_mode):
+        logger.info("Quick Tunnel mode changed to: %s", new_mode)
+        # If switching to automatic and not paired, start tunnel
+        if new_mode == "automatic" and not _is_tunnel_running():
+            start_cloudflare_tunnel(local_port=8000)
+        # If switching to manual, stop tunnel if running
+        elif new_mode == "manual" and _is_tunnel_running():
+            stop_cloudflare_tunnel()
+        _refresh_tray_menu()
+    else:
+        logger.error("Failed to change Quick Tunnel mode")
+
+
+def _on_tray_grant_firewall_permission(icon, item):
+    """Grant firewall permission and create rules."""
+    if _save_firewall_permission(True):
+        logger.info("Firewall permission granted by user")
+        _ensure_windows_firewall_rules()
+        _refresh_tray_menu()
+    else:
+        logger.error("Failed to save firewall permission")
+
+
+def _on_tray_deny_firewall_permission(icon, item):
+    """Deny firewall permission."""
+    if _save_firewall_permission(False):
+        logger.info("Firewall permission denied by user")
+        _refresh_tray_menu()
+    else:
+        logger.error("Failed to save firewall permission")
+
+
+def _on_tray_enable_auto_start(icon, item):
+    """Enable automatic startup at Windows sign-in."""
+    if save_auto_start(True):
+        logger.info("Auto-start enabled by user")
+        _manage_auto_start_task(True)
+        _refresh_tray_menu()
+    else:
+        logger.error("Failed to save auto-start preference")
+
+
+def _on_tray_disable_auto_start(icon, item):
+    """Disable automatic startup at Windows sign-in."""
+    if save_auto_start(False):
+        logger.info("Auto-start disabled by user")
+        _manage_auto_start_task(False)
+        _refresh_tray_menu()
+    else:
+        logger.error("Failed to save auto-start preference")
+
+
+def _manage_auto_start_task(enable: bool) -> bool:
+    """Create or remove the Windows scheduled task for auto-start.
+
+    Returns True on success, False on failure.
+    """
+    try:
+        import subprocess
+        task_name = "J-Cloud Server"
+        if enable:
+            # Get the runner script path
+            runner = os.path.join(APP_DIR, "run_server_background.ps1")
+            if not os.path.exists(runner):
+                logger.warning("Runner script not found: %s", runner)
+                return False
+            # Use -NoProfile -File (no -WindowStyle Hidden, no -ExecutionPolicy Bypass)
+            arg = f'-NoProfile -File "{runner}"'
+            cmd = [
+                "powershell.exe",
+                "-Command",
+                f"$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '{arg}' -WorkingDirectory '{APP_DIR}'; "
+                f"$trigger = New-ScheduledTaskTrigger -AtLogOn -User '{os.getenv('USERDOMAIN')}\\{os.getenv('USERNAME')}'; "
+                f"$trigger.Delay = 'PT30S'; "
+                f"$principal = New-ScheduledTaskPrincipal -UserId '{os.getenv('USERDOMAIN')}\\{os.getenv('USERNAME')}' -LogonType Interactive -RunLevel Limited; "
+                f"$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable; "
+                f"Register-ScheduledTask -TaskName '{task_name}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force"
+            ]
+        else:
+            cmd = [
+                "powershell.exe",
+                "-Command",
+                f"Unregister-ScheduledTask -TaskName '{task_name}' -Confirm:$false -ErrorAction SilentlyContinue"
+            ]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if result.returncode == 0:
+            logger.info("Auto-start task %s", "created" if enable else "removed")
+            return True
+        else:
+            logger.warning("Failed to %s auto-start task: %s", "create" if enable else "remove", result.stderr)
+            return False
+    except Exception as e:
+        logger.error("Error managing auto-start task: %s", e)
+        return False
+
+
 def _on_tray_show_pairing_code(icon, item):
     """
     Show the current pairing code in a native Windows message box.
@@ -3121,13 +3521,109 @@ def _on_tray_show_pairing_code(icon, item):
 
 
 def _build_tray_menu() -> "pystray.Menu":
-
-    return pystray.Menu(
+    """Build the tray menu dynamically based on current Quick Tunnel mode and state."""
+    menu_items = [
         pystray.MenuItem(lambda item: _tray_status_text(), None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Show pairing code", _on_tray_show_pairing_code),
         pystray.MenuItem("Copy remote URL", _on_tray_copy_tunnel_url),
         pystray.MenuItem("Open logs folder", _on_tray_open_logs),
+        pystray.Menu.SEPARATOR,
+    ]
+
+    # Add Quick Tunnel controls based on mode
+    mode = get_quick_tunnel_mode()
+    tunnel_running = _is_tunnel_running()
+
+    if mode == "manual":
+        # Manual mode: show enable/disable actions
+        menu_items.append(
+            pystray.MenuItem(
+                "Enable Quick Tunnel" if not tunnel_running else "Disable Quick Tunnel",
+                _on_tray_enable_quick_tunnel if not tunnel_running else _on_tray_disable_quick_tunnel,
+                enabled=not _cloudflared_missing,
+            )
+        )
+        if tunnel_running:
+            menu_items.append(
+                pystray.MenuItem("Quick Tunnel: ACTIVE", None, enabled=False),
+            )
+        else:
+            menu_items.append(
+                pystray.MenuItem("Quick Tunnel: INACTIVE", None, enabled=False),
+            )
+        menu_items.append(
+            pystray.MenuItem(
+                "Switch to Automatic mode",
+                _on_tray_set_quick_tunnel_mode,
+            ),
+        )
+    else:
+        # Automatic mode: show status and option to switch
+        if tunnel_running:
+            menu_items.append(
+                pystray.MenuItem("Quick Tunnel: ACTIVE (Automatic)", None, enabled=False),
+            )
+        else:
+            menu_items.append(
+                pystray.MenuItem("Quick Tunnel: INACTIVE (Automatic)", None, enabled=False),
+            )
+        menu_items.append(
+            pystray.MenuItem(
+                "Switch to Manual mode",
+                _on_tray_set_quick_tunnel_mode,
+            ),
+        )
+
+    # Add firewall permission controls
+    menu_items.append(pystray.Menu.SEPARATOR)
+    firewall_granted = _load_firewall_permission()
+    if firewall_granted:
+        menu_items.append(
+            pystray.MenuItem("Firewall: LAN access enabled", None, enabled=False),
+        )
+        menu_items.append(
+            pystray.MenuItem(
+                "Revoke firewall permission",
+                _on_tray_deny_firewall_permission,
+            ),
+        )
+    else:
+        menu_items.append(
+            pystray.MenuItem("Firewall: LAN access disabled", None, enabled=False),
+        )
+        menu_items.append(
+            pystray.MenuItem(
+                "Grant firewall permission (enables LAN pairing)",
+                _on_tray_grant_firewall_permission,
+            ),
+        )
+
+    # Add auto-start controls
+    menu_items.append(pystray.Menu.SEPARATOR)
+    auto_start_enabled = get_auto_start()
+    if auto_start_enabled:
+        menu_items.append(
+            pystray.MenuItem("Auto-start: Enabled (starts at sign-in)", None, enabled=False),
+        )
+        menu_items.append(
+            pystray.MenuItem(
+                "Disable auto-start",
+                _on_tray_disable_auto_start,
+            ),
+        )
+    else:
+        menu_items.append(
+            pystray.MenuItem("Auto-start: Disabled", None, enabled=False),
+        )
+        menu_items.append(
+            pystray.MenuItem(
+                "Enable auto-start (start at sign-in)",
+                _on_tray_enable_auto_start,
+            ),
+        )
+
+    menu_items.extend([
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(
             "Restart Server",
@@ -3136,7 +3632,9 @@ def _build_tray_menu() -> "pystray.Menu":
         ),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Quit J-Cloud Server", _on_tray_quit),
-    )
+    ])
+
+    return pystray.Menu(*menu_items)
 
 
 def start_tray_icon():
@@ -3161,16 +3659,12 @@ def start_tray_icon():
 def startup_db_seed():
 
     # -----------------------------------------------------
-    # My Cloud no longer exposes the user's home profile.
+    # My Cloud never exposes the user's home profile directly.
     #
-    # On first run it creates and uses a dedicated folder:
-    #
-    #     C:\\Users\\<current user>\\MyCloud
-    #
-    # The path still goes through the same sandbox
-    # validation as every other request. The owner can
-    # point My Cloud at a different folder later through
-    # the local setup step.
+    # On first run it creates <home>\MyCloud as the initial
+    # allowed folder. The sandbox root itself (the home
+    # directory) is never authorised for access - only
+    # explicitly added subfolders are served.
     # -----------------------------------------------------
 
     db = SessionLocal()
@@ -3181,13 +3675,13 @@ def startup_db_seed():
 
         if not os.path.isdir(root):
 
-            logger.warning("Configured My Cloud folder is missing: %s", root)
+            logger.warning("Configured sandbox root is missing: %s", root)
 
             return
 
         if not is_inside_sandbox(root):
 
-            logger.error("Configured My Cloud folder failed validation: %s", root)
+            logger.error("Configured sandbox root failed validation: %s", root)
 
             return
 
@@ -3195,9 +3689,24 @@ def startup_db_seed():
 
         if existing_folders == 0:
 
+            # Seed the MyCloud subdirectory, never the home directory itself.
+            mycloud_dir = os.path.join(root, DEFAULT_ROOT_FOLDER_NAME)
+
+            try:
+                os.makedirs(mycloud_dir, exist_ok=True)
+            except OSError as exc:
+                logger.error("Could not create My Cloud folder: %s", exc)
+                return
+
+            if not is_inside_sandbox(mycloud_dir):
+
+                logger.error("My Cloud folder failed validation: %s", mycloud_dir)
+
+                return
+
             default_folder = AllowedFolderModel(
                 folder_alias="My Cloud",
-                absolute_path=os.path.normpath(root),
+                absolute_path=os.path.normpath(mycloud_dir),
             )
 
             db.add(default_folder)
@@ -3214,7 +3723,23 @@ def startup_db_seed():
 @app.on_event("startup")
 def startup_cloudflare_tunnel():
 
-    start_cloudflare_tunnel(local_port=8000)
+    # Respect user's Quick Tunnel mode preference
+    mode = get_quick_tunnel_mode()
+    if mode == "automatic":
+        logger.info("Quick Tunnel mode: Automatic - starting tunnel on demand")
+        start_cloudflare_tunnel(local_port=8000)
+    else:
+        logger.info("Quick Tunnel mode: Manual - tunnel will not start automatically")
+        # Do not start tunnel automatically in manual mode
+
+
+@app.on_event("startup")
+def startup_auto_start_task():
+    """Manage the Windows scheduled task for auto-start based on user preference."""
+    if load_auto_start():
+        _manage_auto_start_task(True)
+    else:
+        _manage_auto_start_task(False)
 
 
 @app.on_event("startup")
@@ -3241,6 +3766,13 @@ def startup_log_banner():
     logger.info("=" * 50)
 
     start_tray_icon()
+
+    # Tell the user the server started successfully. The tray icon now
+    # exists, so the notification can be shown. This runs inside the
+    # FastAPI startup event, which only runs on the first process start
+    # (tray restarts use lifespan="off"), so the notification fires once.
+    # It is best-effort and never blocks or delays startup.
+    _notify_startup_once()
 
 
 # =========================================================
@@ -3367,6 +3899,332 @@ def health():
         "version": app.version,
         "features": features,
         "lan_https_port": LAN_HTTPS_PORT if _lan_cert_sha256 else None,
+    }
+
+
+# =========================================================
+# Local Session Renewal
+# =========================================================
+
+
+class LocalRenewalRequest(BaseModel):
+    device_id: str
+
+
+@app.post("/api/v1/auth/local-renewal")
+def local_renewal(
+    request: Request,
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    """
+    Renew a local session token using the phone's online access JWT.
+    
+    The phone presents its online access token. The laptop validates it
+    with the online backend, then verifies the laptop's device identity
+    belongs to that user by calling /auth/device-session.
+
+    If the laptop has lost its own online refresh token, this is also the
+    only path that may recover it: /auth/device-session issues a fresh
+    refresh token for the SAME device id after proving that the phone's
+    account owns that device.
+    """
+
+    global _online_refresh_token
+
+    # Captured before any work: False means the laptop has no usable
+    # online sign-in, so this request is a recovery attempt.
+    had_refresh_token = bool(_online_refresh_token)
+    
+    # Extract phone's online access token
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(
+            status_code=401,
+            detail="Missing or malformed Authorization header.",
+        )
+    
+    phone_user_token = authorization.removeprefix("Bearer ").strip()
+    
+    if not phone_user_token:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid authorization token.",
+        )
+    
+    # Validate phone's token with online backend (no local JWT_SECRET)
+    try:
+        phone_user = validate_phone_user_token(phone_user_token)
+    except requests.RequestException:
+        raise CodedHTTPException(
+            status_code=503,
+            code="online_unreachable",
+            detail=(
+                "Could not verify authentication with online service. "
+                "Please check internet connection and try again."
+            ),
+        )
+    
+    if not phone_user:
+        # Token invalid, expired, or forbidden
+        raise HTTPException(
+            status_code=401,
+            detail="Online authentication token is invalid or expired.",
+        )
+    
+    phone_user_id = phone_user.get("id")
+    if not phone_user_id:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid token payload.",
+        )
+    
+    # Read persisted device identity (read-only, no creation)
+    device_token = get_persisted_device_id()
+    if not device_token:
+        raise HTTPException(
+            status_code=404,
+            detail="Laptop device identity not found. Please pair again.",
+        )
+
+    # ---------------------------------------------------------
+    # Local ownership checks (before any token is minted)
+    # ---------------------------------------------------------
+    device_record = (
+        db.query(DeviceModel)
+        .filter(DeviceModel.device_token == device_token)
+        .first()
+    )
+
+    if device_record is None:
+        # The persisted identity is not a device this laptop registered.
+        # That is a missing pairing record, not a revocation: 404 lets the
+        # phone ask for a fresh pairing without clearing anything.
+        raise HTTPException(
+            status_code=404,
+            detail="Laptop device identity is not registered. Please pair again.",
+        )
+
+    if not device_record.is_active:
+        # A revoked device must never receive a new local session, and a
+        # recovery attempt must never resurrect it.
+        raise HTTPException(
+            status_code=403,
+            detail="This laptop has been revoked. Please pair again.",
+        )
+
+    pairing_record = load_pairing_record()
+
+    if pairing_record is not None:
+        paired_local_user = pairing_record.get("local_user_id")
+
+        if paired_local_user is not None and int(paired_local_user) != int(
+            device_record.user_id
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail=(
+                    "This laptop is now paired to a different account. "
+                    "Please pair again."
+                ),
+            )
+
+        paired_online_user = pairing_record.get("online_user_id")
+
+        if paired_online_user is not None:
+            try:
+                paired_online_user = int(paired_online_user)
+            except (TypeError, ValueError):
+                paired_online_user = None
+
+            if (
+                paired_online_user is not None
+                and paired_online_user != int(phone_user_id)
+            ):
+                raise HTTPException(
+                    status_code=401,
+                    detail=(
+                        "This laptop is now paired to a different account. "
+                        "Please pair again."
+                    ),
+                )
+
+    # Recovery mints a laptop refresh token. Restrict that credential
+    # operation to LAN/relay requests; a remote tunnel caller may still
+    # renew an existing session but may not recreate a lost sign-in.
+    if not had_refresh_token:
+        is_relay_request = bool(request.headers.get("X-JCloud-Relay"))
+
+        if is_remote_cloudflare_request(request) and not is_relay_request:
+            logger.warning(
+                "Refused laptop sign-in recovery over a remote tunnel request."
+            )
+            raise CodedHTTPException(
+                status_code=503,
+                code="laptop_signin_unavailable",
+                detail=(
+                    "The laptop could not renew its sign-in for this remote "
+                    "request. Try again on the local network."
+                ),
+            )
+    
+    # Verify device ownership via online backend
+    # This calls /auth/device-session with the PHONE's token
+    # Backend checks: device.device_id == requested AND device.user_id == phone_user_id
+    #
+    # D54-style serialisation: device-session REVOKES the laptop's
+    # previous refresh session and issues a new refresh token. The call
+    # and the persistence of its result must therefore happen under the
+    # same lock. Otherwise two concurrent renewals can finish out of
+    # order and leave the OLDER, already-revoked token on disk, so the
+    # next background refresh presents a spent token and the backend
+    # revokes the whole session family. Serialising calls keeps the
+    # persisted token equal to the newest one the backend issued.
+    try:
+        with _online_refresh_lock:
+            response = requests.post(
+                f"{ONLINE_BACKEND_URL}/api/v1/auth/device-session",
+                headers={
+                    "Authorization": f"Bearer {phone_user_token}",
+                    "Content-Type": "application/json",
+                },
+                json={"device_id": device_token},
+                timeout=10,
+            )
+
+            if response.status_code == 404:
+                # Device not registered to this user
+                raise HTTPException(
+                    status_code=404,
+                    detail="This laptop is not registered to your account.",
+                )
+
+            if response.status_code == 403:
+                # Device revoked
+                raise HTTPException(
+                    status_code=403,
+                    detail="This laptop has been revoked. Please pair again.",
+                )
+
+            if response.status_code != 200:
+                logger.warning(
+                    "Device-session verification failed: %s - %s",
+                    response.status_code,
+                    response.text,
+                )
+                raise CodedHTTPException(
+                    status_code=503,
+                    code="online_error",
+                    detail=(
+                        "Could not verify device authorization. Please try again."
+                    ),
+                )
+
+            # Success - backend rotated the laptop's online refresh token
+            # The response contains the new refresh_token
+            data = response.json()
+            new_refresh_token = data.get("refresh_token")
+
+            if new_refresh_token:
+                # Persist the rotated refresh token
+                _online_refresh_token = new_refresh_token
+                save_online_refresh_token(new_refresh_token)
+                logger.info("Laptop online refresh token rotated during renewal.")
+
+                if not had_refresh_token:
+                    # This renewal recovered a laptop that had lost its
+                    # sign-in. Exchange the new refresh token for an access
+                    # token now (unlocked variant: this thread already holds
+                    # _online_refresh_lock). If that exchange fails
+                    # temporarily the refresh token is still persisted, so
+                    # the next authenticated request can retry.
+                    if _refresh_online_access_token_locked():
+                        logger.info(
+                            "Recovered laptop online sign-in during local renewal."
+                        )
+                    else:
+                        logger.warning(
+                            "Laptop sign-in refresh token restored, but the "
+                            "access token could not be refreshed yet."
+                        )
+
+    except requests.RequestException as e:
+        logger.warning("Could not reach online backend for device verification: %s", e)
+        raise CodedHTTPException(
+            status_code=503,
+            code="online_unreachable",
+            detail=(
+                "Could not verify device authorization. Please check internet connection."
+            ),
+        )
+    
+    # Find or create local user for this online account
+    local_user = get_or_create_local_user(db, phone_user)
+    
+    # Issue new local session token
+    local_token = issue_session(db, local_user.id, device_id=None)
+    
+    logger.info("Local session renewed for user_id=%s", local_user.id)
+    
+    return {
+        "local_token": local_token,
+        "expires_at": (_utcnow() + SESSION_LIFETIME).isoformat(),
+    }
+
+
+# =========================================================
+# Public System Status (minimal, no auth)
+# =========================================================
+
+
+@app.get("/api/v1/system/status")
+def system_status():
+    """
+    Public health check endpoint.
+    
+    Returns minimal information: service status, version, pairing existence,
+    and LAN TLS availability. No device IDs, tokens, or sensitive data.
+    
+    Neither `paired` nor `local_pairing_record_exists` claims that online
+    authorization is currently valid. They describe local pairing state only.
+    This endpoint makes no network request to the online backend.
+    """
+    # Check if a local pairing record exists (device identity persisted on disk)
+    device_token = get_persisted_device_id()
+    local_pairing_record_exists = bool(device_token) and device_token.strip() != ""    # `paired` means: a local device identity exists on disk AND a
+    # corresponding local DeviceModel record exists for it. It does NOT mean
+    # online authorization is currently valid — that is a separate question
+    # answered by the online backend.
+    #
+    # `local_pairing_record_exists` only means a device identity file exists
+    # on disk; it does not require a matching DeviceModel record. The two
+    # fields can diverge: file present but no DB record => true, false.
+    paired = False
+    if local_pairing_record_exists:
+        db = SessionLocal()
+        try:
+            # Check if a DeviceModel record matches this device identity
+            paired = (
+                db.query(DeviceModel)
+                .filter(DeviceModel.device_token == device_token)
+                .first()
+                is not None
+            )
+        finally:
+            db.close()
+    
+    features = ["exports"]
+    if _lan_cert_sha256:
+        features.append("lan_tls")
+    
+    return {
+        "status": "ok",
+        "service": "j-cloud-laptop",
+        "version": app.version,
+        "paired": paired,
+        "local_pairing_record_exists": local_pairing_record_exists,
+        "lan_tls_available": bool(_lan_cert_sha256),
+        "lan_https_port": LAN_HTTPS_PORT if _lan_cert_sha256 else None,
+        "home_directory": os.path.expanduser("~"),
     }
 
 
@@ -3559,6 +4417,77 @@ def get_online_subscription_status(force=False, fail_closed=False):
         }
 
 
+def refresh_subscription_cache() -> dict:
+    """Force a fresh subscription fetch from the Online Backend.
+
+    Bypasses the 5-minute cache so the laptop immediately reflects
+    a trial activation (or any other entitlement change) made on
+    the backend. Returns the same shape as get_online_subscription_status.
+    """
+    global _subscription_cache
+
+    if not _online_user_token:
+        _subscription_cache = {"plan": "LOCKED", "status": "inactive", "checked_at": 0}
+        return {"plan": "LOCKED", "status": "inactive"}
+
+    # Force a fresh fetch by resetting the cache timestamp, then let
+    # get_online_subscription_status do the real work.
+    _subscription_cache["checked_at"] = 0
+    return get_online_subscription_status(force=True)
+
+
+@app.post("/api/v1/subscriptions/trial/activate")
+def activate_free_trial(current_user: UserModel = Depends(require_auth)):
+    """Proxy trial activation to the Online Backend and refresh the
+    local subscription cache so the app unlocks immediately.
+
+    The client calls this instead of hitting the backend directly so
+    the laptop server can invalidate its 5-minute subscription cache
+    after a successful activation. Without this, the app stays locked
+    for up to 5 minutes even though the backend has already activated
+    the trial.
+    """
+    if not _online_user_token:
+        raise HTTPException(
+            status_code=401,
+            detail="No online account is paired.",
+        )
+
+    try:
+        response = requests.post(
+            f"{ONLINE_BACKEND_URL}/api/v1/subscriptions/trial/activate",
+            headers={"Authorization": f"Bearer {_online_user_token}"},
+            timeout=10,
+        )
+    except requests.RequestException as e:
+        logger.warning("Trial activation proxy failed: %s", e)
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to reach the Online Backend.",
+        )
+
+    if response.status_code != 200:
+        logger.warning(
+            "Trial activation proxy returned HTTP %s: %s",
+            response.status_code,
+            response.text[:200],
+        )
+        raise HTTPException(
+            status_code=response.status_code,
+            detail=response.json().get("detail", "Trial activation failed."),
+        )
+
+    # Activation succeeded — force-refresh the local cache so the
+    # app sees Premium immediately instead of waiting up to 5 minutes.
+    refresh_subscription_cache()
+
+    logger.info(
+        "Trial activated for user %s and subscription cache refreshed.",
+        current_user.username,
+    )
+    return response.json()
+
+
 def require_subscription_access(
     request: Request, current_user: UserModel = Depends(require_auth)
 ) -> UserModel:
@@ -3741,11 +4670,11 @@ def consume_online_usage(operation: str):
 
                     raise CodedHTTPException(
                         status_code=503,
-                        code="laptop_signin_renew_failed",
+                        code="laptop_signin_unavailable",
                         detail=(
-                            "This laptop couldn't renew its sign-in to your My Cloud "
-                            "account. Check the laptop's internet connection. If this "
-                            "keeps happening, pair the laptop again."
+                            "This laptop couldn't renew its My Cloud sign-in "
+                            "right now. Your phone pairing is intact; check the "
+                            "laptop's internet connection and try again."
                         ),
                     )
 
@@ -3987,7 +4916,111 @@ def check_online_usage_allowance(operation: str) -> None:
         )
 
 
-def get_or_create_device_id() -> str:
+def _live_paired_devices(db):
+    """Active devices that still have an unexpired local phone session.
+
+    A device row alone can be a leftover from a superseded account. A live
+    session is the local evidence that a phone is still paired to it.
+    """
+    now = _utcnow()
+
+    return (
+        db.query(DeviceModel)
+        .join(SessionModel, SessionModel.device_id == DeviceModel.id)
+        .filter(
+            DeviceModel.is_active.is_(True),
+            SessionModel.expires_at > now,
+        )
+        .distinct()
+        .all()
+    )
+
+
+def _has_paired_device_evidence() -> bool:
+    """True when this laptop has any record of an existing pairing."""
+    if load_pairing_record() is not None:
+        return True
+
+    db = SessionLocal()
+
+    try:
+        return bool(_live_paired_devices(db))
+    except Exception as e:  # noqa: BLE001 - evidence check must not crash callers
+        logger.warning("Could not inspect local pairing evidence: %s", e)
+        return False
+    finally:
+        db.close()
+
+
+def reconcile_pairing_identity() -> bool:
+    """Recover the persisted laptop identity from verified local DB state.
+
+    Only acts when the database provides ONE unambiguous paired device: an
+    active device row with an unexpired local session. Several live devices
+    mean more than one account has a session on this laptop, and guessing
+    could hand the pairing to the wrong account; in that case this does
+    nothing and the caller must refuse to mint a new identity.
+
+    A persisted identity that matches an existing device row is never
+    replaced. Returns True when the persisted identity is trustworthy.
+    """
+    db = SessionLocal()
+
+    try:
+        persisted = get_persisted_device_id()
+
+        if persisted:
+            row = (
+                db.query(DeviceModel)
+                .filter(DeviceModel.device_token == persisted)
+                .first()
+            )
+
+            if row is not None:
+                # Known identity: never overwrite it. Restore the pairing
+                # record only when this is provably the single live pairing.
+                if row.is_active:
+                    candidates = _live_paired_devices(db)
+
+                    if len(candidates) == 1 and candidates[0].id == row.id:
+                        if load_pairing_record() is None:
+                            save_active_pairing(row.user_id)
+
+                return True
+
+        candidates = _live_paired_devices(db)
+
+        if len(candidates) != 1:
+            if candidates:
+                logger.warning(
+                    "Laptop identity not reconciled: %d active devices have "
+                    "live local sessions. Refusing to guess which account is "
+                    "paired.",
+                    len(candidates),
+                )
+            return False
+
+        device = candidates[0]
+
+        _write_secret(DEVICE_ID_FILE, device.device_token, allow_unprotected=True)
+
+        if load_pairing_record() is None:
+            save_active_pairing(device.user_id)
+
+        logger.info(
+            "Recovered laptop device identity %s from the local pairing database.",
+            device.device_token,
+        )
+
+        return True
+    except Exception as e:  # noqa: BLE001 - startup recovery is best effort
+        logger.error("Laptop identity reconciliation failed: %s", e)
+        return False
+    finally:
+        db.close()
+
+
+def get_or_create_device_id(*, allow_new: bool = False) -> str:
 
     existing = _read_secret(DEVICE_ID_FILE)
 
@@ -3995,12 +5028,45 @@ def get_or_create_device_id() -> str:
 
         return existing
 
+    if reconcile_pairing_identity():
+
+        recovered = _read_secret(DEVICE_ID_FILE)
+
+        if recovered:
+
+            return recovered
+
+    # Never silently mint a new identity while this laptop has pairing
+    # evidence: the new id is unknown online and would be rejected or create
+    # a duplicate device. A deliberate re-pair passes allow_new=True.
+    if not allow_new and _has_paired_device_evidence():
+
+        logger.error(
+            "Refusing to create a new laptop device identity: an existing "
+            "pairing is present but no device identity could be verified."
+        )
+
+        return ""
+
     new_id = f"laptop-{uuid.uuid4().hex[:8]}"
 
     # S10: an identifier, not a secret - may fall back to a plain file.
     _write_secret(DEVICE_ID_FILE, new_id, allow_unprotected=True)
 
     return new_id
+
+
+def get_persisted_device_id() -> str | None:
+    """
+    Read the existing persisted laptop device identity.
+    
+    Does NOT create a new identity - returns None if missing or corrupt.
+    Used by renewal flow where device identity must already exist.
+    """
+    existing = _read_secret(DEVICE_ID_FILE)
+    if existing and isinstance(existing, str) and existing.startswith("laptop-"):
+        return existing
+    return None
 
 
 # =========================================================
@@ -4064,6 +5130,18 @@ def reactivate_removed_laptop(user_token: str) -> None:
     one-laptop limit, so neither is decided here.
     """
     device_id = get_or_create_device_id()
+
+    if not device_id:
+
+        raise CodedHTTPException(
+            status_code=503,
+            code="laptop_identity_missing",
+            detail=(
+                "The laptop cannot confirm its own device identity. Restart "
+                "My Cloud Server and try again."
+            ),
+        )
+
     url = f"{ONLINE_BACKEND_URL}/api/v1/devices/{device_id}/reactivate"
 
     try:
@@ -4211,6 +5289,15 @@ def register_with_online_backend(user_token: str, tunnel_url: str | None = None)
     _last_registration_failure = None
 
     device_id = get_or_create_device_id()
+
+    if not device_id:
+
+        _last_registration_failure = "laptop_identity_missing"
+        logger.error(
+            "Registration skipped: no verifiable laptop device identity."
+        )
+
+        return None
 
     device_name = socket.gethostname()
 
@@ -4545,8 +5632,32 @@ def get_online_user(user_token):
         )
 
 
-# =========================================================
-# Local User Registration/Login
+def validate_phone_user_token(user_token: str) -> dict | None:
+    """
+    Validate a phone's online access token with the online backend.
+    
+    Does NOT attempt to refresh - this is the PHONE's token, not the laptop's.
+    Returns the user payload dict on success, None on 401/403, raises on network error.
+    """
+    try:
+        response = requests.get(
+            f"{ONLINE_BACKEND_URL}/api/v1/auth/me",
+            headers={"Authorization": f"Bearer {user_token}"},
+            timeout=5,
+        )
+        
+        if response.status_code == 200:
+            data = response.json()
+            if "user" in data:
+                return data["user"]
+            return data
+        
+        # 401 = invalid/expired token, 403 = forbidden
+        return None
+        
+    except requests.RequestException as e:
+        logger.warning("Could not validate phone user token: %s", e)
+        raise
 # =========================================================
 @app.post("/api/v1/users/register")
 def register_user():
@@ -4585,10 +5696,107 @@ def register_device(
 # =========================================================
 
 
+# ---------------------------------------------------------
+# Firewall permission state.
+#
+# Tracks whether the user has granted permission to create
+# Windows Firewall rules. Persisted across restarts.
+# ---------------------------------------------------------
+
+FIREWALL_PERMISSION_FILE = os.path.join(
+    USER_DATA_DIR,
+    ".firewall_permission",
+)
+
+
+def _load_firewall_permission() -> bool:
+    """Load the user's firewall permission preference.
+
+    Returns True if permission was granted, False otherwise.
+    Defaults to False (permission not granted).
+    """
+    try:
+        if os.path.exists(FIREWALL_PERMISSION_FILE):
+            with open(FIREWALL_PERMISSION_FILE, "r", encoding="utf-8") as f:
+                value = f.read().strip().lower()
+                return value == "granted"
+    except Exception as e:
+        logger.warning("Failed to load firewall permission: %s", e)
+    return False
+
+
+def _save_firewall_permission(granted: bool) -> bool:
+    """Save the user's firewall permission preference.
+
+    Returns True on success, False on failure.
+    """
+    try:
+        with open(FIREWALL_PERMISSION_FILE, "w", encoding="utf-8") as f:
+            f.write("granted" if granted else "denied")
+        logger.info("Firewall permission saved: %s", "granted" if granted else "denied")
+        return True
+    except Exception as e:
+        logger.error("Failed to save firewall permission: %s", e)
+        return False
+
+
+def _ensure_windows_firewall_rules() -> None:
+    """Add inbound Windows Firewall rules for JCloudServer.exe so phones
+    on the LAN can reach the pairing endpoints (HTTP 8000, HTTPS 8443).
+
+    This function only creates rules if the user has granted permission.
+    Rules are created for PRIVATE networks only (not public) to minimize
+    attack surface. If permission is not granted, LAN pairing will not
+    work but the server will continue to operate for local access.
+    """
+    # Check if user has granted permission
+    if not _load_firewall_permission():
+        logger.info(
+            "Firewall permission not granted. LAN pairing will be unavailable. "
+            "To enable LAN access, grant firewall permission in the tray menu."
+        )
+        return
+
+    exe = os.path.abspath(sys.executable)
+    for port, name in ((8000, "J-Cloud HTTP"), (8443, "J-Cloud HTTPS")):
+        rule_name = f"J-Cloud Server {name} ({port})"
+        try:
+            check = subprocess.run(
+                ["netsh", "advfirewall", "firewall", "show", "rule",
+                 f"name={rule_name}"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if "No rules match" not in check.stdout:
+                continue  # rule already exists
+            subprocess.run(
+                ["netsh", "advfirewall", "firewall", "add", "rule",
+                 f"name={rule_name}",
+                 "dir=in", "action=allow", "protocol=TCP",
+                 f"localport={port}",
+                 f"program={exe}",
+                 "profile=private",
+                 "enable=yes"],
+                capture_output=True, text=True, timeout=10,
+            )
+            logger.info(
+                "Windows Firewall rule added: %s (port %d, private profile only)", rule_name, port
+            )
+        except Exception as e:
+            logger.warning(
+                "Could not add Windows Firewall rule for port %d: %s", port, e
+            )
+
+
 @app.on_event("startup")
 def on_startup():
 
     logger.info("j-Cloud Local File Server " "is starting...")
+
+    _ensure_windows_firewall_rules()
+
+    # Recover a lost .device_id / .pairing_state from the local DB before
+    # anything (relay, registration, presence) reads the identity.
+    reconcile_pairing_identity()
 
     load_online_user_token()
     load_online_refresh_token()
@@ -5029,7 +6237,9 @@ def pair_device(
     # to the device and therefore revoked.
     # -----------------------------------------------------
 
-    local_device_id = get_or_create_device_id()
+    # Pairing is the deliberate re-pair path: a fresh identity is allowed
+    # here, unlike background callers.
+    local_device_id = get_or_create_device_id(allow_new=True)
 
     local_device_name = socket.gethostname()
 
@@ -5078,6 +6288,7 @@ def pair_device(
 
         return {
             "local_token": local_token,
+            "device_id": local_device_id,
             "cert_sha256": _lan_cert_sha256,
             "lan_https_port": LAN_HTTPS_PORT,
         }
@@ -5301,8 +6512,6 @@ def list_allowed_folders(
     return [
         {"id": f.id, "alias": f.folder_alias, "path": f.absolute_path} for f in folders
     ]
-
-
 # =========================================================
 # Remove Allowed Folder
 # =========================================================
@@ -7623,9 +8832,14 @@ def _report_cloud_save_outcome(job_id: str, outcome: str) -> None:
         try:
             if not _online_user_token:
                 return
+            device_id = get_or_create_device_id()
+
+            if not device_id:
+                return
+
             url = f"{ONLINE_BACKEND_URL}/api/v1/notifications/b2/laptop-event"
             body = {
-                "device_id": get_or_create_device_id(),
+                "device_id": device_id,
                 "job_id": job_id,
                 "outcome": outcome,
             }
@@ -7677,7 +8891,12 @@ def _send_presence(state: str, timeout: float, allow_refresh: bool = True):
     if not _online_user_token:
         return None
     url = f"{ONLINE_BACKEND_URL}/api/v1/notifications/b2/laptop-presence"
-    body = {"device_id": get_or_create_device_id(), "state": state}
+    device_id = get_or_create_device_id()
+
+    if not device_id:
+        return None
+
+    body = {"device_id": device_id, "state": state}
 
     def post():
         return requests.post(
@@ -7703,7 +8922,14 @@ def _check_revocation_events(timeout: float = 10) -> bool:
     """
     if not _online_user_token:
         return False
+
     device_id = get_or_create_device_id()
+
+    if not device_id:
+        # Without a verified identity the backend would answer 404 and we
+        # would treat that as revocation. Refuse to ask instead.
+        return False
+
     url = f"{ONLINE_BACKEND_URL}/api/v1/devices/{device_id}/revocation-check"
 
     def get():
@@ -8300,7 +9526,7 @@ def get_system_info(current_user: UserModel = Depends(require_auth)):
         "laptop_name": socket.gethostname(),
         "os": os.name,
         "reactivation_required": is_reactivation_required(),
-        "device_id": get_or_create_device_id(),
+        "device_id": get_persisted_device_id(),
         "cpu": cpu_info,
         "ram": ram_info,
         "windows": windows_info,
@@ -8810,14 +10036,26 @@ def reactivate_laptop(current_user: UserModel = Depends(require_auth)):
 
     device_id = get_or_create_device_id()
 
+    if not device_id:
+
+        raise CodedHTTPException(
+            status_code=503,
+            code="laptop_identity_missing",
+            detail=(
+                "The laptop cannot confirm its own device identity. Restart "
+                "My Cloud Server and try again."
+            ),
+        )
+
     if not _online_user_token:
 
         raise CodedHTTPException(
             status_code=503,
-            code="laptop_signin_missing",
+            code="laptop_signin_unavailable",
             detail=(
-                "This laptop isn't signed in to your My Cloud account. Pair "
-                "it again from the app."
+                "This laptop couldn't confirm its My Cloud sign-in right "
+                "now. Your phone pairing is intact; please try again in a "
+                "moment."
             ),
         )
 
@@ -8843,11 +10081,11 @@ def reactivate_laptop(current_user: UserModel = Depends(require_auth)):
 
                 raise CodedHTTPException(
                     status_code=503,
-                    code="laptop_signin_renew_failed",
+                    code="laptop_signin_unavailable",
                     detail=(
-                        "This laptop couldn't renew its sign-in to your My Cloud "
-                        "account. Check the laptop's internet connection. If this "
-                        "keeps happening, pair the laptop again."
+                        "This laptop couldn't renew its My Cloud sign-in "
+                        "right now. Your phone pairing is intact; check the "
+                        "laptop's internet connection and try again."
                     ),
                 )
 
@@ -8964,11 +10202,11 @@ start_discovery_listener()
 # S9: run HTTP and HTTPS together
 # =========================================================
 
-# S9 Stage 3: plain HTTP on port 8000 answers only this laptop
-# (cloudflared and local tools). Phones on the Wi-Fi use HTTPS on
-# LAN_HTTPS_PORT. If HTTPS cannot start, the laptop is reachable only
-# through the tunnel until the log's problem is fixed.
-HTTP_BIND_HOST = "127.0.0.1"
+# S9 Stage 3: plain HTTP on port 8000 answers this laptop and LAN clients
+# (cloudflared, local tools, and phones on Wi-Fi). HTTPS on LAN_HTTPS_PORT
+# is also available on all interfaces. This lets the My Cloud app reach the
+# pairing endpoints even if the Cloudflare tunnel is down.
+HTTP_BIND_HOST = "0.0.0.0"
 
 
 async def _serve_one(server, label: str) -> None:
@@ -9005,13 +10243,20 @@ async def _serve_all(servers) -> None:
     try:
         from relay_client import start_relay_client
 
-        start_relay_client(
-            backend_url=ONLINE_BACKEND_URL,
-            get_access_token=lambda: _online_user_token,
-            refresh_access_token=refresh_online_access_token,
-            get_device_id=get_or_create_device_id,
-            local_port=8000,
-        )
+        relay_device_id = get_or_create_device_id()
+
+        if not relay_device_id:
+            logger.error(
+                "Relay client not started: no verifiable laptop device identity."
+            )
+        else:
+            start_relay_client(
+                backend_url=ONLINE_BACKEND_URL,
+                get_access_token=lambda: _online_user_token,
+                refresh_access_token=refresh_online_access_token,
+                get_device_id=lambda: relay_device_id,
+                local_port=8000,
+            )
     except Exception as exc:  # noqa: BLE001
         logger.error("Relay client failed to start: %s", exc)
 

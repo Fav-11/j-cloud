@@ -42,7 +42,9 @@ switch ($Action) {
                      (Test-Path (Join-Path $Root '.venv\Scripts\python.exe'))
         if (-not $hasPython) { throw "venv Python not found in $Root (venv or .venv)." }
 
-        $arg = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $Runner + '"'
+        # Use -WindowStyle Normal (default) so user can see the window if something goes wrong
+        # Do not use -ExecutionPolicy Bypass - let the system's execution policy apply
+        $arg = '-NoProfile -File "' + $Runner + '"'
         $taskAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg -WorkingDirectory $Root
 
         $taskTrigger = New-ScheduledTaskTrigger -AtLogOn -User $User
