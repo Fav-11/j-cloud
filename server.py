@@ -18,6 +18,7 @@ import sys
 import threading
 import uuid
 import winreg
+from functools import wraps
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, List, Optional
 
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
 else:
     _tray_icon = None
 from jcloud_restart import RestartController, probe_health, run_server_loop
+import jcloud_pairing_recovery as pairing_recovery
 from fastapi import (
     Depends,
     FastAPI,
@@ -1339,7 +1341,7 @@ def _get_live_pair_session(session_id: str, source: str) -> dict:
 
 
 def check_pairing_session_attempt(session_id: str, code: str, source: str) -> None:
-    """S9: check the code typed for a check-code pairing session."""
+    """Validate and atomically claim one check-code pairing session."""
 
     global _pair_session
 
@@ -1352,8 +1354,16 @@ def check_pairing_session_attempt(session_id: str, code: str, source: str) -> No
         if session["code"] is None:
             raise _pair_session_ended_error()
 
+        if session.get("in_progress"):
+            raise CodedHTTPException(
+                status_code=409,
+                code="pairing_in_progress",
+                detail="This pairing request is already being completed. Please wait.",
+            )
+
         if secrets.compare_digest(str(code), session["code"]):
-            logger.info("Valid check code submitted.")
+            session["in_progress"] = True
+            logger.info("Valid check code submitted; pairing session claimed.")
             return
 
         session["wrong"] += 1
@@ -1378,7 +1388,13 @@ def check_pairing_session_attempt(session_id: str, code: str, source: str) -> No
     if session_over:
         raise _pair_session_ended_error()
 
-    raise HTTPException(status_code=400, detail="Invalid pairing code")
+    # Package A: the phone must be able to tell an ordinary wrong code
+    # from any other 400 without matching on the message text.
+    raise CodedHTTPException(
+        status_code=400,
+        code="pairing_code_invalid",
+        detail="Invalid pairing code",
+    )
 
 
 def _end_pair_session(session_id: str) -> None:
@@ -1390,6 +1406,269 @@ def _end_pair_session(session_id: str) -> None:
             str(session_id), _pair_session["id"]
         ):
             _pair_session = None
+
+
+def _release_pairing_session_claim(session_id: str) -> None:
+    """Make a retryable claim available, unless the session has expired."""
+    global _pair_session
+
+    with _pair_session_lock:
+        session = _pair_session
+        if session is None or not secrets.compare_digest(
+            str(session_id), session["id"]
+        ):
+            return
+        if _utcnow() >= session["expires"]:
+            _pair_session = None
+            return
+        session["in_progress"] = False
+
+
+def _pairing_session_transaction(endpoint):
+    """Claim a session and clean up its claim after the transaction stops."""
+    @wraps(endpoint)
+    def wrapped(pair_req, request, db):
+        if not pair_req.session_id:
+            return endpoint(pair_req, request, db)
+
+        session_id = pair_req.session_id
+        # A competing request must never clean up the first request's claim.
+        check_pairing_session_attempt(
+            session_id, pair_req.pairing_code, pairing_source(request)
+        )
+        succeeded = False
+        try:
+            response = endpoint(pair_req, request, db)
+            succeeded = True
+            return response
+        finally:
+            if not succeeded:
+                # Decision 29 / Package A: no failure outcome is allowed
+                # to leave the claim retryable from an HTTP response. A
+                # busy or uncoded 409, an invalid code, a recovery
+                # refusal and a registration conflict all end the
+                # attempt; the phone must start a new pairing.
+                _end_pair_session(session_id)
+
+    return wrapped
+
+
+class PairingRecovery:
+    """Runs one recovery-aware pairing or Resume with account authority.
+
+    Every intent is recorded before the corresponding side effect. A failed
+    intent stops the flow; no state-changing step is retried automatically.
+    """
+
+    def __init__(self, client, attempt: dict, work: str, phase: str):
+        self.client = client
+        self.attempt_id = str(attempt["attempt_id"])
+        self.device_id = attempt.get("device_id")
+        self.work = work
+        self.phase = phase
+        self.expires_at = attempt.get("expires_at")
+
+    @classmethod
+    def begin(cls, access_token: str, device_id: str, session_id: str, recovery: dict):
+        client = pairing_recovery.AccountRecoveryClient(ONLINE_BACKEND_URL, access_token)
+        try:
+            created = client.create_attempt(
+                device_id=device_id,
+                pairing_session_id=session_id,
+                phone_device_id=recovery["phone_device_id"],
+                phone_secret=recovery["attempt_secret"],
+                client_version=recovery.get("client_version"),
+                replace_attempt_id=recovery.get("replace_attempt_id"),
+            )
+        except pairing_recovery.RecoveryUnsupported:
+            return None
+        except pairing_recovery.RecoveryError as exc:
+            raise _recovery_stopped(exc)
+        work = created.get("initial_work_token")
+        if not work:
+            # An idempotent retry must not be given a second initial token.
+            raise CodedHTTPException(
+                status_code=409,
+                code="recovery_already_started",
+                detail=(
+                    "This pairing was already recorded. Open the app and tap "
+                    "Resume pairing to continue."
+                ),
+            )
+        instance = cls(client, {**created, "device_id": device_id}, work, "initial")
+        _save_recovery_local(instance.attempt_id, device_id)
+        _save_recovery_display(instance.attempt_id, instance.expires_at, "waiting")
+        return instance
+
+    def intent(self, step: str, evidence=None) -> str:
+        key = pairing_recovery.new_step_key()
+        try:
+            self.client.intent(self.attempt_id, step, key, evidence or {}, self.work)
+        except pairing_recovery.RecoveryError as exc:
+            raise _recovery_stopped(exc)
+        return key
+
+    def complete(self, step: str, key: str, evidence=None):
+        try:
+            return self.client.complete(
+                self.attempt_id, step, key, evidence or {}, self.work
+            )
+        except pairing_recovery.RecoveryError as exc:
+            raise _recovery_stopped(exc)
+
+    def perform(self, step: str, key: str) -> dict:
+        try:
+            return self.client.perform(self.attempt_id, step, key, self.work)
+        except pairing_recovery.RecoveryError as exc:
+            raise _recovery_stopped(exc)
+
+    def verify(self, step: str, token_sha256: str | None = None) -> dict:
+        try:
+            return self.client.verify(
+                self.attempt_id, step, self.work, token_sha256
+            )
+        except pairing_recovery.RecoveryError as exc:
+            raise _recovery_stopped(exc)
+
+    def finish(self):
+        key = self.intent(pairing_recovery.STEP_COMPLETED)
+        self.complete(pairing_recovery.STEP_COMPLETED, key)
+        clear_recovery_local()
+
+
+_RECOVERY_CODES = {
+    "recovery_already_started",
+    "recovery_attempt_pending",
+    "recovery_secret_mismatch",
+    "recovery_superseded",
+    "recovery_device_revoked",
+    "recovery_step_not_verified",
+    "recovery_step_key_stale",
+    "recovery_step_already_performed",
+    "recovery_unreachable",
+}
+
+
+def _recovery_stopped(exc) -> CodedHTTPException:
+    """Map a recovery failure to a calm, non-success response."""
+    code = exc.code if exc.code in _RECOVERY_CODES else "recovery_unknown"
+    if isinstance(exc, pairing_recovery.RecoveryUnsupported):
+        code = "recovery_unsupported"
+    return CodedHTTPException(
+        status_code=503 if exc.unknown else 409,
+        code=code,
+        detail=(
+            exc.detail
+            or "Pairing recovery could not be confirmed. Open the app and "
+            "tap Resume pairing to check what completed."
+        ),
+    )
+
+
+def _save_recovery_local(attempt_id: str, device_id: str, **extra) -> None:
+    try:
+        existing = load_recovery_local() or {}
+        payload = {
+            "attempt_id": attempt_id,
+            "laptop_device_id": device_id,
+            "created_at": existing.get("created_at") or _utcnow().isoformat(),
+        }
+        payload.update({key: value for key, value in extra.items() if value is not None})
+        _write_secret(RECOVERY_STATE_FILE, json.dumps(payload))
+    except Exception as exc:
+        logger.warning("Could not save the local recovery record: %s", exc)
+
+
+def load_recovery_local() -> dict | None:
+    try:
+        raw = _read_secret(RECOVERY_STATE_FILE)
+        if not raw:
+            return None
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not data.get("attempt_id"):
+            return None
+        return data
+    except Exception as exc:
+        logger.warning("Could not read the local recovery record: %s", exc)
+        return None
+
+
+def _save_recovery_display(
+    attempt_id: str | None,
+    expires_at=None,
+    state: str = "waiting",
+    last_checked=None,
+) -> None:
+    """Write the display-only copy. Never read for authorization."""
+    payload = {
+        "attempt_id": attempt_id,
+        "state": state,
+        "expires_at": (
+            expires_at.isoformat()
+            if hasattr(expires_at, "isoformat")
+            else expires_at
+        ),
+        "last_checked_at": (
+            last_checked.isoformat()
+            if hasattr(last_checked, "isoformat")
+            else last_checked
+        ),
+    }
+    try:
+        if attempt_id is None:
+            if os.path.exists(RECOVERY_DISPLAY_FILE):
+                os.remove(RECOVERY_DISPLAY_FILE)
+        else:
+            _write_secret(RECOVERY_DISPLAY_FILE, json.dumps(payload))
+    except Exception as exc:
+        logger.warning("Could not update the recovery display: %s", exc)
+
+
+def load_recovery_display() -> dict | None:
+    try:
+        raw = _read_secret(RECOVERY_DISPLAY_FILE)
+        if not raw:
+            return None
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def clear_recovery_local() -> None:
+    for path in (RECOVERY_STATE_FILE, RECOVERY_DISPLAY_FILE):
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError as exc:
+            logger.warning("Could not remove %s: %s", path, exc)
+
+
+def refresh_recovery_display_on_startup() -> None:
+    """Read-only summary refresh. Never resumes or changes account state."""
+    record = load_recovery_local()
+    if not record:
+        return
+    attempt_id = record.get("attempt_id")
+    device_id = record.get("laptop_device_id") or get_persisted_device_id()
+    token = _online_user_token
+    if not token or not device_id:
+        _save_recovery_display(attempt_id, None, "account_unavailable", _utcnow())
+        return
+    client = pairing_recovery.AccountRecoveryClient(ONLINE_BACKEND_URL, token)
+    try:
+        summary = client.summary(attempt_id, device_id)
+    except pairing_recovery.RecoveryError as exc:
+        if exc.status_code == 404:
+            clear_recovery_local()
+            return
+        _save_recovery_display(attempt_id, None, "unknown", _utcnow())
+        return
+    state = summary.get("state") or "unknown"
+    if state in ("completed", "cancelled", "expired", "invalid"):
+        clear_recovery_local()
+        return
+    _save_recovery_display(attempt_id, summary.get("expires_at"), state, _utcnow())
 
 
 def _current_check_code_text() -> Optional[str]:
@@ -1466,6 +1745,7 @@ def try_pair_device(
     user: UserModel,
     device_name: Optional[str],
     device_token: Optional[str],
+    allow_account_transfer: bool = False,
 ) -> Optional[DeviceModel]:
     """
     Binds a device token to a user.
@@ -1508,7 +1788,24 @@ def try_pair_device(
         return new_device
 
     # -----------------------------------------------------
-    # Device was revoked (allow reclaim by any user)
+    # Device was revoked. A different account may reclaim it only through
+    # the fully authorized online pairing flow.
+    # -----------------------------------------------------
+    if (
+        not existing.is_active
+        and existing.user_id != user.id
+        and not allow_account_transfer
+    ):
+        logger.warning(
+            "Revoked device transfer blocked without full pairing authorization "
+            "(device_id=%s).",
+            existing.id,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=("This device is already paired " "to a different account."),
+        )
+
     # -----------------------------------------------------
 
     if not existing.is_active:
@@ -1519,6 +1816,12 @@ def try_pair_device(
             "successful online verification.",
             existing.id,
             user.username,
+        )
+
+        # Ownership changes and same-owner reactivation must not revive
+        # authentication issued for this device's previous relationship.
+        db.query(SessionModel).filter(SessionModel.device_id == existing.id).delete(
+            synchronize_session=False
         )
 
         existing.is_active = True
@@ -1533,6 +1836,28 @@ def try_pair_device(
         return existing
 
     # -----------------------------------------------------
+    # Device belongs to another account (and is active)
+    # Only the full pairing flow may set allow_account_transfer, and only
+    # after the online backend has registered this device to the new account
+    # and issued it a fresh device session. Other local registration callers
+    # retain the cross-account ownership check.
+    if existing.user_id != user.id and allow_account_transfer:
+        logger.warning(
+            "Transferring locally active device_id=%s to user='%s' after "
+            "successful online registration and device-session issuance.",
+            existing.id,
+            user.username,
+        )
+
+        db.query(SessionModel).filter(SessionModel.device_id == existing.id).delete(
+            synchronize_session=False
+        )
+        existing.user_id = user.id
+        existing.device_name = device_name or existing.device_name or "Unnamed device"
+        db.commit()
+        db.refresh(existing)
+        return existing
+
     # Device belongs to another account (and is active)
     # -----------------------------------------------------
 
@@ -2210,6 +2535,20 @@ PAIRING_STATE_FILE = os.path.join(
     ".pairing_state",
 )
 
+# Recovery Step 5 local records. Both are DPAPI-protected on Windows.
+# The state record holds only the attempt id and device binding; the display
+# copy is rendered for the tray/system status and is NEVER read to authorize
+# Resume. The phone secret, ticket, and tokens are never written here.
+RECOVERY_STATE_FILE = os.path.join(
+    USER_DATA_DIR,
+    ".pairing_recovery_state",
+)
+
+RECOVERY_DISPLAY_FILE = os.path.join(
+    USER_DATA_DIR,
+    ".pairing_recovery_display",
+)
+
 # ---------------------------------------------------------
 # Quick Tunnel Remote Access Mode.
 #
@@ -2319,7 +2658,7 @@ def get_quick_tunnel_mode() -> str:
     return load_quick_tunnel_mode()
 
 
-def save_active_pairing(local_user_id: int, online_user_id: int | None = None):
+def save_active_pairing(local_user_id: int, online_user_id: int | None = None) -> bool:
     """Persist which local user the laptop is paired to, and the online
     account id that local user corresponds to.
 
@@ -2345,9 +2684,11 @@ def save_active_pairing(local_user_id: int, online_user_id: int | None = None):
             payload["local_user_id"],
             payload.get("online_user_id"),
         )
+        return True
 
     except Exception as e:
         logger.error("Failed to save active pairing: %s", e)
+        return False
 
 
 def load_active_pairing() -> int | None:
@@ -2732,14 +3073,15 @@ def save_online_user_token(token: str):
         logger.error("Failed to save online user token: %s", e)
 
 
-def save_online_refresh_token(token: str):
+def save_online_refresh_token(token: str) -> bool:
+    """Persist the refresh token. Returns True only after a checked write."""
     try:
         _write_secret(REFRESH_TOKEN_FILE, token)
-
         logger.info("Online refresh token saved successfully.")
-
+        return True
     except Exception as e:
         logger.error("Failed to save online refresh token: %s", e)
+        return False
 
 
 def request_online_refresh_token(
@@ -3400,20 +3742,94 @@ def _on_tray_set_quick_tunnel_mode(icon, item):
         logger.error("Failed to change Quick Tunnel mode")
 
 
-def _on_tray_grant_firewall_permission(icon, item):
-    """Grant firewall permission and create rules."""
-    if _save_firewall_permission(True):
-        logger.info("Firewall permission granted by user")
-        _ensure_windows_firewall_rules()
-        _refresh_tray_menu()
+def _apply_firewall_rules_with_elevation() -> bool:
+    """Apply or repair the rules and record the verified outcome.
+
+    Reuses the single existing repair path. Returns True only when both
+    rules were read back and matched after the attempt.
+    """
+    if _ensure_windows_firewall_rules(allow_elevation=True):
+        _set_firewall_state(FIREWALL_STATE_ENABLED, "rules verified")
+        return True
+
+    if _load_firewall_permission():
+        # The user's decision still stands; only the rules are wrong, so
+        # keep offering repair instead of silently revoking.
+        _set_firewall_state(FIREWALL_STATE_REPAIR, "repair did not verify")
     else:
+        _set_firewall_state(FIREWALL_STATE_PERMISSION, "permission not granted")
+
+    return False
+
+
+def _on_tray_grant_firewall_permission(icon, item):
+    """Grant firewall permission and create or repair the rules.
+
+    This is the only path that grants permission, and it may raise a UAC
+    prompt because the user explicitly asked for LAN access.
+    """
+    if not _save_firewall_permission(True):
         logger.error("Failed to save firewall permission")
+        return
+
+    logger.info("Firewall permission recorded; applying Windows Firewall rules.")
+
+    if _apply_firewall_rules_with_elevation():
+        logger.info("Firewall permission granted; LAN rules applied and verified")
+        _notify_tray(
+            "LAN pairing is now enabled on this Wi-Fi network.",
+            "J-Cloud",
+        )
+    else:
+        logger.error(
+            "Firewall rules were not applied; LAN pairing stays unavailable."
+        )
+        # The grant never took effect, so ask again instead of leaving the
+        # tray claiming access that was not verified.
+        _save_firewall_permission(False)
+        _set_firewall_state(FIREWALL_STATE_PERMISSION, "grant did not complete")
+        _notify_tray(
+            "LAN pairing is still disabled: the Windows Firewall rules could "
+            'not be applied. Choose "Grant firewall permission" to try again.',
+            "J-Cloud",
+        )
+
+    _refresh_tray_menu()
+
+
+def _on_tray_repair_firewall_rules(icon, item):
+    """Repair broken rules without revoking an existing permission.
+
+    Used when permission was already granted but the rules point at an
+    old executable, are disabled or are missing. Elevation is requested
+    here because the user chose the action.
+    """
+    logger.info("Firewall repair requested from the system tray.")
+
+    if _apply_firewall_rules_with_elevation():
+        logger.info("Firewall repair succeeded; LAN rules verified")
+        _notify_tray(
+            "LAN pairing is now enabled on this Wi-Fi network.",
+            "J-Cloud",
+        )
+    else:
+        logger.error(
+            "Firewall repair did not complete; LAN pairing stays unavailable."
+        )
+        _notify_tray(
+            "LAN pairing is still unavailable: the Windows Firewall rules "
+            'could not be applied. Choose "Repair firewall rules" to try again.',
+            "J-Cloud",
+        )
+
+    _refresh_tray_menu()
 
 
 def _on_tray_deny_firewall_permission(icon, item):
     """Deny firewall permission."""
     if _save_firewall_permission(False):
         logger.info("Firewall permission denied by user")
+        _set_firewall_state(FIREWALL_STATE_PERMISSION, "permission revoked")
         _refresh_tray_menu()
     else:
         logger.error("Failed to save firewall permission")
@@ -3421,12 +3837,23 @@ def _on_tray_deny_firewall_permission(icon, item):
 
 def _on_tray_enable_auto_start(icon, item):
     """Enable automatic startup at Windows sign-in."""
-    if save_auto_start(True):
-        logger.info("Auto-start enabled by user")
-        _manage_auto_start_task(True)
-        _refresh_tray_menu()
-    else:
+    if not save_auto_start(True):
         logger.error("Failed to save auto-start preference")
+        return
+
+    logger.info("Auto-start enabled by user")
+
+    if not _manage_auto_start_task(True):
+        # The preference is saved before the task exists. Take it back so
+        # the tray never claims an auto-start that was not registered.
+        save_auto_start(False)
+        _notify_tray(
+            "J-Cloud could not enable auto-start. It will still start "
+            "when you open it.",
+            "J-Cloud",
+        )
+
+    _refresh_tray_menu()
 
 
 def _on_tray_disable_auto_start(icon, item):
@@ -3439,45 +3866,199 @@ def _on_tray_disable_auto_start(icon, item):
         logger.error("Failed to save auto-start preference")
 
 
+AUTO_START_TASK_NAME = "J-Cloud Server"
+
+# Windows keeps this handle for the whole process lifetime. A second
+# launch (the sign-in task racing a manual start) must exit before it
+# starts a relay client or binds the HTTP/HTTPS listeners.
+_SINGLE_INSTANCE_MUTEX_NAME = "Local\\JCloudServer.SingleInstance"
+_ERROR_ALREADY_EXISTS = 183
+_single_instance_mutex = None
+
+
+def _acquire_single_instance_lock() -> bool:
+    """Return False when another J-Cloud server already owns this session."""
+
+    global _single_instance_mutex
+
+    if os.name != "nt":
+        return True
+
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CreateMutexW.argtypes = (
+            wintypes.LPVOID,
+            wintypes.BOOL,
+            wintypes.LPCWSTR,
+        )
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+        handle = kernel32.CreateMutexW(None, False, _SINGLE_INSTANCE_MUTEX_NAME)
+
+        if not handle:
+            # Never refuse to start because the check itself failed.
+            logger.warning(
+                "Single-instance check unavailable (error %s); starting anyway.",
+                kernel32.GetLastError(),
+            )
+            return True
+
+        if kernel32.GetLastError() == _ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)
+            return False
+
+        _single_instance_mutex = handle
+        return True
+
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Single-instance check failed; starting anyway: %s", exc)
+        return True
+
+
+def _current_windows_user() -> str:
+    """Return the account the per-user scheduled task runs as."""
+
+    domain = os.getenv("USERDOMAIN") or os.getenv("COMPUTERNAME") or ""
+    user = os.getenv("USERNAME") or ""
+
+    return f"{domain}\\{user}" if domain else user
+
+
+def _powershell_literal(value: str) -> str:
+    """Quote a value for PowerShell, including paths with spaces."""
+
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _auto_start_task_action():
+    """Return the scheduled-task action for this deployment.
+
+    The installed (frozen) app is the server, so its task runs
+    JCloudServer.exe directly: no PowerShell, no console window and no
+    helper that only exists in a source checkout. A source checkout still
+    uses run_server_background.ps1, which supplies the venv interpreter
+    and the crash restart for ``python server.py``.
+    """
+
+    if getattr(sys, "frozen", False):
+        executable = os.path.abspath(sys.executable)
+
+        if not os.path.isfile(executable):
+            logger.warning("Auto-start executable not found: %s", executable)
+            return None
+
+        return {
+            "execute": executable,
+            "arguments": "",
+            "working_directory": APP_DIR,
+            "restart_on_failure": True,
+        }
+
+    runner = os.path.join(APP_DIR, "run_server_background.ps1")
+
+    if not os.path.isfile(runner):
+        logger.warning("Runner script not found: %s", runner)
+        return None
+
+    return {
+        "execute": "powershell.exe",
+        "arguments": f'-NoProfile -File "{runner}"',
+        "working_directory": APP_DIR,
+        "restart_on_failure": False,
+    }
+
+
 def _manage_auto_start_task(enable: bool) -> bool:
     """Create or remove the Windows scheduled task for auto-start.
 
     Returns True on success, False on failure.
     """
+
     try:
         import subprocess
-        task_name = "J-Cloud Server"
+
+        task_name = AUTO_START_TASK_NAME
+        user = _current_windows_user()
+
+        # A windowed build must not flash a console when it registers
+        # the task at startup.
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
         if enable:
-            # Get the runner script path
-            runner = os.path.join(APP_DIR, "run_server_background.ps1")
-            if not os.path.exists(runner):
-                logger.warning("Runner script not found: %s", runner)
+            action = _auto_start_task_action()
+
+            if action is None:
                 return False
-            # Use -NoProfile -File (no -WindowStyle Hidden, no -ExecutionPolicy Bypass)
-            arg = f'-NoProfile -File "{runner}"'
+
+            new_action = (
+                "$action = New-ScheduledTaskAction "
+                f"-Execute {_powershell_literal(action['execute'])} "
+                f"-WorkingDirectory {_powershell_literal(action['working_directory'])}"
+            )
+
+            if action["arguments"]:
+                new_action += " -Argument " + _powershell_literal(
+                    action["arguments"]
+                )
+
+            settings = (
+                "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+                "-ExecutionTimeLimit ([TimeSpan]::Zero) "
+                "-MultipleInstances IgnoreNew -StartWhenAvailable"
+            )
+
+            if action["restart_on_failure"]:
+                # The old runner restarted a crashed server; Task Scheduler
+                # does that natively. A tray Quit exits 0 and is not a
+                # failure, so it is never restarted.
+                settings += (
+                    " -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)"
+                )
+
             cmd = [
                 "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
                 "-Command",
-                f"$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '{arg}' -WorkingDirectory '{APP_DIR}'; "
-                f"$trigger = New-ScheduledTaskTrigger -AtLogOn -User '{os.getenv('USERDOMAIN')}\\{os.getenv('USERNAME')}'; "
-                f"$trigger.Delay = 'PT30S'; "
-                f"$principal = New-ScheduledTaskPrincipal -UserId '{os.getenv('USERDOMAIN')}\\{os.getenv('USERNAME')}' -LogonType Interactive -RunLevel Limited; "
-                f"$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable; "
-                f"Register-ScheduledTask -TaskName '{task_name}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force"
+                f"{new_action}; "
+                f"$trigger = New-ScheduledTaskTrigger -AtLogOn -User {_powershell_literal(user)}; "
+                "$trigger.Delay = 'PT30S'; "
+                f"$principal = New-ScheduledTaskPrincipal -UserId {_powershell_literal(user)} -LogonType Interactive -RunLevel Limited; "
+                f"$settings = New-ScheduledTaskSettingsSet {settings}; "
+                f"Register-ScheduledTask -TaskName {_powershell_literal(task_name)} -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force",
             ]
         else:
             cmd = [
                 "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
                 "-Command",
-                f"Unregister-ScheduledTask -TaskName '{task_name}' -Confirm:$false -ErrorAction SilentlyContinue"
+                f"Unregister-ScheduledTask -TaskName {_powershell_literal(task_name)} -Confirm:$false -ErrorAction SilentlyContinue",
             ]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            creationflags=creationflags,
+        )
+
         if result.returncode == 0:
             logger.info("Auto-start task %s", "created" if enable else "removed")
             return True
-        else:
-            logger.warning("Failed to %s auto-start task: %s", "create" if enable else "remove", result.stderr)
-            return False
+
+        logger.warning(
+            "Failed to %s auto-start task: %s",
+            "create" if enable else "remove",
+            result.stderr,
+        )
+        return False
+
     except Exception as e:
         logger.error("Error managing auto-start task: %s", e)
         return False
@@ -3517,16 +4098,84 @@ def _on_tray_show_pairing_code(icon, item):
         logger.error("Could not display the pairing code: %s", e)
 
 
+def _confirm_recovery_cancel() -> bool:
+    """Native confirmation. Cancellation never claims to undo work."""
+    try:
+        result = ctypes.windll.user32.MessageBoxW(
+            0,
+            "Cancel the interrupted pairing on My Cloud online?\n\n"
+            "Steps that already completed are not undone. The phone will "
+            "need a fresh pairing.",
+            "J-Cloud Server",
+            0x00000004 | 0x00000020,  # MB_YESNO | MB_ICONQUESTION
+        )
+        return result == 6  # IDYES
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Could not show the recovery cancellation dialog: %s", exc)
+        return False
+
+
+def _on_tray_cancel_pairing_recovery(icon, item):
+    record = load_recovery_local()
+    if not record or not record.get("attempt_id"):
+        _notify_tray("There is no interrupted pairing to cancel.")
+        return
+    if not _confirm_recovery_cancel():
+        return
+    token = _online_user_token
+    if not token and load_online_user_token():
+        token = _online_user_token
+    if not token:
+        _notify_tray(
+            "My Cloud online is needed to cancel. The pairing attempt "
+            "remains pending and will expire on its own."
+        )
+        return
+    client = pairing_recovery.AccountRecoveryClient(ONLINE_BACKEND_URL, token)
+    try:
+        client.cancel(
+            record["attempt_id"],
+            device_id=record.get("laptop_device_id") or get_persisted_device_id(),
+        )
+    except pairing_recovery.RecoveryError as exc:
+        if exc.status_code == 404:
+            clear_recovery_local()
+            _notify_tray("The interrupted pairing had already ended.")
+        else:
+            _notify_tray(
+                "Could not reach My Cloud online, so the attempt was not "
+                "cancelled. It remains pending and will expire on its own."
+            )
+        return
+    clear_recovery_local()
+    _refresh_tray_menu()
+    _notify_tray("The interrupted pairing was cancelled. Completed steps were not undone.")
+
+
 def _build_tray_menu() -> "pystray.Menu":
     """Build the tray menu dynamically based on current Quick Tunnel mode and state."""
     menu_items = [
         pystray.MenuItem(lambda item: _tray_status_text(), None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Show pairing code", _on_tray_show_pairing_code),
+    ]
+    recovery_display = load_recovery_display() or {}
+    if recovery_display.get("attempt_id"):
+        menu_items.append(
+            pystray.MenuItem(
+                "Pairing interrupted — waiting for phone", None, enabled=False
+            )
+        )
+        menu_items.append(
+            pystray.MenuItem(
+                "Cancel interrupted pairing", _on_tray_cancel_pairing_recovery
+            )
+        )
+    menu_items.extend([
         pystray.MenuItem("Copy remote URL", _on_tray_copy_tunnel_url),
         pystray.MenuItem("Open logs folder", _on_tray_open_logs),
         pystray.Menu.SEPARATOR,
-    ]
+    ])
 
     # Add Quick Tunnel controls based on mode
     mode = get_quick_tunnel_mode()
@@ -3574,27 +4223,7 @@ def _build_tray_menu() -> "pystray.Menu":
 
     # Add firewall permission controls
     menu_items.append(pystray.Menu.SEPARATOR)
-    firewall_granted = _load_firewall_permission()
-    if firewall_granted:
-        menu_items.append(
-            pystray.MenuItem("Firewall: LAN access enabled", None, enabled=False),
-        )
-        menu_items.append(
-            pystray.MenuItem(
-                "Revoke firewall permission",
-                _on_tray_deny_firewall_permission,
-            ),
-        )
-    else:
-        menu_items.append(
-            pystray.MenuItem("Firewall: LAN access disabled", None, enabled=False),
-        )
-        menu_items.append(
-            pystray.MenuItem(
-                "Grant firewall permission (enables LAN pairing)",
-                _on_tray_grant_firewall_permission,
-            ),
-        )
+    menu_items.extend(_firewall_menu_items())
 
     # Add auto-start controls
     menu_items.append(pystray.Menu.SEPARATOR)
@@ -3734,7 +4363,11 @@ def startup_cloudflare_tunnel():
 def startup_auto_start_task():
     """Manage the Windows scheduled task for auto-start based on user preference."""
     if load_auto_start():
-        _manage_auto_start_task(True)
+        if not _manage_auto_start_task(True):
+            logger.error(
+                "Auto-start is enabled but its Windows task could not be "
+                "registered; J-Cloud will not start at sign-in."
+            )
     else:
         _manage_auto_start_task(False)
 
@@ -3770,6 +4403,22 @@ def startup_log_banner():
     # (tray restarts use lifespan="off"), so the notification fires once.
     # It is best-effort and never blocks or delays startup.
     _notify_startup_once()
+
+
+@app.on_event("startup")
+def startup_recovery_display():
+    """Refresh the display-only recovery summary once. Never resume."""
+
+    def worker():
+        try:
+            time.sleep(1.5)
+            if not _online_user_token:
+                load_online_user_token()
+            refresh_recovery_display_on_startup()
+        except Exception as exc:
+            logger.warning("Could not refresh the recovery display: %s", exc)
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 # =========================================================
@@ -4213,6 +4862,12 @@ def system_status():
     if _lan_cert_sha256:
         features.append("lan_tls")
     
+    recovery_display = load_recovery_display() or {}
+    pending_recovery = bool(
+        recovery_display.get("attempt_id")
+        and recovery_display.get("state") not in (None, "completed", "cancelled")
+    )
+
     return {
         "status": "ok",
         "service": "j-cloud-laptop",
@@ -4222,6 +4877,9 @@ def system_status():
         "lan_tls_available": bool(_lan_cert_sha256),
         "lan_https_port": LAN_HTTPS_PORT if _lan_cert_sha256 else None,
         "home_directory": os.path.expanduser("~"),
+        # Display-only; never used to authorize Resume.
+        "pending_pairing_recovery": pending_recovery,
+        "last_checked_at": recovery_display.get("last_checked_at"),
     }
 
 
@@ -5017,7 +5675,7 @@ def reconcile_pairing_identity() -> bool:
         db.close()
 
 
-def get_or_create_device_id(*, allow_new: bool = False) -> str:
+def get_or_create_device_id() -> str:
 
     existing = _read_secret(DEVICE_ID_FILE)
 
@@ -5033,10 +5691,10 @@ def get_or_create_device_id(*, allow_new: bool = False) -> str:
 
             return recovered
 
-    # Never silently mint a new identity while this laptop has pairing
+    # Never mint a replacement identity while this laptop has pairing
     # evidence: the new id is unknown online and would be rejected or create
-    # a duplicate device. A deliberate re-pair passes allow_new=True.
-    if not allow_new and _has_paired_device_evidence():
+    # a duplicate device. Re-pairing must recover the established identity.
+    if _has_paired_device_evidence():
 
         logger.error(
             "Refusing to create a new laptop device identity: an existing "
@@ -5081,6 +5739,25 @@ def _registration_detail(res) -> str:
     return (res.text or "")[:200]
 
 
+def _registration_code(res) -> str | None:
+    """Package A: the stable code the online backend sent, if any."""
+    try:
+        body = res.json()
+        if isinstance(body, dict) and isinstance(body.get("code"), str):
+            code = body["code"].strip()
+            if code:
+                return code
+    except Exception:
+        pass
+
+    headers = getattr(res, "headers", None) or {}
+    code = headers.get("X-JCloud-Error")
+    if isinstance(code, str) and code.strip():
+        return code.strip()
+
+    return None
+
+
 def _record_registration_failure(res) -> None:
     # D54: remember why the online backend refused registration so
     # pair_device() can tell the phone the real reason.
@@ -5091,7 +5768,11 @@ def _record_registration_failure(res) -> None:
     if res.status_code == 403:
         kind = "limit"
     elif res.status_code == 409:
-        kind = "removed"
+        # Package A / E-5 Option A: the only registration 409 is an
+        # active device owned by another account. It never means this
+        # laptop was removed, so no reactivation state may follow from
+        # it, coded or not.
+        kind = "device_conflict"
     elif res.status_code == 401:
         kind = "auth"
     elif res.status_code >= 500:
@@ -5235,12 +5916,18 @@ def raise_registration_error() -> None:
             detail=f"{base} Remove your old laptop from your account, then pair again.",
         )
 
-    if kind == "removed":
-        raise HTTPException(
+    if kind == "device_conflict":
+        # Package A: a stable, truthful code. An active device owned by
+        # another account is not removal, so no reactivation is offered.
+        raise CodedHTTPException(
             status_code=409,
+            code="device_registered_to_other_account",
             detail=(
-                "This laptop was removed from your account. "
-                "Reactivate it, then pair again."
+                detail.strip()
+                or (
+                    "This laptop is already registered to another active "
+                    "account. Contact support if this is an error."
+                )
             ),
         )
 
@@ -5395,18 +6082,19 @@ def register_with_online_backend(user_token: str, tunnel_url: str | None = None)
             return False
 
         # -------------------------------------------------
-        # Device removed from the account -> reactivation
-        # required. The backend answers normal registration
-        # with 409 in exactly this case.
+        # Device already active on another account.
+        #
+        # Package A / E-5 Option A: this is a conflict, not removal.
+        # There is no registration response that means "this laptop
+        # was removed", so reactivation-required is never set here.
         # -------------------------------------------------
 
         if res.status_code == 409:
 
-            set_reactivation_required(True)
-
             logger.warning(
-                "Device registration refused (409): this laptop was "
-                "removed from the account and must be reactivated."
+                "Device registration refused (409, code=%s): this laptop "
+                "is already active on another account.",
+                _registration_code(res) or "uncoded",
             )
 
             _record_registration_failure(res)
@@ -5737,51 +6425,647 @@ def _save_firewall_permission(granted: bool) -> bool:
         return False
 
 
-def _ensure_windows_firewall_rules() -> None:
-    """Add inbound Windows Firewall rules for JCloudServer.exe so phones
-    on the LAN can reach the pairing endpoints (HTTP 8000, HTTPS 8443).
+# ---------------------------------------------------------
+# Verified firewall state.
+#
+# The preference file records what the USER decided. It does not
+# prove that Windows still has matching rules: after an upgrade a
+# rule can point at an executable that no longer exists, which is
+# exactly how LAN pairing broke before. The tray menu therefore
+# reports the outcome of the latest verification, never the
+# preference on its own.
+# ---------------------------------------------------------
 
-    This function only creates rules if the user has granted permission.
-    Rules are created for PRIVATE networks only (not public) to minimize
-    attack surface. If permission is not granted, LAN pairing will not
-    work but the server will continue to operate for local access.
+FIREWALL_STATE_ENABLED = "enabled"        # rules read back and matched
+FIREWALL_STATE_REPAIR = "repair"          # permission given, rules wrong
+FIREWALL_STATE_PERMISSION = "permission"  # user has not granted access
+FIREWALL_STATE_UNKNOWN = "unknown"        # not verified, or unreadable
+
+_firewall_state = FIREWALL_STATE_UNKNOWN
+_firewall_state_lock = threading.Lock()
+
+
+def _set_firewall_state(state: str, detail: str = "") -> None:
+    """Record the latest verified firewall state for the tray menu."""
+    global _firewall_state
+
+    with _firewall_state_lock:
+        changed = state != _firewall_state
+        _firewall_state = state
+
+    if changed:
+        logger.info(
+            "Firewall status: %s%s",
+            state,
+            f" ({detail})" if detail else "",
+        )
+
+
+def _firewall_menu_status():
+    """Return (state, label) describing what the tray menu should say.
+
+    "LAN access enabled" is only returned when this process verified the
+    rules. A missing or stale verification degrades to "unknown" instead
+    of reusing an old success.
     """
-    # Check if user has granted permission
+    with _firewall_state_lock:
+        state = _firewall_state
+
+    if not _load_firewall_permission():
+        return FIREWALL_STATE_PERMISSION, "Firewall: Permission required"
+
+    if state == FIREWALL_STATE_ENABLED:
+        return state, "Firewall: LAN access enabled"
+
+    if state == FIREWALL_STATE_REPAIR:
+        return state, "Firewall: Repair required"
+
+    return FIREWALL_STATE_UNKNOWN, "Firewall: Status unknown"
+
+
+def _firewall_menu_items() -> list:
+    """Tray entries for the firewall: a truthful label plus one action."""
+    state, label = _firewall_menu_status()
+
+    items = [pystray.MenuItem(label, None, enabled=False)]
+
+    if state == FIREWALL_STATE_ENABLED:
+        items.append(
+            pystray.MenuItem(
+                "Revoke firewall permission",
+                _on_tray_deny_firewall_permission,
+            )
+        )
+    elif state == FIREWALL_STATE_PERMISSION:
+        items.append(
+            pystray.MenuItem(
+                "Grant firewall permission (enables LAN pairing)",
+                _on_tray_grant_firewall_permission,
+            )
+        )
+    else:
+        # Repair-needed and unknown both recover through the same
+        # elevated flow, so the user never has to revoke first.
+        items.append(
+            pystray.MenuItem(
+                "Repair firewall rules",
+                _on_tray_repair_firewall_rules,
+            )
+        )
+
+    return items
+
+
+# ---------------------------------------------------------
+# Windows Firewall rule management
+#
+# Phones on the same Wi-Fi reach this laptop on LAN_HTTPS_PORT
+# (8443). Windows blocks inbound connections unless a firewall rule
+# allows them, and a rule that names a program applies ONLY to that
+# exact executable path.
+#
+# Earlier builds trusted a rule because its NAME existed. When the
+# installer moved the app from %PROGRAMFILES% to
+# %LOCALAPPDATA%\Programs, the old rule kept its name but still
+# pointed at the deleted executable. The installed server was then
+# silently unreachable from the phone, while the same code run from
+# a script kept working because python.exe has its own rules.
+#
+# Every rule this app owns is now validated in full before it is
+# trusted: enabled, inbound, allow, TCP, the right local port, this
+# executable's path, the active network profiles and a LocalSubnet
+# remote scope. Anything else is repaired. Success is only reported
+# after the resulting rule has been read back and verified.
+# ---------------------------------------------------------
+
+FIREWALL_RULE_PREFIX = "J-Cloud Server "
+
+FIREWALL_RULE_SPECS = (
+    {"label": "HTTPS", "port": LAN_HTTPS_PORT, "protocol": "TCP"},
+    {"label": "HTTP", "port": 8000, "protocol": "TCP"},
+)
+
+# Names written by earlier builds. They are removed when present,
+# because they point at an installation directory that may no longer
+# exist. Only these exact J-Cloud-owned names are ever touched, so no
+# unrelated firewall rule is deleted.
+FIREWALL_LEGACY_RULE_NAMES = (
+    "J-Cloud Server J-Cloud HTTPS (8443)",
+    "J-Cloud Server J-Cloud HTTP (8000)",
+)
+
+# Restrict inbound connections to the local subnet instead of Any.
+FIREWALL_REMOTE_SCOPE = "LocalSubnet"
+
+# Used only when the active profile cannot be read. "public" is never
+# assumed: widening exposure on an unknown network is worse than
+# leaving LAN pairing unavailable until the tray action is used.
+FIREWALL_FALLBACK_PROFILES = ("domain", "private")
+
+
+def _firewall_rule_name(spec: dict) -> str:
+    return f"{FIREWALL_RULE_PREFIX}{spec['label']} ({spec['port']})"
+
+
+def _run_netsh(args: list, timeout: int = 20):
+    """Run netsh. Returns (returncode, stdout, stderr). Never raises."""
+
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+    try:
+        result = subprocess.run(
+            ["netsh", *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=creationflags,
+        )
+        return result.returncode, result.stdout or "", result.stderr or ""
+
+    except FileNotFoundError as exc:
+        return 127, "", f"netsh not found: {exc}"
+
+    except subprocess.TimeoutExpired:
+        return 124, "", f"netsh did not finish within {timeout}s"
+
+    except OSError as exc:
+        return 1, "", str(exc)
+
+
+def _parse_netsh_rules(output: str) -> list:
+    """Parse netsh "show rule ... verbose" output into rule dicts."""
+
+    rules = []
+    current = None
+
+    for raw in output.splitlines():
+        line = raw.strip()
+
+        if not line or line.startswith("---") or ":" not in line:
+            continue
+
+        key, _, value = line.partition(":")
+        key = key.strip().lower()
+        value = value.strip()
+
+        if key == "rule name":
+            current = {"name": value}
+            rules.append(current)
+
+        elif current is not None:
+            current[key] = value
+
+    return rules
+
+
+def _read_firewall_rule(name: str):
+    """The named rule as parsed by netsh, or None when it does not exist.
+
+    None is also returned when netsh cannot be read: the caller then
+    treats the rule as missing, which is safe because it never reports
+    success for a rule it could not verify.
+    """
+
+    rc, out, err = _run_netsh(
+        ["advfirewall", "firewall", "show", "rule", f"name={name}", "verbose"]
+    )
+
+    if rc != 0 or "no rules match" in out.lower():
+        return None
+
+    matches = [rule for rule in _parse_netsh_rules(out) if rule.get("name") == name]
+
+    if not matches:
+        return None
+
+    if len(matches) > 1:
+        # Duplicate names: never pick one and hope. Report it so the planner
+        # rebuilds this rule from scratch.
+        merged = dict(matches[0])
+        merged["duplicates"] = str(len(matches))
+        return merged
+
+    return matches[0]
+
+
+def _active_firewall_profiles():
+    """Active Windows Firewall profiles, e.g. ["private", "public"].
+
+    `netsh advfirewall show currentprofile` prints one block per profile
+    that currently has a connected network, so this needs no PowerShell
+    or COM call. Returns (profiles, detail) with detail kept for logs.
+    """
+
+    rc, out, err = _run_netsh(["advfirewall", "show", "currentprofile"])
+
+    if rc != 0:
+        return [], (err or out).strip()
+
+    found = []
+
+    for line in out.splitlines():
+        text = line.strip().lower()
+
+        if text.endswith("profile settings:"):
+            name = text.split()[0]
+
+            if name in ("domain", "private", "public"):
+                found.append(name)
+
+    if not found:
+        return [], out.strip()[:400]
+
+    return sorted(set(found)), ""
+
+
+def _normalise_firewall_path(value: str) -> str:
+    text = (value or "").strip().strip('"')
+
+    if not text:
+        return ""
+
+    return os.path.normcase(os.path.normpath(text))
+
+
+def _firewall_expected_rule(spec: dict, exe_path: str, profiles: list) -> dict:
+    return {
+        "name": _firewall_rule_name(spec),
+        "enabled": "yes",
+        "direction": "in",
+        "action": "allow",
+        "protocol": spec["protocol"],
+        "localport": str(spec["port"]),
+        "program": _normalise_firewall_path(exe_path),
+        "profiles": set(profiles),
+        "remoteip": FIREWALL_REMOTE_SCOPE,
+    }
+
+
+def _firewall_rule_mismatches(actual, expected: dict) -> list:
+    """Every reason `actual` is not the rule we need. Empty means good."""
+
+    if actual is None:
+        return ["rule is missing"]
+
+    def value(key: str) -> str:
+        return (actual.get(key) or "").strip()
+
+    problems = []
+
+    if actual.get("duplicates"):
+        problems.append("duplicate rules share this name")
+
+    if value("enabled").lower() != "yes":
+        problems.append("rule is disabled")
+
+    if value("direction").lower() != "in":
+        problems.append("direction is not inbound")
+
+    if value("action").lower() != "allow":
+        problems.append("action is not allow")
+
+    if value("protocol").lower() != expected["protocol"].lower():
+        problems.append(f"protocol is {value('protocol') or 'unset'}")
+
+    if value("localport") != expected["localport"]:
+        problems.append(f"local port is {value('localport') or 'unset'}")
+
+    if _normalise_firewall_path(value("program")) != expected["program"]:
+        problems.append(f"program is {value('program') or 'unset'}")
+
+    if value("remoteip").lower() != expected["remoteip"].lower():
+        problems.append(f"remote scope is {value('remoteip') or 'unset'}")
+
+    actual_profiles = {
+        part.strip().lower() for part in value("profiles").split(",") if part.strip()
+    }
+
+    missing = expected["profiles"] - actual_profiles
+
+    if missing:
+        problems.append("profiles missing " + ",".join(sorted(missing)))
+
+    return problems
+
+
+def _is_elevated() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _netsh_for_cmd(args: list) -> str:
+    """Render one netsh command for `cmd.exe /c`, quoting values."""
+
+    rendered = []
+
+    for arg in args:
+        key, sep, val = arg.partition("=")
+
+        if sep and (" " in val or "\t" in val):
+            rendered.append(key + '="' + val.replace('"', "") + '"')
+        else:
+            rendered.append(arg)
+
+    return "netsh " + " ".join(rendered)
+
+
+def _run_netsh_elevated(commands: list, timeout: int = 180):
+    """Run netsh commands through ONE elevated cmd.exe (one UAC prompt).
+
+    Returns (granted, exit_code, detail). `granted` is False when the
+    user declines UAC (Windows error 1223) or elevation is unavailable,
+    so a refusal can never be mistaken for success.
+    """
+
+    if os.name != "nt":
+        return False, -1, "not Windows"
+
+    try:
+        from ctypes import wintypes
+
+        SEE_MASK_NOCLOSEPROCESS = 0x00000040
+        SW_HIDE = 0
+
+        class _ShellExecuteInfoW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("fMask", ctypes.c_ulong),
+                ("hwnd", wintypes.HWND),
+                ("lpVerb", wintypes.LPCWSTR),
+                ("lpFile", wintypes.LPCWSTR),
+                ("lpParameters", wintypes.LPCWSTR),
+                ("lpDirectory", wintypes.LPCWSTR),
+                ("nShow", ctypes.c_int),
+                ("hInstApp", wintypes.HINSTANCE),
+                ("lpIDList", ctypes.c_void_p),
+                ("lpClass", wintypes.LPCWSTR),
+                ("hkeyClass", wintypes.HKEY),
+                ("dwHotKey", wintypes.DWORD),
+                ("hIcon", wintypes.HANDLE),
+                ("hProcess", wintypes.HANDLE),
+            ]
+
+        chain = " & ".join(_netsh_for_cmd(command) for command in commands)
+
+        info = _ShellExecuteInfoW()
+        info.cbSize = ctypes.sizeof(info)
+        info.fMask = SEE_MASK_NOCLOSEPROCESS
+        info.lpVerb = "runas"
+        info.lpFile = "cmd.exe"
+        info.lpParameters = "/c " + chain
+        info.nShow = SW_HIDE
+
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        if not shell32.ShellExecuteExW(ctypes.byref(info)):
+            code = ctypes.get_last_error()
+
+            if code == 1223:
+                return False, code, "elevation was declined by the user"
+
+            return False, code, f"elevation failed (Windows error {code})"
+
+        try:
+            waited = kernel32.WaitForSingleObject(info.hProcess, timeout * 1000)
+
+            if waited != 0:
+                return True, -1, f"elevated command did not finish within {timeout}s"
+
+            code = wintypes.DWORD()
+
+            if not kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code)):
+                return True, -1, "could not read the elevated exit code"
+
+            return True, int(code.value), ""
+
+        finally:
+            kernel32.CloseHandle(info.hProcess)
+
+    except Exception as exc:
+        return False, -1, f"elevation unavailable: {exc}"
+
+
+def _firewall_commands(exe_path: str, profiles: list):
+    """Decide what must change.
+
+    Returns (commands, actions, expected_rules). Only J-Cloud-owned rule
+    names appear in `commands`; unrelated firewall rules are never
+    deleted.
+    """
+
+    expected_rules = [
+        _firewall_expected_rule(spec, exe_path, profiles)
+        for spec in FIREWALL_RULE_SPECS
+    ]
+
+    commands = []
+    actions = []
+
+    for name in FIREWALL_LEGACY_RULE_NAMES:
+        if _read_firewall_rule(name) is not None:
+            commands.append(
+                ["advfirewall", "firewall", "delete", "rule", f"name={name}"]
+            )
+            actions.append(f"remove stale rule from an earlier install: {name}")
+
+    for expected in expected_rules:
+        actual = _read_firewall_rule(expected["name"])
+        problems = _firewall_rule_mismatches(actual, expected)
+
+        if not problems:
+            continue
+
+        if actual is not None:
+            commands.append(
+                [
+                    "advfirewall",
+                    "firewall",
+                    "delete",
+                    "rule",
+                    f"name={expected['name']}",
+                ]
+            )
+            actions.append(
+                f"replace rule {expected['name']}: " + "; ".join(problems)
+            )
+        else:
+            actions.append(f"create rule {expected['name']}")
+
+        commands.append(
+            [
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                f"name={expected['name']}",
+                "dir=in",
+                "action=allow",
+                "protocol=" + expected["protocol"],
+                "localport=" + expected["localport"],
+                f"program={exe_path}",
+                "profile=" + ",".join(sorted(profiles)),
+                "remoteip=" + FIREWALL_REMOTE_SCOPE,
+                "enable=yes",
+            ]
+        )
+
+    return commands, actions, expected_rules
+
+
+def _ensure_windows_firewall_rules(allow_elevation: bool = False) -> bool:
+    """Make this app's inbound LAN rules correct and verified.
+
+    Returns True only when every required rule was read back and matched
+    after any repair. A rule is never trusted because its name matches.
+
+    `allow_elevation` stays False at startup so logging in never raises a
+    UAC prompt; only the explicit tray action asks for administrator
+    approval.
+    """
+
+    if os.name != "nt":
+        logger.info("Windows Firewall rules are only managed on Windows.")
+        return False
+
     if not _load_firewall_permission():
         logger.info(
             "Firewall permission not granted. LAN pairing will be unavailable. "
             "To enable LAN access, grant firewall permission in the tray menu."
         )
+        return False
+
+    exe_path = os.path.abspath(sys.executable)
+    frozen = bool(getattr(sys, "frozen", False))
+
+    profiles, detail = _active_firewall_profiles()
+
+    if not profiles:
+        profiles = list(FIREWALL_FALLBACK_PROFILES)
+        logger.warning(
+            "Could not read the active network profile (%s); assuming %s. "
+            "LAN pairing may stay blocked on a public network.",
+            detail or "no detail",
+            ",".join(profiles),
+        )
+
+    logger.info(
+        "Firewall check: exe=%s frozen=%s profiles=%s",
+        exe_path,
+        frozen,
+        ",".join(profiles),
+    )
+
+    commands, actions, expected_rules = _firewall_commands(exe_path, profiles)
+
+    if not commands:
+        logger.info(
+            "Windows Firewall rules already match this executable; nothing to change."
+        )
+        return True
+
+    for action in actions:
+        logger.info("Windows Firewall: %s", action)
+
+    if _is_elevated():
+        for command in commands:
+            rc, out, err = _run_netsh(command)
+
+            if rc != 0:
+                logger.error(
+                    "Windows Firewall command failed (exit %s): %s",
+                    rc,
+                    (err or out).strip()[:300],
+                )
+
+    elif not allow_elevation:
+        logger.warning(
+            "Windows Firewall rules need administrator approval. LAN pairing "
+            'stays unavailable until "Repair firewall rules" is chosen in '
+            "the tray menu."
+        )
+        return False
+
+    else:
+        granted, code, detail_text = _run_netsh_elevated(commands)
+
+        if not granted:
+            logger.error("Windows Firewall rules were not applied: %s", detail_text)
+            return False
+
+        logger.info("Elevated firewall helper finished (exit %s).", code)
+
+    verified = True
+
+    for expected in expected_rules:
+        actual = _read_firewall_rule(expected["name"])
+        problems = _firewall_rule_mismatches(actual, expected)
+
+        if problems:
+            verified = False
+            logger.error(
+                "Windows Firewall rule %s is still not usable: %s",
+                expected["name"],
+                "; ".join(problems),
+            )
+        else:
+            logger.info(
+                "Windows Firewall rule verified: %s (TCP %s, profiles %s, %s)",
+                expected["name"],
+                expected["localport"],
+                ",".join(sorted(expected["profiles"])),
+                expected["remoteip"],
+            )
+
+    if verified:
+        logger.info("Windows Firewall is ready for LAN pairing.")
+    else:
+        logger.warning(
+            "LAN pairing may not work until the firewall rules are fixed. "
+            'Use "Repair firewall rules" in the tray menu to retry.'
+        )
+
+    return verified
+
+
+def _startup_firewall_check() -> None:
+    """Verify the firewall rules at startup, without UAC.
+
+    The result is recorded for the tray menu, so a broken rule set shows
+    up as "Repair required" with a direct repair action instead of an
+    "enabled" label that would be untrue.
+    """
+
+    if not _load_firewall_permission():
+        logger.info(
+            "Firewall permission not granted. LAN pairing will be unavailable. "
+            "To enable LAN access, grant firewall permission in the tray menu."
+        )
+        _set_firewall_state(FIREWALL_STATE_PERMISSION, "permission not granted")
+        _refresh_tray_menu()
         return
 
-    exe = os.path.abspath(sys.executable)
-    for port, name in ((8000, "J-Cloud HTTP"), (8443, "J-Cloud HTTPS")):
-        rule_name = f"J-Cloud Server {name} ({port})"
-        try:
-            check = subprocess.run(
-                ["netsh", "advfirewall", "firewall", "show", "rule",
-                 f"name={rule_name}"],
-                capture_output=True, text=True, timeout=10,
-            )
-            if "No rules match" not in check.stdout:
-                continue  # rule already exists
-            subprocess.run(
-                ["netsh", "advfirewall", "firewall", "add", "rule",
-                 f"name={rule_name}",
-                 "dir=in", "action=allow", "protocol=TCP",
-                 f"localport={port}",
-                 f"program={exe}",
-                 "profile=private",
-                 "enable=yes"],
-                capture_output=True, text=True, timeout=10,
-            )
-            logger.info(
-                "Windows Firewall rule added: %s (port %d, private profile only)", rule_name, port
-            )
-        except Exception as e:
-            logger.warning(
-                "Could not add Windows Firewall rule for port %d: %s", port, e
-            )
+    if _ensure_windows_firewall_rules(allow_elevation=False):
+        _set_firewall_state(FIREWALL_STATE_ENABLED, "verified at startup")
+        _refresh_tray_menu()
+        return
+
+    logger.warning(
+        "LAN pairing is unavailable: the Windows Firewall rules need repair. "
+        'Choose "Repair firewall rules" in the tray menu.'
+    )
+
+    _set_firewall_state(FIREWALL_STATE_REPAIR, "rules need repair")
+
+    _notify_tray(
+        "LAN pairing is unavailable: Windows Firewall rules need repair. "
+        'Choose "Repair firewall rules" in the tray menu.',
+        "J-Cloud",
+    )
+
+    _refresh_tray_menu()
 
 
 @app.on_event("startup")
@@ -5789,7 +7073,7 @@ def on_startup():
 
     logger.info("j-Cloud Local File Server " "is starting...")
 
-    _ensure_windows_firewall_rules()
+    _startup_firewall_check()
 
     # Recover a lost .device_id / .pairing_state from the local DB before
     # anything (relay, registration, presence) reads the identity.
@@ -5835,6 +7119,11 @@ class PairRequest(BaseModel):
     # Required since Stage 3 (left Optional so an older app gets the
     # "update the app" message instead of a validation error).
     session_id: Optional[str] = None
+
+    # Recovery Step 5: optional recovery object. Missing means today's
+    # pairing behavior, unchanged. Present but malformed is refused before
+    # any state-changing work.
+    recovery: Optional[dict] = None
 
 
 def get_or_create_local_user(db: Session, online_user):
@@ -5990,6 +7279,7 @@ def pair_start(request: Request):
         "code": None,
         "expires": _utcnow() + PAIR_SESSION_TTL,
         "wrong": 0,
+        "in_progress": False,
     }
 
     with _pair_session_lock:
@@ -6044,6 +7334,7 @@ def pair_reveal(reveal_req: PairRevealRequest, request: Request):
 
 
 @app.post("/api/v1/system/pair")
+@_pairing_session_transaction
 def pair_device(
     pair_req: PairRequest,
     request: Request,
@@ -6087,9 +7378,23 @@ def pair_device(
             ),
         )
 
-    check_pairing_session_attempt(
-        pair_req.session_id, pair_req.pairing_code, pairing_source(request)
-    )
+    # The decorator atomically claimed this session before entering here.
+
+    recovery_request = None
+    if pair_req.recovery is not None:
+        try:
+            recovery_request = pairing_recovery.parse_pairing_recovery(
+                pair_req.recovery
+            )
+        except ValueError:
+            raise CodedHTTPException(
+                status_code=400,
+                code="recovery_request_invalid",
+                detail=(
+                    "Pairing recovery information was invalid, so nothing "
+                    "was changed. Generate a new pairing on the phone."
+                ),
+            )
 
     # -----------------------------------------------------
     # 2. Identify online account
@@ -6117,43 +7422,67 @@ def pair_device(
 
     save_online_user_token(active_online_token)
 
+    local_device_id = get_or_create_device_id()
+    if not local_device_id:
+        raise CodedHTTPException(
+            status_code=503,
+            code="laptop_identity_missing",
+            detail=(
+                "This laptop's device identity could not be verified. "
+                "Check the laptop's log, then try pairing again."
+            ),
+        )
+
+    recovery = None
+    if recovery_request is not None:
+        recovery = PairingRecovery.begin(
+            active_online_token,
+            local_device_id,
+            pair_req.session_id,
+            recovery_request,
+        )
+
     # -----------------------------------------------------
     # 3. Register laptop online
     # -----------------------------------------------------
 
     # D54: pairing cannot work if the laptop is not registered to
     # this account, so stop here and tell the phone why.
+    step_key = (
+        recovery.intent(pairing_recovery.STEP_DEVICE) if recovery else None
+    )
     registered = register_with_online_backend(
         active_online_token,
         get_tunnel_url(),
     )
 
-    # D60: this laptop was removed from the account. Reactivate it only
-    # when the phone says the user confirmed it, then register again.
-    # Without that confirmation the phone gets the 409 below and asks.
-    if (
-        not registered
-        and pair_req.reactivate
-        and _last_registration_failure is not None
-        and _last_registration_failure[0] == "removed"
-    ):
-        reactivate_removed_laptop(active_online_token)
-        registered = register_with_online_backend(
-            active_online_token,
-            get_tunnel_url(),
-        )
-
+    # Package A / E-5 Option A: registration has no removal outcome, so
+    # pairing never reactivates the laptop from a registration refusal.
+    # A revoked laptop is enforced by require_auth's 401 and is only
+    # brought back through the explicit /api/v1/system/reactivate path.
     if not registered:
         raise_registration_error()
+
+    if recovery:
+        recovery.complete(pairing_recovery.STEP_DEVICE, step_key)
 
     # -----------------------------------------------------
     # 4. Create/find local user
     # -----------------------------------------------------
 
+    step_key = (
+        recovery.intent(pairing_recovery.STEP_LOCAL_USER) if recovery else None
+    )
     local_user = get_or_create_local_user(
         db,
         online_user,
     )
+    if recovery:
+        recovery.complete(
+            pairing_recovery.STEP_LOCAL_USER,
+            step_key,
+            {"local_user_id": str(local_user.id)},
+        )
 
     # -----------------------------------------------------
     # Single-account enforcement.
@@ -6201,53 +7530,127 @@ def pair_device(
         elif previous_paired_user_id is not None:
             account_changed = previous_paired_user_id != local_user.id
 
-    if account_changed and previous_paired_user_id is not None:
+    # Resolve the established identity before changing sessions so revocation
+    # is scoped to this device, never to every session of the previous account.
+    local_device_name = socket.gethostname()
+    target_device = (
+        db.query(DeviceModel)
+        .filter(DeviceModel.device_token == local_device_id)
+        .first()
+    )
 
-        removed = (
-            db.query(SessionModel)
-            .filter(SessionModel.user_id == previous_paired_user_id)
-            .delete(synchronize_session=False)
+    if target_device is not None and target_device.user_id != local_user.id:
+        # Snapshot the exact ids before deleting; a later session is never
+        # removed by a device-wide predicate.
+        exact_session_ids = [
+            str(row[0])
+            for row in db.query(SessionModel.id)
+            .filter(SessionModel.device_id == target_device.id)
+            .all()
+        ]
+        step_key = (
+            recovery.intent(
+                pairing_recovery.STEP_OLD_SESSIONS,
+                {"local_session_ids": exact_session_ids},
+            )
+            if recovery
+            else None
         )
-
+        removed = 0
+        if exact_session_ids:
+            removed = (
+                db.query(SessionModel)
+                .filter(SessionModel.id.in_([int(v) for v in exact_session_ids]))
+                .delete(synchronize_session=False)
+            )
         db.commit()
-
-        reset_subscription_cache()
-
+        if recovery:
+            recovery.complete(pairing_recovery.STEP_OLD_SESSIONS, step_key)
         logger.warning(
-            "Laptop re-paired to a different account: "
-            "previous user_id=%s superseded, %s session(s) revoked.",
-            previous_paired_user_id,
+            "Revoked %s device-scoped session(s) before laptop ownership transfer.",
             removed,
         )
+    elif recovery:
+        # Nothing to delete: record the verified no-op so completion can
+        # require every catalogue step, not just the conditional ones.
+        step_key = recovery.intent(
+            pairing_recovery.STEP_OLD_SESSIONS,
+            {"local_session_ids": []},
+        )
+        recovery.complete(pairing_recovery.STEP_OLD_SESSIONS, step_key)
 
-    save_active_pairing(local_user.id, online_account_id)
+    if account_changed:
+        reset_subscription_cache()
+        logger.warning(
+            "Laptop re-paired to a different account: previous user_id=%s superseded.",
+            previous_paired_user_id,
+        )
+
+    step_key = (
+        recovery.intent(pairing_recovery.STEP_PAIRING_RECORD) if recovery else None
+    )
+    if not save_active_pairing(local_user.id, online_account_id):
+        raise CodedHTTPException(
+            status_code=503,
+            code="pairing_state_unavailable",
+            detail=(
+                "Pairing couldn't finish because the laptop couldn't save its "
+                "pairing state. No new laptop session was created. Try again."
+            ),
+        )
+    if recovery:
+        saved_record = load_pairing_record()
+        if (
+            not saved_record
+            or saved_record.get("local_user_id") != local_user.id
+            or saved_record.get("online_user_id") != online_account_id
+        ):
+            raise CodedHTTPException(
+                status_code=503,
+                code="pairing_state_unavailable",
+                detail=(
+                    "Pairing couldn't verify its saved pairing state. Stop "
+                    "and tap Resume pairing in the app."
+                ),
+            )
+        recovery.complete(pairing_recovery.STEP_PAIRING_RECORD, step_key)
 
     # -----------------------------------------------------
     # 5. Create/find local DeviceModel
     #
-    # IMPORTANT:
-    #
-    # The same stable laptop device ID used
-    # by the online backend is used locally.
-    #
-    # This allows the session to be linked
-    # to the device and therefore revoked.
+    # The same stable laptop device ID used by the online backend is used
+    # locally, allowing the new session to be linked and later revoked.
     # -----------------------------------------------------
-
-    # Pairing is the deliberate re-pair path: a fresh identity is allowed
-    # here, unlike background callers.
-    local_device_id = get_or_create_device_id(allow_new=True)
-
-    local_device_name = socket.gethostname()
 
     # -----------------------------------------------------
     # Create long-lived online refresh session
     # -----------------------------------------------------
 
-    refresh_token = request_online_refresh_token(
-        active_online_token,
-        local_device_id,
-    )
+    if recovery:
+        refresh_step_key = recovery.intent(pairing_recovery.STEP_REFRESH_SESSION)
+        performed = recovery.perform(
+            pairing_recovery.STEP_REFRESH_SESSION, refresh_step_key
+        )
+        refresh_token = performed.get("refresh_token")
+        if not refresh_token:
+            raise CodedHTTPException(
+                status_code=503,
+                code="recovery_unknown",
+                detail=(
+                    "The laptop could not confirm its online sign-in. Stop "
+                    "and tap Resume pairing in the app."
+                ),
+            )
+        recovery.complete(
+            pairing_recovery.STEP_REFRESH_SESSION,
+            refresh_step_key,
+            {"new_token_id": str(performed.get("new_token_id"))},
+        )
+    else:
+        refresh_token = request_online_refresh_token(
+            active_online_token,
+            local_device_id,
+        )
 
     if not refresh_token:
 
@@ -6260,24 +7663,109 @@ def pair_device(
             ),
         )
 
-    save_online_refresh_token(refresh_token)
+    commitment = hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()
+    if recovery:
+        store_step_key = recovery.intent(
+            pairing_recovery.STEP_REFRESH_STORED,
+            {"token_sha256": commitment},
+        )
+        stored = (
+            save_online_refresh_token(refresh_token)
+            and _read_secret(REFRESH_TOKEN_FILE) is not None
+            and secrets.compare_digest(_read_secret(REFRESH_TOKEN_FILE), refresh_token)
+        )
+        if not stored:
+            raise CodedHTTPException(
+                status_code=503,
+                code="refresh_token_not_saved",
+                detail=(
+                    "Pairing couldn't confirm that the laptop saved its "
+                    "sign-in. Stop and tap Resume pairing in the app."
+                ),
+            )
+        recovery.complete(
+            pairing_recovery.STEP_REFRESH_STORED,
+            store_step_key,
+            {"token_sha256": commitment},
+        )
+    else:
+        save_online_refresh_token(refresh_token)
 
+    step_key = (
+        recovery.intent(
+            pairing_recovery.STEP_OWNERSHIP,
+            {"local_device_id": local_device_id},
+        )
+        if recovery
+        else None
+    )
     device = try_pair_device(
         db,
         local_user,
         local_device_name,
         local_device_id,
+        allow_account_transfer=True,
     )
+    if device is None:
+        raise CodedHTTPException(
+            status_code=503,
+            code="device_pairing_failed",
+            detail=(
+                "Pairing couldn't transfer this laptop to the account. "
+                "Stop and tap Resume pairing in the app."
+            ),
+        )
+    if recovery:
+        verified_device = (
+            db.query(DeviceModel).filter(DeviceModel.id == device.id).first()
+        )
+        if (
+            verified_device is None
+            or verified_device.user_id != local_user.id
+            or not verified_device.is_active
+            or verified_device.device_token != local_device_id
+        ):
+            raise CodedHTTPException(
+                status_code=503,
+                code="recovery_step_not_verified",
+                detail=(
+                    "Pairing couldn't verify the laptop's local device record. "
+                    "Stop and tap Resume pairing in the app."
+                ),
+            )
+        recovery.complete(pairing_recovery.STEP_OWNERSHIP, step_key)
 
     # -----------------------------------------------------
     # 6. Create local session linked to device
     # -----------------------------------------------------
 
+    step_key = (
+        recovery.intent(pairing_recovery.STEP_PHONE_SESSION) if recovery else None
+    )
     local_token = issue_session(
         db,
         local_user.id,
         device_id=device.id,
     )
+    local_session_id = None
+    if recovery:
+        session_row = (
+            db.query(SessionModel)
+            .filter(SessionModel.token == local_token)
+            .first()
+        )
+        local_session_id = str(session_row.id) if session_row is not None else None
+        _save_recovery_local(
+            recovery.attempt_id,
+            local_device_id,
+            local_session_id=local_session_id,
+        )
+        recovery.complete(
+            pairing_recovery.STEP_PHONE_SESSION,
+            step_key,
+            {"local_session_id": local_session_id},
+        )
+        recovery.finish()
 
     if pair_req.session_id:
         # S9: one session, one pairing.
@@ -6292,6 +7780,322 @@ def pair_device(
 
     return {
         "local_token": local_token,
+    }
+
+
+class PairResumeRequest(BaseModel):
+    attempt_id: str
+    ticket: str
+    user_token: str
+
+
+@app.post("/api/v1/system/pair/resume")
+def pair_resume(
+    resume_req: PairResumeRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Finish an interrupted pairing over the LAN with a phone-issued ticket.
+
+    This route is never reachable through Cloudflare or the relay. It
+    accepts no pairing code and cannot create a new attempt or ticket.
+    """
+    if is_remote_cloudflare_request(request) or request.headers.get("X-JCloud-Relay"):
+        raise CodedHTTPException(
+            status_code=403,
+            code="resume_lan_only",
+            detail="Pairing resume is available only on the laptop's local network.",
+        )
+
+    source = pairing_source(request)
+    _raise_if_source_locked(source)
+
+    persisted_device_id = get_persisted_device_id()
+    if not persisted_device_id:
+        raise CodedHTTPException(
+            status_code=403,
+            code="recovery_device_mismatch",
+            detail="This laptop does not match the interrupted pairing.",
+        )
+
+    client = pairing_recovery.AccountRecoveryClient(
+        ONLINE_BACKEND_URL, resume_req.user_token
+    )
+    try:
+        claim = client.claim(
+            resume_req.attempt_id, persisted_device_id, resume_req.ticket
+        )
+    except pairing_recovery.RecoveryError as exc:
+        raise _recovery_stopped(exc)
+
+    account_work = claim.get("work_token")
+    if not account_work:
+        raise CodedHTTPException(
+            status_code=503,
+            code="recovery_unknown",
+            detail="The account did not confirm this Resume. Try again from the app.",
+        )
+
+    recovery = PairingRecovery(
+        client,
+        {
+            "attempt_id": claim["attempt_id"],
+            "device_id": persisted_device_id,
+            "expires_at": claim.get("expires_at"),
+        },
+        account_work,
+        "resume",
+    )
+    _save_recovery_local(claim["attempt_id"], persisted_device_id)
+    _save_recovery_display(
+        claim["attempt_id"], claim.get("expires_at"), "resuming", _utcnow()
+    )
+
+    states = {
+        row.get("step"): row for row in (claim.get("steps") or [])
+    }
+
+    def state_of(step: str) -> str:
+        row = states.get(step) or {}
+        return row.get("state") or "not_started"
+
+    local_user = None
+
+    try:
+        # Step 1: the account-side device registration (idempotent upsert).
+        if state_of(pairing_recovery.STEP_DEVICE) != "completed":
+            key = recovery.intent(pairing_recovery.STEP_DEVICE)
+            if not register_with_online_backend(
+                resume_req.user_token, get_tunnel_url()
+            ):
+                raise_registration_error()
+            recovery.complete(pairing_recovery.STEP_DEVICE, key)
+
+        online_user = get_online_user(resume_req.user_token)
+        online_account_id = None
+        try:
+            online_account_id = int(online_user.get("id"))
+        except (TypeError, ValueError, AttributeError):
+            online_account_id = None
+
+        # Step 2: resolve the local account row.
+        if state_of(pairing_recovery.STEP_LOCAL_USER) != "completed":
+            key = recovery.intent(pairing_recovery.STEP_LOCAL_USER)
+            local_user = get_or_create_local_user(db, online_user)
+            recovery.complete(
+                pairing_recovery.STEP_LOCAL_USER,
+                key,
+                {"local_user_id": str(local_user.id)},
+            )
+        else:
+            local_user = get_or_create_local_user(db, online_user)
+
+        # Step 3: delete only the exact local session ids recorded at intent.
+        if state_of(pairing_recovery.STEP_OLD_SESSIONS) != "completed":
+            exact_ids = (states.get(pairing_recovery.STEP_OLD_SESSIONS) or {}).get(
+                "evidence", {}
+            ).get("local_session_ids") or []
+            key = recovery.intent(
+                pairing_recovery.STEP_OLD_SESSIONS,
+                {"local_session_ids": exact_ids},
+            )
+            if exact_ids:
+                db.query(SessionModel).filter(
+                    SessionModel.id.in_([int(value) for value in exact_ids])
+                ).delete(synchronize_session=False)
+                db.commit()
+            remaining = (
+                db.query(SessionModel)
+                .filter(SessionModel.id.in_([int(value) for value in exact_ids]))
+                .count()
+                if exact_ids
+                else 0
+            )
+            if remaining:
+                raise CodedHTTPException(
+                    status_code=503,
+                    code="recovery_step_not_verified",
+                    detail="Pairing recovery could not verify its local cleanup.",
+                )
+            recovery.complete(pairing_recovery.STEP_OLD_SESSIONS, key)
+
+        # Step 4: save and read back the pairing record.
+        if state_of(pairing_recovery.STEP_PAIRING_RECORD) != "completed":
+            key = recovery.intent(pairing_recovery.STEP_PAIRING_RECORD)
+            if not save_active_pairing(local_user.id, online_account_id):
+                raise CodedHTTPException(
+                    status_code=503,
+                    code="pairing_state_unavailable",
+                    detail="The laptop could not save its pairing state.",
+                )
+            saved = load_pairing_record()
+            if (
+                not saved
+                or saved.get("local_user_id") != local_user.id
+                or saved.get("online_user_id") != online_account_id
+            ):
+                raise CodedHTTPException(
+                    status_code=503,
+                    code="pairing_state_unavailable",
+                    detail="The laptop could not verify its pairing state.",
+                )
+            recovery.complete(pairing_recovery.STEP_PAIRING_RECORD, key)
+
+        # Steps 5 and 6: obtain and durably store the online refresh session.
+        refresh_token = None
+        refresh_verification = recovery.verify(pairing_recovery.STEP_REFRESH_STORED)
+        if refresh_verification.get("state") == "completed":
+            stored = _read_secret(REFRESH_TOKEN_FILE)
+            if stored:
+                refresh_token = stored
+        if refresh_token is None:
+            key = recovery.intent(pairing_recovery.STEP_REFRESH_SESSION)
+            performed = recovery.perform(
+                pairing_recovery.STEP_REFRESH_SESSION, key
+            )
+            refresh_token = performed.get("refresh_token")
+            if not refresh_token:
+                raise CodedHTTPException(
+                    status_code=503,
+                    code="recovery_unknown",
+                    detail="The laptop could not obtain a confirmed online session.",
+                )
+            recovery.complete(
+                pairing_recovery.STEP_REFRESH_SESSION,
+                key,
+                {"new_token_id": str(performed.get("new_token_id"))},
+            )
+
+            commitment = hashlib.sha256(
+                refresh_token.encode("utf-8")
+            ).hexdigest()
+            store_key = recovery.intent(
+                pairing_recovery.STEP_REFRESH_STORED,
+                {"token_sha256": commitment},
+            )
+            if not save_online_refresh_token(refresh_token):
+                raise CodedHTTPException(
+                    status_code=503,
+                    code="refresh_token_not_saved",
+                    detail="The laptop could not save its online sign-in.",
+                )
+            readback = _read_secret(REFRESH_TOKEN_FILE)
+            if not readback or not secrets.compare_digest(readback, refresh_token):
+                raise CodedHTTPException(
+                    status_code=503,
+                    code="refresh_token_not_saved",
+                    detail="The laptop could not verify its saved online sign-in.",
+                )
+            recovery.complete(
+                pairing_recovery.STEP_REFRESH_STORED,
+                store_key,
+                {"token_sha256": commitment},
+            )
+
+        # Step 7: transfer the local device row and verify it.
+        if state_of(pairing_recovery.STEP_OWNERSHIP) != "completed":
+            key = recovery.intent(
+                pairing_recovery.STEP_OWNERSHIP,
+                {"local_device_id": persisted_device_id},
+            )
+            device = try_pair_device(
+                db,
+                local_user,
+                socket.gethostname(),
+                persisted_device_id,
+                allow_account_transfer=True,
+            )
+            if device is None:
+                raise CodedHTTPException(
+                    status_code=503,
+                    code="device_pairing_failed",
+                    detail="The laptop could not transfer its local device record.",
+                )
+            recovery.complete(pairing_recovery.STEP_OWNERSHIP, key)
+        else:
+            device = (
+                db.query(DeviceModel)
+                .filter(DeviceModel.device_token == persisted_device_id)
+                .first()
+            )
+
+        if device is None:
+            raise CodedHTTPException(
+                status_code=503,
+                code="recovery_step_not_verified",
+                detail="The laptop could not find its local device record.",
+            )
+
+        # Step 8: deliver the exact recorded local session or create one.
+        record = load_recovery_local() or {}
+        phone_state = state_of(pairing_recovery.STEP_PHONE_SESSION)
+        evidence = (states.get(pairing_recovery.STEP_PHONE_SESSION) or {}).get(
+            "evidence", {}
+        ) or {}
+        local_session_id = evidence.get("local_session_id") or record.get(
+            "local_session_id"
+        )
+        local_token = None
+        if local_session_id:
+            row = (
+                db.query(SessionModel)
+                .filter(SessionModel.id == int(local_session_id))
+                .first()
+            )
+            if row is not None:
+                local_token = row.token
+        if phone_state == "completed" and local_token is None:
+            raise CodedHTTPException(
+                status_code=503,
+                code="recovery_step_not_verified",
+                detail=(
+                    "The previous local session cannot be recovered safely. "
+                    "Start a fresh pairing on the phone."
+                ),
+            )
+        if local_token is None:
+            key = recovery.intent(pairing_recovery.STEP_PHONE_SESSION)
+            local_token = issue_session(
+                db, local_user.id, device_id=device.id
+            )
+            row = (
+                db.query(SessionModel)
+                .filter(SessionModel.token == local_token)
+                .first()
+            )
+            local_session_id = str(row.id) if row is not None else None
+            _save_recovery_local(
+                recovery.attempt_id,
+                persisted_device_id,
+                local_session_id=local_session_id,
+            )
+            recovery.complete(
+                pairing_recovery.STEP_PHONE_SESSION,
+                key,
+                {"local_session_id": local_session_id},
+            )
+        elif phone_state != "completed":
+            key = recovery.intent(
+                pairing_recovery.STEP_PHONE_SESSION,
+                {"local_session_id": local_session_id},
+            )
+            recovery.complete(
+                pairing_recovery.STEP_PHONE_SESSION,
+                key,
+                {"local_session_id": local_session_id},
+            )
+
+        recovery.finish()
+    except HTTPException:
+        db.rollback()
+        raise
+
+    _save_recovery_display(None, None, "completed", _utcnow())
+    return {
+        "local_token": local_token,
+        "device_id": persisted_device_id,
+        "cert_sha256": _lan_cert_sha256,
+        "lan_https_port": LAN_HTTPS_PORT,
     }
 
 
@@ -10390,6 +12194,14 @@ def _serve_forever() -> None:
 
 
 if __name__ == "__main__":
+
+    # One server per Windows session: the sign-in task and a manual
+    # launch (or the installer's Finish page) must not run two copies.
+    if not _acquire_single_instance_lock():
+
+        logger.info("Another J-Cloud server is already running; exiting.")
+
+        sys.exit(0)
 
     print()
 

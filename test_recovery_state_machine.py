@@ -1,0 +1,581 @@
+"""Local state-machine tests for the account-side recovery service.
+
+These tests use a bounded in-memory fake database and call the FastAPI
+handler functions directly. They prove local transitions, idempotency,
+exact-id revocation, and error mapping. They do NOT prove PostgreSQL
+locking, isolation, RLS, or real contention.
+
+Run with:
+    venv\\Scripts\\python.exe -m unittest test_recovery_state_machine -v
+"""
+
+import datetime
+import hashlib
+import os
+import sys
+import types
+import unittest
+import uuid
+from unittest import mock
+
+os.environ.setdefault("JWT_SECRET", "test-only-secret")
+os.environ.setdefault("PAYSTACK_SECRET_KEY", "test-only-paystack")
+os.environ.setdefault("DATABASE_URL", "postgresql://test:test@127.0.0.1:5432/test")
+
+
+class _NoopCursor:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, *args, **kwargs):
+        return None
+
+    def fetchone(self):
+        return None
+
+    def fetchall(self):
+        return []
+
+
+class _NoopConnection:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def cursor(self):
+        return _NoopCursor()
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+
+class _NoopPool:
+    def __init__(self, *args, **kwargs):
+        self.closed = False
+
+    def open(self):
+        pass
+
+    def close(self):
+        pass
+
+    def getconn(self):
+        return _NoopConnection()
+
+    def putconn(self, conn):
+        pass
+
+
+_pool_module = types.ModuleType("psycopg_pool")
+_pool_module.ConnectionPool = _NoopPool
+sys.modules["psycopg_pool"] = _pool_module
+
+import online_backend as backend  # noqa: E402
+
+USER = {"user_id": 7, "email": "owner@example.com", "username": "owner"}
+
+
+def _now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _aware(value):
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=datetime.timezone.utc)
+    return value
+
+
+class _FakeRecoveryDb:
+    def __init__(self):
+        self.attempts = {}
+        self.steps = {}
+        self.keys = {}
+        self.tickets = {}
+        self.devices = {
+            "laptop-1": {"device_id": "laptop-1", "status": "active", "user_id": USER["user_id"]}
+        }
+        self.tokens = {}
+        self.next_token_id = 100
+        self.committed = 0
+        self.rolled_back = 0
+
+    def db(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def cursor(self):
+        return _FakeCursor(self)
+
+    def commit(self):
+        self.committed += 1
+
+    def rollback(self):
+        self.rolled_back += 1
+
+    # -- helpers -------------------------------------------------
+    def add_token(self, revoked=False, token_hash=None):
+        token_id = self.next_token_id
+        self.next_token_id += 1
+        self.tokens[token_id] = {
+            "id": token_id,
+            "user_id": USER["user_id"],
+            "device_id": "laptop-1",
+            "token_hash": token_hash or ("hash-" + str(token_id)),
+            "revoked": revoked,
+            "expires_at": _now() + datetime.timedelta(days=90),
+            "family_id": None,
+        }
+        return token_id
+
+    def pending_attempt(self):
+        return next(a for a in self.attempts.values() if a["state"] == "pending")
+
+
+class _FakeCursor:
+    def __init__(self, fake):
+        self.fake = fake
+        self._one = None
+        self._all = []
+        self.rowcount = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, query, params=None):
+        sql = " ".join(query.split())
+        self._one = None
+        self._all = []
+        self.rowcount = 0
+        fake = self.fake
+        params = () if params is None else params
+
+        if sql.startswith("SET LOCAL lock_timeout") or sql.startswith("SET TRANSACTION"):
+            return
+        if "SELECT id, email, username FROM users" in sql:
+            self._one = {"id": USER["user_id"], "email": USER["email"], "username": USER["username"]}
+            return
+        if "SELECT device_id, status FROM devices" in sql:
+            row = fake.devices.get(params[0])
+            if row and row["user_id"] == params[1]:
+                self._one = dict(row)
+            return
+        if "FROM jcloud_recovery.attempts" in sql and "pairing_session_id = %s" in sql:
+            for attempt in fake.attempts.values():
+                if (attempt["laptop_device_id"] == params[0]
+                        and attempt["pairing_session_id"] == params[1]):
+                    self._one = attempt
+            return
+        if "FROM jcloud_recovery.attempts" in sql and "state = 'pending'" in sql and "SELECT id" in sql:
+            for attempt in fake.attempts.values():
+                if attempt["laptop_device_id"] == params[0] and attempt["state"] == "pending":
+                    self._one = {"id": attempt["id"]}
+            return
+        if "FROM jcloud_recovery.attempts" in sql and "WHERE id = %s AND user_id = %s" in sql:
+            attempt = fake.attempts.get(str(params[0]))
+            if attempt and attempt["user_id"] == params[1]:
+                self._one = attempt
+            return
+        if sql.startswith("INSERT INTO jcloud_recovery.attempts"):
+            attempt_id, user_id, laptop, phone, secret_hash, pair, work_hash, work_exp = params
+            fake.attempts[attempt_id] = {
+                "id": attempt_id,
+                "user_id": user_id,
+                "laptop_device_id": laptop,
+                "phone_device_id": phone,
+                "phone_secret_hash": secret_hash,
+                "verifier_version": 1,
+                "pairing_session_id": pair,
+                "created_at": _now(),
+                "expires_at": _now() + datetime.timedelta(hours=24),
+                "state": "pending",
+                "ended_at": None,
+                "ended_by": None,
+                "version": 1,
+                "initial_work_token_hash": work_hash,
+                "initial_work_expires_at": _aware(work_exp),
+            }
+            return
+        if sql.startswith("UPDATE jcloud_recovery.attempts SET state"):
+            attempt = fake.attempts.get(str(params[2]))
+            if attempt:
+                attempt.update(state=params[0], ended_by=params[1], ended_at=_now())
+                attempt["version"] += 1
+                self.rowcount = 1
+            return
+        if sql.startswith("DELETE FROM jcloud_recovery.attempts WHERE id"):
+            if fake.attempts.pop(str(params[0]), None) is not None:
+                self.rowcount = 1
+                fake.steps = {k: v for k, v in fake.steps.items() if k[0] != str(params[0])}
+                fake.keys = {k: v for k, v in fake.keys.items() if k[0] != str(params[0])}
+                fake.tickets = {k: v for k, v in fake.tickets.items() if v["attempt_id"] != str(params[0])}
+            return
+        if sql.startswith("SELECT id, state, expires_at FROM jcloud_recovery.attempts"):
+            matches = [
+                a for a in fake.attempts.values()
+                if a["user_id"] == params[0] and a["phone_device_id"] == params[1]
+                and a["state"] == "pending"
+            ]
+            matches.sort(key=lambda a: a["created_at"], reverse=True)
+            self._one = matches[0] if matches else None
+            return
+        if "FROM jcloud_recovery.resume_tickets" in sql and "ended_at IS NULL" in sql and "SELECT id" in sql:
+            for ticket in fake.tickets.values():
+                if ticket["attempt_id"] == str(params[0]) and ticket["ended_at"] is None:
+                    self._one = {"id": ticket["id"]}
+            return
+        if sql.startswith("INSERT INTO jcloud_recovery.resume_tickets"):
+            ticket_id, attempt_id, ticket_hash, expires_at = params
+            fake.tickets[ticket_id] = {
+                "id": ticket_id,
+                "attempt_id": str(attempt_id),
+                "ticket_hash": ticket_hash,
+                "issued_at": _now(),
+                "expires_at": _aware(expires_at),
+                "claimed_at": None,
+                "claimed_by_device_id": None,
+                "work_token_hash": None,
+                "work_expires_at": None,
+                "ended_at": None,
+            }
+            return
+        if "FROM jcloud_recovery.resume_tickets" in sql and "ticket_hash = %s" in sql:
+            for ticket in fake.tickets.values():
+                if ticket["attempt_id"] == str(params[0]) and ticket["ticket_hash"] == params[1]:
+                    self._one = ticket
+            return
+        if "FROM jcloud_recovery.resume_tickets" in sql and "work_token_hash = %s" in sql:
+            for ticket in fake.tickets.values():
+                if (ticket["attempt_id"] == str(params[0])
+                        and ticket["work_token_hash"] == params[1]
+                        and ticket["ended_at"] is None
+                        and ticket["work_expires_at"] is not None
+                        and ticket["work_expires_at"] > _now()):
+                    self._one = {"id": ticket["id"]}
+            return
+        if sql.startswith("UPDATE jcloud_recovery.resume_tickets SET claimed_at"):
+            ticket = fake.tickets.get(str(params[3]))
+            if ticket and ticket["claimed_at"] is None and ticket["ended_at"] is None:
+                ticket["claimed_at"] = _now()
+                ticket["claimed_by_device_id"] = params[0]
+                ticket["work_token_hash"] = params[1]
+                ticket["work_expires_at"] = _aware(params[2])
+                self.rowcount = 1
+            return
+        if sql.startswith("SELECT step, state, generation") and "FROM jcloud_recovery.attempt_steps" in sql:
+            self._all = [
+                row for (attempt_id, _step), row in fake.steps.items()
+                if attempt_id == str(params[0])
+            ]
+            self._all.sort(key=lambda row: row["step"])
+            return
+        if sql.startswith("SELECT outcome FROM jcloud_recovery.step_keys"):
+            outcome = fake.keys.get((str(params[0]), params[1], str(params[2])))
+            self._one = {"outcome": outcome} if outcome is not None else None
+            return
+        if "FROM jcloud_recovery.attempt_steps" in sql and "step = %s" in sql and "SELECT *" in sql:
+            self._one = fake.steps.get((str(params[0]), params[1]))
+            return
+        if sql.startswith("UPDATE jcloud_recovery.attempt_steps SET state = 'intent'"):
+            generation, key, evidence_json, attempt_id, step = params
+            row = fake.steps[(str(attempt_id), step)]
+            row.update(
+                state="intent",
+                generation=generation,
+                current_key=key,
+                intent_at=_now(),
+                completed_at=None,
+                evidence=__import__("json").loads(evidence_json),
+            )
+            return
+        if sql.startswith("INSERT INTO jcloud_recovery.attempt_steps"):
+            attempt_id, step, key, evidence_json = params
+            fake.steps[(str(attempt_id), step)] = {
+                "step": step,
+                "state": "intent",
+                "generation": 0,
+                "current_key": key,
+                "intent_at": _now(),
+                "completed_at": None,
+                "evidence": __import__("json").loads(evidence_json),
+            }
+            return
+        if sql.startswith("INSERT INTO jcloud_recovery.step_keys"):
+            attempt_id, step, key, outcome_json = params
+            fake.keys[(str(attempt_id), step, str(key))] = __import__("json").loads(outcome_json)
+            return
+        if sql.startswith("UPDATE jcloud_recovery.attempt_steps SET evidence"):
+            evidence_json, attempt_id, step = params
+            row = fake.steps[(str(attempt_id), step)]
+            row["evidence"] = __import__("json").loads(evidence_json)
+            return
+        if sql.startswith("UPDATE jcloud_recovery.attempt_steps SET state = 'completed'"):
+            evidence_json, attempt_id, step = params
+            row = fake.steps[(str(attempt_id), step)]
+            row.update(state="completed", completed_at=_now(), evidence=__import__("json").loads(evidence_json))
+            return
+        if sql.startswith("SELECT step FROM jcloud_recovery.attempt_steps"):
+            self._all = [
+                {"step": row["step"]} for (attempt_id, _step), row in fake.steps.items()
+                if attempt_id == str(params[0]) and row["state"] == "completed"
+            ]
+            return
+        if "FROM refresh_tokens" in sql and "revoked = FALSE" in sql and "SELECT id" in sql:
+            self._all = [
+                {"id": token["id"]} for token in fake.tokens.values()
+                if token["user_id"] == params[0] and token["device_id"] == params[1]
+                and not token["revoked"]
+            ]
+            self._all.sort(key=lambda row: row["id"])
+            return
+        if sql.startswith("UPDATE refresh_tokens SET revoked = TRUE"):
+            ids = [int(value) for value in (params[2] or [])]
+            for token in fake.tokens.values():
+                if (token["user_id"] == params[0] and token["device_id"] == params[1]
+                        and token["id"] in ids):
+                    token["revoked"] = True
+            self.rowcount = len(ids)
+            return
+        if sql.startswith("INSERT INTO refresh_tokens"):
+            user_id, device_id, token_hash, expires_at = params[:4]
+            token_id = fake.add_token(token_hash=token_hash)
+            fake.tokens[token_id]["expires_at"] = _aware(expires_at)
+            self._one = {"id": token_id}
+            return
+        if "FROM refresh_tokens" in sql and "SELECT id, token_hash, revoked, expires_at" in sql:
+            token = fake.tokens.get(int(params[0]))
+            if (token and token["user_id"] == params[1] and token["device_id"] == params[2]):
+                self._one = dict(token)
+            return
+        if "FROM refresh_tokens" in sql and "id = ANY" in sql and "revoked = FALSE" in sql:
+            ids = [int(value) for value in (params[0] or [])]
+            for token in fake.tokens.values():
+                if token["id"] in ids and not token["revoked"]:
+                    self._one = {"id": token["id"]}
+                    break
+            return
+        raise AssertionError("Unexpected SQL: " + sql)
+
+    def fetchone(self):
+        return self._one
+
+    def fetchall(self):
+        return self._all
+
+
+def _create(fake, secret="s" * 43, pairing="pair-1", replace=None, device="laptop-1"):
+    request = backend.RecoveryAttemptCreate(
+        device_id=device,
+        pairing_session_id=pairing,
+        phone_device_id="phone-1",
+        phone_secret=secret,
+        replace_attempt_id=replace,
+    )
+    return backend.create_recovery_attempt(request, USER)
+
+
+class RecoveryStateMachineTests(unittest.TestCase):
+    def setUp(self):
+        self.fake = _FakeRecoveryDb()
+        patcher = mock.patch.object(backend, "get_db", self.fake.db)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _created(self, **kwargs):
+        response = _create(self.fake, **kwargs)
+        attempt = self.fake.attempts[response["attempt_id"]]
+        return response, attempt
+
+    def test_creation_is_idempotent_and_never_reissues_work(self):
+        first, attempt = self._created()
+        self.assertEqual(first["state"], "pending")
+        self.assertTrue(first["initial_work_token"])
+        second = _create(self.fake)
+        self.assertEqual(second["attempt_id"], first["attempt_id"])
+        self.assertIsNone(second["initial_work_token"])
+        self.assertEqual(len(self.fake.attempts), 1)
+        self.assertEqual(attempt["state"], "pending")
+
+    def test_creation_rejects_a_different_secret_for_the_same_pair(self):
+        self._created()
+        with self.assertRaises(backend.HTTPException) as raised:
+            _create(self.fake, secret="x" * 43)
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(raised.exception.detail, "recovery_secret_mismatch")
+
+    def test_second_pending_laptop_requires_explicit_replacement(self):
+        first, _ = self._created()
+        with self.assertRaises(backend.HTTPException) as raised:
+            _create(self.fake, pairing="pair-2")
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(raised.exception.detail, "recovery_attempt_pending")
+        second, _ = self._created(
+            pairing="pair-2", replace=first["attempt_id"]
+        )
+        self.assertNotEqual(second["attempt_id"], first["attempt_id"])
+        self.assertNotIn(first["attempt_id"], self.fake.attempts)
+
+    def test_resume_requires_exact_secret_and_is_single_use(self):
+        created, _ = self._created()
+        bad = backend.RecoveryResumeRequest(phone_device_id="phone-1", phone_secret="x" * 43)
+        with self.assertRaises(backend.HTTPException) as raised:
+            backend.resume_recovery_attempt(created["attempt_id"], bad, USER)
+        self.assertEqual(raised.exception.status_code, 403)
+        good = backend.RecoveryResumeRequest(phone_device_id="phone-1", phone_secret="s" * 43)
+        ticket = backend.resume_recovery_attempt(created["attempt_id"], good, USER)
+        self.assertTrue(ticket["ticket"])
+        with self.assertRaises(backend.HTTPException) as raised:
+            backend.resume_recovery_attempt(created["attempt_id"], good, USER)
+        self.assertEqual(raised.exception.detail, "recovery_already_running")
+
+    def test_claim_binds_device_and_returns_work_once(self):
+        created, _ = self._created()
+        good = backend.RecoveryResumeRequest(phone_device_id="phone-1", phone_secret="s" * 43)
+        ticket = backend.resume_recovery_attempt(created["attempt_id"], good, USER)
+        wrong = backend.RecoveryClaimRequest(device_id="another-laptop", ticket=ticket["ticket"])
+        with self.assertRaises(backend.HTTPException) as raised:
+            backend.claim_recovery_ticket(created["attempt_id"], wrong, USER)
+        self.assertEqual(raised.exception.status_code, 403)
+        claim = backend.claim_recovery_ticket(
+            created["attempt_id"],
+            backend.RecoveryClaimRequest(device_id="laptop-1", ticket=ticket["ticket"]),
+            USER,
+        )
+        self.assertTrue(claim["work_token"])
+        again = backend.RecoveryClaimRequest(device_id="laptop-1", ticket=ticket["ticket"])
+        with self.assertRaises(backend.HTTPException) as raised:
+            backend.claim_recovery_ticket(created["attempt_id"], again, USER)
+        self.assertEqual(raised.exception.detail, "recovery_ticket_used")
+
+    def test_intent_replay_and_conflicting_payload(self):
+        created, _ = self._created()
+        work = created["initial_work_token"]
+        intent = backend.RecoveryStepIntent(key=str(uuid.uuid4()))
+        first = backend.recovery_step_intent(
+            created["attempt_id"], "local_user_resolved", intent, USER, work
+        )
+        self.assertEqual(first["state"], "intent")
+        replay = backend.recovery_step_intent(
+            created["attempt_id"], "local_user_resolved", intent, USER, work
+        )
+        self.assertTrue(replay["replayed"])
+        conflict = backend.RecoveryStepIntent(
+            key=intent.key, evidence={"local_user_id": "different"}
+        )
+        with self.assertRaises(backend.HTTPException) as raised:
+            backend.recovery_step_intent(
+                created["attempt_id"], "local_user_resolved", conflict, USER, work
+            )
+        self.assertEqual(raised.exception.detail, "recovery_step_key_conflict")
+
+    def test_intent_rejects_unknown_evidence_and_wrong_work(self):
+        created, _ = self._created()
+        intent = backend.RecoveryStepIntent(
+            key=str(uuid.uuid4()), evidence={"refresh_token": "not-allowed"}
+        )
+        with self.assertRaises(backend.HTTPException) as raised:
+            backend.recovery_step_intent(
+                created["attempt_id"], "online_device_registered", intent, USER,
+                created["initial_work_token"],
+            )
+        self.assertEqual(raised.exception.status_code, 422)
+        good = backend.RecoveryStepIntent(key=str(uuid.uuid4()))
+        with self.assertRaises(backend.HTTPException) as raised:
+            backend.recovery_step_intent(
+                created["attempt_id"], "online_device_registered", good, USER, "wrong"
+            )
+        self.assertEqual(raised.exception.status_code, 401)
+
+    def test_refresh_perform_revokes_only_snapshot_and_returns_token_once(self):
+        created, _ = self._created()
+        old = self.fake.add_token()
+        work = created["initial_work_token"]
+        intent = backend.RecoveryStepIntent(key=str(uuid.uuid4()))
+        snap = backend.recovery_step_intent(
+            created["attempt_id"], "online_refresh_session_created", intent, USER, work
+        )
+        self.assertEqual(snap["evidence"]["old_token_ids"], [str(old)])
+        performed = backend.recovery_step_perform(
+            created["attempt_id"],
+            "online_refresh_session_created",
+            backend.RecoveryStepKey(key=intent.key),
+            USER,
+            work,
+        )
+        self.assertTrue(performed["refresh_token"])
+        self.assertTrue(self.fake.tokens[old]["revoked"])
+        new_id = int(performed["new_token_id"])
+        self.assertFalse(self.fake.tokens[new_id]["revoked"])
+        repeat = backend.RecoveryStepKey(key=intent.key)
+        with self.assertRaises(backend.HTTPException) as raised:
+            backend.recovery_step_perform(
+                created["attempt_id"], "online_refresh_session_created", repeat, USER, work
+            )
+        self.assertEqual(raised.exception.detail["code"], "recovery_step_already_performed")
+
+    def test_refresh_perform_stops_when_a_newer_token_exists(self):
+        created, _ = self._created()
+        old = self.fake.add_token()
+        work = created["initial_work_token"]
+        intent = backend.RecoveryStepIntent(key=str(uuid.uuid4()))
+        backend.recovery_step_intent(
+            created["attempt_id"], "online_refresh_session_created", intent, USER, work
+        )
+        newer = self.fake.add_token()
+        with self.assertRaises(backend.HTTPException) as raised:
+            backend.recovery_step_perform(
+                created["attempt_id"],
+                "online_refresh_session_created",
+                backend.RecoveryStepKey(key=intent.key),
+                USER,
+                work,
+            )
+        self.assertEqual(raised.exception.detail["code"], "recovery_superseded")
+        self.assertFalse(self.fake.tokens[old]["revoked"])
+        self.assertFalse(self.fake.tokens[newer]["revoked"])
+
+    def test_cancel_requires_the_bound_phone_or_laptop(self):
+        created, _ = self._created()
+        with self.assertRaises(backend.HTTPException) as raised:
+            backend.cancel_recovery_attempt(
+                created["attempt_id"],
+                backend.RecoveryCancelRequest(device_id="other"),
+                USER,
+            )
+        self.assertEqual(raised.exception.status_code, 403)
+        response = backend.cancel_recovery_attempt(
+            created["attempt_id"],
+            backend.RecoveryCancelRequest(
+                phone_device_id="phone-1", phone_secret="s" * 43
+            ),
+            USER,
+        )
+        self.assertEqual(response["state"], "cancelled")
+        with self.assertRaises(backend.HTTPException) as raised:
+            backend.cancel_recovery_attempt(
+                created["attempt_id"],
+                backend.RecoveryCancelRequest(device_id="laptop-1"),
+                USER,
+            )
+        self.assertEqual(raised.exception.status_code, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -25,6 +25,7 @@ from argon2.exceptions import VerifyMismatchError, VerificationError
 from fastapi import (
     Depends,
     FastAPI,
+    Header,
     HTTPException,
     Request,
     status,
@@ -202,6 +203,35 @@ app = FastAPI(
     ),
     version="1.0.0",
 )
+
+
+# =========================================================
+# Machine-readable errors
+# =========================================================
+#
+# The laptop classifies registration refusals by a stable code, never
+# by HTTP status alone. The body keeps the existing "detail" text and
+# adds "code" beside it, with X-JCloud-Error for replies that carry no
+# body. Codes are part of the contract with the laptop: rename one
+# only together with it.
+
+
+class CodedHTTPException(HTTPException):
+    def __init__(self, status_code: int, code: str, detail=None, headers=None):
+        super().__init__(status_code=status_code, detail=detail, headers=headers)
+        self.code = code
+
+
+@app.exception_handler(CodedHTTPException)
+async def coded_http_exception_handler(request: Request, exc: CodedHTTPException):
+    headers = dict(exc.headers or {})
+    headers["X-JCloud-Error"] = exc.code
+
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail, "code": exc.code},
+        headers=headers,
+    )
 
 
 # =========================================================
@@ -1464,43 +1494,89 @@ def hash_refresh_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _lock_user_key_share(cursor, user_id: int):
+    """Lock the parent account before any user-FK child-row lock."""
+    cursor.execute(
+        """
+        SELECT id, email, username
+        FROM users
+        WHERE id = %s
+        FOR KEY SHARE
+        """,
+        (user_id,),
+    )
+    user = cursor.fetchone()
+    if user is None:
+        raise HTTPException(status_code=401, detail="User account no longer exists.")
+    return user
+
+
+def _lock_device_for_mutation(cursor, user_id: int, device_id: str):
+    """Shared user -> device mutex for token and device-state writers."""
+    user = _lock_user_key_share(cursor, user_id)
+    cursor.execute(
+        """
+        SELECT device_id, status
+        FROM devices
+        WHERE device_id = %s AND user_id = %s
+        FOR UPDATE
+        """,
+        (device_id, user_id),
+    )
+    device = cursor.fetchone()
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found.")
+    return user, device
+
+
+def _lock_registration_user(cursor, user_id: int):
+    """Serialize Basic-limit registration, then lock its parent account."""
+    cursor.execute("SELECT pg_advisory_xact_lock(%s)", (user_id,))
+    return _lock_user_key_share(cursor, user_id)
+
+
+def _lock_account_for_deletion(cursor, user_id: int):
+    """Lock user first, then every device in deterministic order."""
+    cursor.execute(
+        "SELECT id FROM users WHERE id = %s FOR UPDATE",
+        (user_id,),
+    )
+    if cursor.fetchone() is None:
+        raise HTTPException(status_code=404, detail="User account no longer exists.")
+    cursor.execute(
+        """
+        SELECT device_id
+        FROM devices
+        WHERE user_id = %s
+        ORDER BY device_id
+        FOR UPDATE
+        """,
+        (user_id,),
+    )
+    return [row["device_id"] for row in cursor.fetchall()]
+
+
 def create_refresh_token(
+    cursor,
     user_id: int,
     device_id: str,
-) -> str:
-
+):
+    """Create a token on the caller's locked transaction; return raw and id."""
     token = secrets.token_urlsafe(64)
-
     token_hash = hash_refresh_token(token)
-
     expires_at = datetime.datetime.utcnow() + datetime.timedelta(days=90)
-
-    with get_db() as conn:
-
-        with conn.cursor() as cursor:
-
-            cursor.execute(
-                """
-                INSERT INTO refresh_tokens (
-                    user_id,
-                    device_id,
-                    token_hash,
-                    expires_at
-                )
-                VALUES (%s, %s, %s, %s)
-                """,
-                (
-                    user_id,
-                    device_id,
-                    token_hash,
-                    expires_at,
-                ),
-            )
-
-        conn.commit()
-
-    return token
-
+    cursor.execute(
+        """
+        INSERT INTO refresh_tokens (
+            user_id, device_id, token_hash, expires_at
+        )
+        VALUES (%s, %s, %s, %s)
+        RETURNING id
+        """,
+        (user_id, device_id, token_hash, expires_at),
+    )
+    row = cursor.fetchone()
+    return token, row["id"]
 
 def create_phone_refresh_token(user_id: int) -> str:
     token = secrets.token_urlsafe(64)
@@ -3779,215 +3855,83 @@ class PhoneRefreshRequest(BaseModel):
 
 
 @app.post("/api/v1/auth/refresh")
-def refresh_access_token(
-    request: RefreshTokenRequest,
-    http_request: Request,
-):
-
+def refresh_access_token(request: RefreshTokenRequest, http_request: Request):
     token_hash = hash_refresh_token(request.refresh_token)
-
     with get_db() as conn:
-
-        # -------------------------------------------------
-        # Rate limit: IP first, then the refresh token.
-        # Keyed on the token hash so a guesser is throttled
-        # per token, not per account it may not own.
-        # The row is committed by the caller on this
-        # (non-blocking) path.
-        # -------------------------------------------------
-
-        _check_and_record(
-            conn,
-            "ip",
-            _client_ip(http_request),
-            success=False,
-            request=http_request,
-        )
-
-        _check_and_record(
-            conn,
-            "account",
-            token_hash,
-            success=False,
-            request=http_request,
-        )
-
+        _check_and_record(conn, "ip", _client_ip(http_request), success=False, request=http_request)
+        _check_and_record(conn, "account", token_hash, success=False, request=http_request)
     with get_db() as conn:
-
-        with conn.cursor() as cursor:
-
-            cursor.execute(
-                """
-    SELECT
-        rt.user_id,
-        rt.device_id,
-        rt.expires_at,
-        rt.family_id,
-        d.status AS device_status
-    FROM refresh_tokens rt
-    JOIN devices d
-        ON d.device_id = rt.device_id
-        AND d.user_id = rt.user_id
-    WHERE
-        rt.token_hash = %s
-        AND rt.revoked = FALSE
-    """,
-                (token_hash,),
-            )
-
-            session = cursor.fetchone()
-
-            if not session:
-
-                # ---------------------------------------------
-                # Unknown OR already-revoked.
-                #
-                # If the hash exists but is revoked, this is a
-                # REUSE of a spent token. That means the family
-                # is compromised, so the whole chain is killed.
-                # ---------------------------------------------
-
-                cursor.execute(
-                    """
-                    SELECT user_id, family_id
-                    FROM refresh_tokens
-                    WHERE token_hash = %s
-                    """,
-                    (token_hash,),
-                )
-
-                spent = cursor.fetchone()
-
-                if spent and spent["family_id"]:
-
-                    revoked_rows = _revoke_family(
-                        cursor,
-                        "refresh_tokens",
-                        spent["user_id"],
-                        spent["family_id"],
-                    )
-
+        try:
+            with conn.cursor() as cursor:
+                # Discovery takes no locks. Only this locked re-read decides
+                # validity, token reuse, expiry and rotation after any wait.
+                cursor.execute("""
+                    SELECT rt.user_id, rt.device_id, rt.family_id
+                    FROM refresh_tokens rt
+                    JOIN devices d ON d.device_id=rt.device_id AND d.user_id=rt.user_id
+                    WHERE rt.token_hash=%s AND rt.revoked=FALSE
+                    """, (token_hash,))
+                identity = cursor.fetchone()
+                if identity is None:
+                    cursor.execute("""
+                        SELECT user_id,device_id,family_id FROM refresh_tokens
+                        WHERE token_hash=%s
+                        """, (token_hash,))
+                    identity = cursor.fetchone()
+                if identity is None:
+                    raise HTTPException(status_code=401, detail="Invalid refresh token.")
+                user, device = _lock_device_for_mutation(
+                    cursor, identity["user_id"], identity["device_id"])
+                cursor.execute("""
+                    SELECT user_id,device_id,expires_at,revoked,family_id
+                    FROM refresh_tokens WHERE token_hash=%s FOR UPDATE
+                    """, (token_hash,))
+                session = cursor.fetchone()
+                if session is None:
+                    raise HTTPException(status_code=401, detail="Invalid refresh token.")
+                if session["revoked"]:
+                    if session["family_id"]:
+                        revoked_rows = _revoke_family(
+                            cursor, "refresh_tokens", session["user_id"], session["family_id"])
+                        conn.commit()
+                        logger.warning(
+                            "Refresh token reuse detected for user_id=%s; revoked %s token(s) in family.",
+                            session["user_id"], revoked_rows)
+                    raise HTTPException(status_code=401, detail="Refresh token has been revoked.")
+                if device["status"] != "active":
+                    raise HTTPException(status_code=403, detail="Device has been revoked.")
+                expires_at = session["expires_at"]
+                if isinstance(expires_at, str):
+                    expires_at = datetime.datetime.fromisoformat(expires_at)
+                if expires_at <= datetime.datetime.utcnow():
+                    cursor.execute("""
+                        UPDATE refresh_tokens SET revoked=TRUE WHERE token_hash=%s
+                        """, (token_hash,))
                     conn.commit()
-
-                    logger.warning(
-                        "Refresh token reuse detected for user_id=%s; "
-                        "revoked %s token(s) in family.",
-                        spent["user_id"],
-                        revoked_rows,
-                    )
-
-                    raise HTTPException(
-                        status_code=401,
-                        detail="Refresh token has been revoked.",
-                    )
-
-                raise HTTPException(
-                    status_code=401,
-                    detail="Invalid refresh token.",
-                )
-
-            if session["device_status"] != "active":
-                raise HTTPException(
-                    status_code=403,
-                    detail="Device has been revoked.",
-                )
-
-            expires_at = session["expires_at"]
-
-            if isinstance(
-                expires_at,
-                str,
-            ):
-                expires_at = datetime.datetime.fromisoformat(expires_at)
-
-            if expires_at <= datetime.datetime.utcnow():
-
-                cursor.execute(
-                    """
-                    UPDATE refresh_tokens
-                    SET revoked = TRUE
-                    WHERE token_hash = %s
-                    """,
-                    (token_hash,),
-                )
-
-                conn.commit()
-
-                raise HTTPException(
-                    status_code=401,
-                    detail="Refresh token expired.",
-                )
-
-            cursor.execute(
-                """
-                SELECT
-                    id,
-                    email,
-                    username
-                FROM users
-                WHERE id = %s
-                """,
-                (session["user_id"],),
-            )
-
-            user = cursor.fetchone()
-
-            if not user:
-
-                raise HTTPException(
-                    status_code=401,
-                    detail="User account no longer exists.",
-                )
-
-            # ---------------------------------------------
-            # ROTATION
-            #
-            # The presented token is spent immediately, and a
-            # fresh token is issued in the same family. A
-            # client that never receives the replacement can
-            # no longer reuse the old one.
-            # ---------------------------------------------
-
-            family_id = session["family_id"] or _new_family_id()
-
-            cursor.execute(
-                """
-                UPDATE refresh_tokens
-                SET revoked = TRUE
-                WHERE token_hash = %s
-                """,
-                (token_hash,),
-            )
-
-            new_refresh_token = _issue_rotated_refresh_token(
-                cursor,
-                "refresh_tokens",
-                session["user_id"],
-                family_id,
-                extra_value=session["device_id"],
-            )
-
-        conn.commit()
-
-    new_access_token = create_jwt(
-        {
-            "user_id": user["id"],
-            "email": user["email"],
-            "username": user["username"],
-        }
-    )
-
+                    raise HTTPException(status_code=401, detail="Refresh token expired.")
+                family_id = session["family_id"] or _new_family_id()
+                cursor.execute("""
+                    UPDATE refresh_tokens SET revoked=TRUE WHERE token_hash=%s
+                    """, (token_hash,))
+                new_refresh_token = _issue_rotated_refresh_token(
+                    cursor, "refresh_tokens", session["user_id"], family_id,
+                    extra_value=session["device_id"])
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except Exception:
+            conn.rollback()
+            logger.exception("Laptop refresh failed")
+            raise HTTPException(status_code=503,
+                detail="Session refresh is temporarily unavailable. Try again later.")
+    new_access_token = create_jwt({
+        "user_id": user["id"], "email": user["email"], "username": user["username"]})
     return {
-        "token": new_access_token,
-        "refresh_token": new_refresh_token,
-        "user": {
-            "id": user["id"],
-            "email": user["email"],
-            "username": user["username"],
-        },
+        "token": new_access_token, "refresh_token": new_refresh_token,
+        "user": {"id": user["id"], "email": user["email"], "username": user["username"]},
         "device_id": session["device_id"],
     }
-
 
 @app.get("/api/v1/devices/{device_id}/status")
 def get_device_status(
@@ -4032,9 +3976,13 @@ def device_revocation_check(
     user: dict = Depends(get_current_user),
 ):
     """
-    Check for revocation events affecting this device or account.        Returns any revocation events (device_revoked or account_deleted) for the
-    authenticated user's device or account. The laptop can poll this endpoint    to detect account deletion or device revocation even when the device
-    row has already been deleted (404 on status endpoint).    """
+    Check for revocation events affecting this device or account.
+
+    Returns any revocation events (device_revoked or account_deleted) for the
+    authenticated user's device or account. The laptop can poll this endpoint
+    to detect account deletion or device revocation even when the device
+    row has already been deleted (404 on status endpoint).
+    """
     user_id = user["user_id"]
 
     with get_db() as conn:
@@ -4085,163 +4033,64 @@ def device_revocation_check(
 @app.post("/api/v1/auth/phone-refresh")
 def phone_refresh(request: PhoneRefreshRequest, http_request: Request):
     refresh_token = request.refresh_token.strip()
-
     if not refresh_token:
-        raise HTTPException(
-            status_code=401,
-            detail="Refresh token is required.",
-        )
-
+        raise HTTPException(status_code=401, detail="Refresh token is required.")
     token_hash = hash_refresh_token(refresh_token)
-
     with get_db() as db:
-        _check_and_record(
-            db,
-            "ip",
-            _client_ip(http_request),
-            success=False,
-            request=http_request,
-        )
-
-        _check_and_record(
-            db,
-            "account",
-            token_hash,
-            success=False,
-            request=http_request,
-        )
-        with db.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT user_id, expires_at, revoked, family_id
-                FROM phone_sessions
-                WHERE token_hash = %s
-                FOR UPDATE
-                """,
-                (token_hash,),
-            )
-            session = cursor.fetchone()
-
-            if not session:
-
-                # ---------------------------------------------
-                # Unknown OR already-revoked.
-                #
-                # A hash that exists but is revoked means a
-                # SPENT token was replayed. The family is
-                # therefore compromised and is revoked whole.
-                # ---------------------------------------------
-
-                cursor.execute(
-                    """
-                    SELECT user_id, family_id
-                    FROM phone_sessions
-                    WHERE token_hash = %s
-                    """,
-                    (token_hash,),
-                )
-
-                spent = cursor.fetchone()
-
-                if spent and spent["family_id"]:
-
-                    revoked_rows = _revoke_family(
-                        cursor,
-                        "phone_sessions",
-                        spent["user_id"],
-                        spent["family_id"],
-                    )
-
-                    db.commit()
-
-                    logger.warning(
-                        "Phone refresh token reuse detected for "
-                        "user_id=%s; revoked %s token(s) in family.",
-                        spent["user_id"],
-                        revoked_rows,
-                    )
-
-                    raise HTTPException(
-                        status_code=401,
-                        detail="Refresh token has been revoked.",
-                    )
-
-                raise HTTPException(
-                    status_code=401,
-                    detail="Invalid refresh token.",
-                )
-
-            if session["revoked"]:
-                raise HTTPException(
-                    status_code=401,
-                    detail="Refresh token has been revoked.",
-                )
-
-            if session["expires_at"] <= datetime.datetime.utcnow():
-                raise HTTPException(
-                    status_code=401,
-                    detail="Refresh token has expired.",
-                )
-
-            cursor.execute(
-                """
-                SELECT id, email, username
-                FROM users
-                WHERE id = %s
-                """,
-                (session["user_id"],),
-            )
-            user = cursor.fetchone()
-
-            if not user:
-                raise HTTPException(
-                    status_code=401,
-                    detail="User not found.",
-                )
-
-            # ---------------------------------------------
-            # ROTATION
-            #
-            # Spend the presented token and issue its
-            # replacement in the same family. Phone and
-            # laptop families live in different tables, so
-            # this never touches a laptop session.
-            # ---------------------------------------------
-
-            family_id = session["family_id"] or _new_family_id()
-
-            cursor.execute(
-                """
-                UPDATE phone_sessions
-                SET revoked = TRUE
-                WHERE token_hash = %s
-                """,
-                (token_hash,),
-            )
-
-            new_refresh_token = _issue_rotated_refresh_token(
-                cursor,
-                "phone_sessions",
-                session["user_id"],
-                family_id,
-            )
-
-        db.commit()
-
-    new_access_token = create_jwt(
-        {
-            "user_id": user["id"],
-            "email": user["email"],
-            "username": user["username"],
-        }
-    )
-
-    return {
-        "token": new_access_token,
-        "refresh_token": new_refresh_token,
-        "user": user,
-    }
-
+        _check_and_record(db, "ip", _client_ip(http_request), success=False, request=http_request)
+        _check_and_record(db, "account", token_hash, success=False, request=http_request)
+    with get_db() as db:
+        try:
+            with db.cursor() as cursor:
+                # No child lock is held while discovering the account. The user
+                # lock precedes the locked re-read that makes every decision.
+                cursor.execute("""
+                    SELECT user_id FROM phone_sessions
+                    WHERE token_hash=%s AND revoked=FALSE
+                    """, (token_hash,))
+                identity = cursor.fetchone()
+                if identity is None:
+                    cursor.execute("SELECT user_id FROM phone_sessions WHERE token_hash=%s", (token_hash,))
+                    identity = cursor.fetchone()
+                if identity is None:
+                    raise HTTPException(status_code=401, detail="Invalid refresh token.")
+                user = _lock_user_key_share(cursor, identity["user_id"])
+                cursor.execute("""
+                    SELECT user_id,expires_at,revoked,family_id FROM phone_sessions
+                    WHERE token_hash=%s FOR UPDATE
+                    """, (token_hash,))
+                session = cursor.fetchone()
+                if session is None:
+                    raise HTTPException(status_code=401, detail="Invalid refresh token.")
+                if session["revoked"]:
+                    if session["family_id"]:
+                        revoked_rows = _revoke_family(
+                            cursor, "phone_sessions", session["user_id"], session["family_id"])
+                        db.commit()
+                        logger.warning(
+                            "Phone refresh token reuse detected for user_id=%s; revoked %s token(s) in family.",
+                            session["user_id"], revoked_rows)
+                    raise HTTPException(status_code=401, detail="Refresh token has been revoked.")
+                if session["expires_at"] <= datetime.datetime.utcnow():
+                    raise HTTPException(status_code=401, detail="Refresh token has expired.")
+                family_id = session["family_id"] or _new_family_id()
+                cursor.execute("""
+                    UPDATE phone_sessions SET revoked=TRUE WHERE token_hash=%s
+                    """, (token_hash,))
+                new_refresh_token = _issue_rotated_refresh_token(
+                    cursor, "phone_sessions", session["user_id"], family_id)
+            db.commit()
+        except HTTPException:
+            db.rollback()
+            raise
+        except Exception:
+            db.rollback()
+            logger.exception("Phone refresh failed")
+            raise HTTPException(status_code=503,
+                detail="Session refresh is temporarily unavailable. Try again later.")
+    new_access_token = create_jwt({
+        "user_id": user["id"], "email": user["email"], "username": user["username"]})
+    return {"token": new_access_token, "refresh_token": new_refresh_token, "user": user}
 
 # =========================================================
 # Current User
@@ -4520,128 +4369,83 @@ def delete_account(
 ):
     user_id = user["user_id"]
     email = user.get("email", "unknown")
-
     logger.info(
         "Account deletion requested for user_id=%s email=%s", user_id, email
     )
-
     with get_db() as conn:
-        with conn.cursor() as cursor:
-            # -------------------------------------------------
-            # 1. Identify all devices belonging to this account.
-            # -------------------------------------------------
-            cursor.execute(
-                """
-                SELECT device_id
-                FROM devices
-                WHERE user_id = %s
-                """,
-                (user_id,),
-            )
-            device_rows = cursor.fetchall()
-            device_ids = [row["device_id"] for row in device_rows]
-
-            # -------------------------------------------------
-            # 2. Explicitly revoke each device.
-            # -------------------------------------------------
-            for device_id in device_ids:
-                cursor.execute(
-                    """
-                    UPDATE devices
-                    SET status = 'revoked'
-                    WHERE device_id = %s
-                      AND user_id = %s
-                    """,
-                    (device_id, user_id),
-                )
-
-                # ---------------------------------------------
-                # 3. Revoke all laptop refresh tokens for this device.
-                # ---------------------------------------------
-                cursor.execute(
-                    """
-                    UPDATE refresh_tokens
-                    SET revoked = TRUE
-                    WHERE user_id = %s
-                      AND device_id = %s
-                      AND revoked = FALSE
-                    """,
-                    (user_id, device_id),
-                )
-
-                # ---------------------------------------------
-                # 4. Invalidate all relay sessions for this device.
-                # ---------------------------------------------
-                cursor.execute(
-                    """
-                    UPDATE relay_sessions
-                    SET status = 'revoked',
-                        revoked_at = CURRENT_TIMESTAMP
-                    WHERE user_id = %s
-                      AND revoked_at IS NULL
-                      AND (phone_device_id = %s OR laptop_device_id = %s)
-                    """,
-                    (user_id, device_id, device_id),
-                )
-
-                # ---------------------------------------------
-                # 5a. Record durable device revocation event.
-                #     This survives user deletion (no FK to users).
-                # ---------------------------------------------
+        try:
+            with conn.cursor() as cursor:
+                # Parent first, then devices in ascending id order. This avoids
+                # waiting for the user row while holding a child-row lock.
+                device_ids = _lock_account_for_deletion(cursor, user_id)
+                for device_id in device_ids:
+                    cursor.execute(
+                        """
+                        UPDATE devices
+                        SET status = 'revoked'
+                        WHERE device_id = %s AND user_id = %s
+                        """,
+                        (device_id, user_id),
+                    )
+                    cursor.execute(
+                        """
+                        UPDATE refresh_tokens
+                        SET revoked = TRUE
+                        WHERE user_id = %s
+                          AND device_id = %s
+                          AND revoked = FALSE
+                        """,
+                        (user_id, device_id),
+                    )
+                    cursor.execute(
+                        """
+                        UPDATE relay_sessions
+                        SET status = 'revoked', revoked_at = CURRENT_TIMESTAMP
+                        WHERE user_id = %s
+                          AND revoked_at IS NULL
+                          AND (phone_device_id = %s OR laptop_device_id = %s)
+                        """,
+                        (user_id, device_id, device_id),
+                    )
+                    cursor.execute(
+                        """
+                        INSERT INTO jcloud_notify_private.revocation_events
+                            (user_id, device_id, kind, reason, source_ref)
+                        VALUES (%s, %s, 'device_revoked',
+                                'Account deleted by user', 'account_deletion:%s')
+                        """,
+                        (user_id, device_id, user_id),
+                    )
                 cursor.execute(
                     """
                     INSERT INTO jcloud_notify_private.revocation_events
                         (user_id, device_id, kind, reason, source_ref)
-                    VALUES (%s, %s, 'device_revoked',
-                            'Account deleted by user',
-                            'account_deletion:%s')
+                    VALUES (%s, NULL, 'account_deleted',
+                            'Account deleted by user', 'account_deletion:%s')
                     """,
-                    (user_id, device_id, user_id),
+                    (user_id, user_id),
                 )
-
-            # -------------------------------------------------
-            # 5b. Record durable account deletion event.
-            # -------------------------------------------------
-            cursor.execute(
-                """
-                INSERT INTO jcloud_notify_private.revocation_events
-                    (user_id, device_id, kind, reason, source_ref)
-                VALUES (%s, NULL, 'account_deleted',
-                        'Account deleted by user',
-                        'account_deletion:%s')
-                """,
-                (user_id, user_id),
+                from jcloud_notification_events import enqueue_account_deletion
+                enqueue_account_deletion(cursor, user_id, device_ids)
+                cursor.execute("DELETE FROM users WHERE id = %s", (user_id,))
+                deleted_count = cursor.rowcount
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except Exception:
+            conn.rollback()
+            logger.exception("Account deletion failed for user_id=%s", user_id)
+            raise HTTPException(
+                status_code=503,
+                detail="Account deletion is temporarily unavailable. Try again later.",
             )
-
-            # -------------------------------------------------
-            # 6. Queue account_deletion notifications for phones.
-            # -------------------------------------------------
-            from jcloud_notification_events import enqueue_account_deletion
-            enqueue_account_deletion(cursor, user_id, device_ids)
-
-            # -------------------------------------------------
-            # 7. Delete the user - CASCADE handles remaining rows.
-            # -------------------------------------------------
-            cursor.execute(
-                """
-                DELETE FROM users
-                WHERE id = %s
-                """,
-                (user_id,)
-            )
-            deleted_count = cursor.rowcount
-        conn.commit()
 
     logger.info(
         "Account deleted for user_id=%s email=%s (devices revoked: %d)",
         user_id, email, len(device_ids)
     )
-
-    return {
-        "status": "success",
-        "message": "Account deleted successfully.",
-    }
-
+    return {"status": "success", "message": "Account deleted successfully."}
 
 # =========================================================
 # Device Registration
@@ -4674,12 +4478,7 @@ def register_device(
                 # limit before either transaction commits.
                 # -------------------------------------------------
 
-                cursor.execute(
-                    """
-                    SELECT pg_advisory_xact_lock(%s)
-                    """,
-                    (user_id,),
-                )
+                _lock_registration_user(cursor, user_id)
 
                 # -------------------------------------------------
                 # Check subscription plan
@@ -4805,8 +4604,9 @@ def register_device(
 
                 if registered_rowcount == 0:
 
-                    raise HTTPException(
+                    raise CodedHTTPException(
                         status_code=409,
+                        code="device_registered_to_other_account",
                         detail=(
                             "This laptop is already registered to another "
                             "active account. Contact support if this is an error."
@@ -4851,84 +4651,54 @@ def create_device_session(
     user: dict = Depends(get_current_user),
 ):
     user_id = user["user_id"]
-
     with get_db() as conn:
-
-        with conn.cursor() as cursor:
-
-            # ---------------------------------------------
-            # Make sure this device belongs to this user
-            # ---------------------------------------------
-
-            cursor.execute(
-                """
-                SELECT device_id, status
-                FROM devices
-                WHERE
-                    device_id = %s
-                    AND user_id = %s
-                """,
-                (
-                    request.device_id,
-                    user_id,
-                ),
-            )
-
-            device = cursor.fetchone()
-
-            if not device:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Device is not registered to this account.",
+        try:
+            with conn.cursor() as cursor:
+                # All token writers acquire the parent before the device. The
+                # locked re-check closes ownership/status races while waiting.
+                _locked_user, device = _lock_device_for_mutation(
+                    cursor, user_id, request.device_id
                 )
-
-            if device["status"] != "active":
-                raise HTTPException(
-                    status_code=403,
-                    detail="Device has been revoked.",
+                if device["status"] != "active":
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Device has been revoked.",
+                    )
+                cursor.execute(
+                    """
+                    UPDATE refresh_tokens
+                    SET revoked = TRUE
+                    WHERE user_id = %s
+                      AND device_id = %s
+                      AND revoked = FALSE
+                    """,
+                    (user_id, request.device_id),
                 )
-
-            # ---------------------------------------------
-            # Revoke previous refresh sessions for
-            # this laptop
-            # ---------------------------------------------
-
-            cursor.execute(
-                """
-                UPDATE refresh_tokens
-                SET revoked = TRUE
-                WHERE
-                    user_id = %s
-                    AND device_id = %s
-                    AND revoked = FALSE
-                """,
-                (
-                    user_id,
-                    request.device_id,
-                ),
+                refresh_token, _token_id = create_refresh_token(
+                    cursor, user_id, request.device_id
+                )
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except Exception:
+            conn.rollback()
+            logger.exception(
+                "Device session creation failed for user_id=%s device_id=%s",
+                user_id,
+                request.device_id,
             )
-
-        conn.commit()
-
-    # ---------------------------------------------
-    # Create a new long-lived refresh token
-    # ---------------------------------------------
-
-    refresh_token = create_refresh_token(
-        user_id,
-        request.device_id,
-    )
+            raise HTTPException(
+                status_code=503,
+                detail="Device session is temporarily unavailable. Try again later.",
+            )
 
     logger.info(
         "Refresh session created for user_id=%s device_id=%s",
         user_id,
         request.device_id,
     )
-
-    return {
-        "refresh_token": refresh_token,
-    }
-
+    return {"refresh_token": refresh_token}
 
 # =========================================================
 # List Devices
@@ -4969,72 +4739,36 @@ def list_devices(
 
 
 @app.delete("/api/v1/devices/{device_id}")
-def revoke_device(
-    device_id: str,
-    user: dict = Depends(get_current_user),
-):
+def revoke_device(device_id: str, user: dict = Depends(get_current_user)):
     user_id = user["user_id"]
-
     with get_db() as conn:
-        with conn.cursor() as cursor:
-
-            # Make sure the device belongs to this user
-            cursor.execute(
-                """
-                SELECT device_id, status
-                FROM devices
-                WHERE device_id = %s
-                  AND user_id = %s
-            """,
-                (device_id, user_id),
-            )
-
-            device = cursor.fetchone()
-
-            if not device:
-                raise HTTPException(status_code=404, detail="Device not found.")
-
-            # Mark device as revoked
-            cursor.execute(
-                """
-                UPDATE devices
-                SET
-                    status = 'revoked'
-                WHERE device_id = %s
-                  AND user_id = %s
-            """,
-                (device_id, user_id),
-            )            # Revoke all laptop sessions for this device
-            cursor.execute(
-                """
-                UPDATE refresh_tokens
-                SET revoked = TRUE
-                WHERE user_id = %s
-                  AND device_id = %s
-                  AND revoked = FALSE
-                """,
-                (user_id, device_id),
-            )
-
-            # End any pending or established relay session that
-            # involves this device. The relay's revocation poller
-            # picks these up on its next poll (R-7).
-            cursor.execute(
-                """
-                UPDATE relay_sessions
-                SET status = 'revoked',
-                    revoked_at = CURRENT_TIMESTAMP
-                WHERE user_id = %s
-                  AND revoked_at IS NULL
-                  AND (phone_device_id = %s OR laptop_device_id = %s)
-                """,
-                (user_id, device_id, device_id),
-            )
-
-        conn.commit()
-
+        try:
+            with conn.cursor() as cursor:
+                _locked_user, device = _lock_device_for_mutation(cursor, user_id, device_id)
+                cursor.execute("""
+                    UPDATE devices SET status='revoked'
+                    WHERE device_id=%s AND user_id=%s
+                    """, (device_id, user_id))
+                cursor.execute("""
+                    UPDATE refresh_tokens SET revoked=TRUE
+                    WHERE user_id=%s AND device_id=%s AND revoked=FALSE
+                    """, (user_id, device_id))
+                cursor.execute("""
+                    UPDATE relay_sessions
+                    SET status='revoked',revoked_at=CURRENT_TIMESTAMP
+                    WHERE user_id=%s AND revoked_at IS NULL
+                      AND (phone_device_id=%s OR laptop_device_id=%s)
+                    """, (user_id, device_id, device_id))
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except Exception:
+            conn.rollback()
+            logger.exception("Device revocation failed for user_id=%s device_id=%s", user_id, device_id)
+            raise HTTPException(status_code=503,
+                detail="Device revocation is temporarily unavailable. Try again later.")
     return {"message": "Device revoked successfully.", "device_id": device_id}
-
 
 # =========================================================
 # Reactivate Device
@@ -5085,22 +4819,9 @@ def reactivate_device(
                 # the device exists at all.
                 # -------------------------------------------------
 
-                cursor.execute(
-                    """
-                    SELECT device_id, status
-                    FROM devices
-                    WHERE
-                        device_id = %s
-                        AND user_id = %s
-                    FOR UPDATE
-                    """,
-                    (
-                        device_id,
-                        user_id,
-                    ),
+                _locked_user, device = _lock_device_for_mutation(
+                    cursor, user_id, device_id
                 )
-
-                device = cursor.fetchone()
 
                 if not device:
 
@@ -8054,6 +7775,1157 @@ def relay_session_entitlement(request: Request):
         )
 
     return {"unentitled": unentitled}
+
+
+# =========================================================
+# Recovery Step 5: account-authoritative resumable pairing recovery
+#
+# These routes are the only internet-facing recovery surface. They never
+# return the phone secret, a ticket except at issue time, a work token
+# except at claim time, or a refresh token except from the one transactional
+# perform call. Every state-changing read locks the parent account before
+# any user-FK child row (user -> device -> attempt -> token rows).
+# =========================================================
+
+RECOVERY_STEPS = (
+    "online_device_registered",
+    "local_user_resolved",
+    "old_local_device_sessions_revoked",
+    "local_pairing_record_saved",
+    "online_refresh_session_created",
+    "online_refresh_token_stored",
+    "local_device_ownership_transferred",
+    "local_phone_session_issued",
+    "attempt_completed",
+)
+RECOVERY_STEP_SET = frozenset(RECOVERY_STEPS)
+RECOVERY_INITIAL_WORK_TTL = datetime.timedelta(minutes=5)
+RECOVERY_TICKET_TTL = datetime.timedelta(minutes=15)
+RECOVERY_WORK_TTL = datetime.timedelta(minutes=30)
+RECOVERY_LOCK_TIMEOUT_MS = 5000
+
+# Evidence is a bounded set of non-secret references per step. Unknown keys
+# are rejected so a client cannot smuggle a token or secret into the record.
+RECOVERY_EVIDENCE_KEYS = {
+    "online_device_registered": frozenset({"device_id"}),
+    "local_user_resolved": frozenset({"local_user_id"}),
+    "old_local_device_sessions_revoked": frozenset({"local_session_ids"}),
+    "local_pairing_record_saved": frozenset({"pairing_record_sha256"}),
+    "online_refresh_session_created": frozenset(),
+    "online_refresh_token_stored": frozenset({"token_sha256"}),
+    "local_device_ownership_transferred": frozenset({"local_device_id"}),
+    "local_phone_session_issued": frozenset({"local_session_id"}),
+    "attempt_completed": frozenset(),
+}
+
+
+def _recovery_now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _recovery_digest(label: str, value: str) -> str:
+    return hashlib.sha256(
+        ("jcloud-recovery-v1:" + label + ":" + str(value)).encode("utf-8")
+    ).hexdigest()
+
+
+def _recovery_uuid(value, field: str):
+    try:
+        return uuid.UUID(str(value))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail=f"Invalid {field}.")
+
+
+def _recovery_require_step(step: str) -> str:
+    if step not in RECOVERY_STEP_SET:
+        raise HTTPException(status_code=404, detail="Unknown recovery step.")
+    return step
+
+
+def _recovery_sanitize_evidence(step: str, evidence) -> dict:
+    """Return bounded non-secret evidence or reject it."""
+    if evidence is None:
+        evidence = {}
+    if not isinstance(evidence, dict):
+        raise HTTPException(status_code=422, detail="Evidence must be an object.")
+    allowed = RECOVERY_EVIDENCE_KEYS[step]
+    cleaned = {}
+    for key, value in evidence.items():
+        if key not in allowed:
+            raise HTTPException(
+                status_code=422, detail=f"Evidence field '{key}' is not allowed for this step."
+            )
+        if isinstance(value, bool) or not isinstance(value, (str, int, list)):
+            raise HTTPException(status_code=422, detail=f"Invalid evidence value for '{key}'.")
+        if isinstance(value, list):
+            if len(value) > 500 or not all(isinstance(item, str) and len(item) <= 128 for item in value):
+                raise HTTPException(status_code=422, detail=f"Invalid evidence list for '{key}'.")
+            cleaned[key] = sorted(set(value))
+        elif isinstance(value, str):
+            if len(value) > 256:
+                raise HTTPException(status_code=422, detail=f"Evidence value for '{key}' is too long.")
+            cleaned[key] = value
+        else:
+            cleaned[key] = int(value)
+    return cleaned
+
+
+def _recovery_evidence_digest(evidence: dict) -> str:
+    return hashlib.sha256(
+        json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _recovery_attempt_row(cursor, attempt_id, user_id: int, for_update=False):
+    attempt_uuid = _recovery_uuid(attempt_id, "attempt id")
+    cursor.execute(
+        """
+        SELECT *
+        FROM jcloud_recovery.attempts
+        WHERE id = %s AND user_id = %s
+        """ + ("FOR UPDATE" if for_update else ""),
+        (str(attempt_uuid), user_id),
+    )
+    attempt = cursor.fetchone()
+    if attempt is None:
+        raise HTTPException(status_code=404, detail="Recovery attempt not found.")
+    return attempt
+
+
+def _recovery_attempt_identity(cursor, attempt_id, user_id: int):
+    """Unlocked identity read so the device row can be locked first."""
+    attempt_uuid = _recovery_uuid(attempt_id, "attempt id")
+    cursor.execute(
+        """
+        SELECT laptop_device_id
+        FROM jcloud_recovery.attempts
+        WHERE id = %s AND user_id = %s
+        """,
+        (str(attempt_uuid), user_id),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Recovery attempt not found.")
+    return row["laptop_device_id"]
+
+
+def _recovery_ensure_pending(attempt):
+    if attempt["state"] != "pending":
+        raise HTTPException(status_code=410, detail="Recovery attempt has ended.")
+    if attempt["expires_at"] <= _recovery_now():
+        raise HTTPException(status_code=410, detail="Recovery attempt has expired.")
+
+
+def _recovery_end_and_erase(cursor, attempt, state: str, ended_by: str):
+    """End the attempt and delete it with its dependent records."""
+    cursor.execute(
+        """
+        UPDATE jcloud_recovery.attempts
+        SET state = %s, ended_at = now(), ended_by = %s, version = version + 1
+        WHERE id = %s AND state = 'pending'
+        """,
+        (state, ended_by, attempt["id"]),
+    )
+    cursor.execute("DELETE FROM jcloud_recovery.attempts WHERE id = %s", (attempt["id"],))
+
+
+def _recovery_require_work(cursor, attempt, raw_work: Optional[str]) -> str:
+    if not raw_work or len(raw_work) > 512:
+        raise HTTPException(status_code=401, detail="Recovery work authorization is required.")
+    digest = _recovery_digest("work", raw_work)
+    initial_hash = attempt.get("initial_work_token_hash")
+    initial_expiry = attempt.get("initial_work_expires_at")
+    if initial_hash and initial_expiry and initial_expiry > _recovery_now():
+        if hmac.compare_digest(initial_hash, digest):
+            return "initial"
+    cursor.execute(
+        """
+        SELECT id
+        FROM jcloud_recovery.resume_tickets
+        WHERE attempt_id = %s
+          AND work_token_hash = %s
+          AND ended_at IS NULL
+          AND work_expires_at > now()
+        """,
+        (attempt["id"], digest),
+    )
+    if cursor.fetchone() is None:
+        raise HTTPException(status_code=401, detail="Recovery work authorization is invalid.")
+    return "resume"
+
+
+def _recovery_apply_lock_timeout(cursor) -> None:
+    """Bounded wait; contention leaves the result unconfirmed, never retried."""
+    cursor.execute("SET LOCAL lock_timeout = %s", (f"{RECOVERY_LOCK_TIMEOUT_MS}ms",))
+
+
+def _recovery_raise_contention(exc) -> None:
+    logger.warning("Recovery transaction contention: %s", type(exc).__name__)
+    raise HTTPException(
+        status_code=503,
+        detail={
+            "code": "recovery_unknown",
+            "message": (
+                "Recovery could not confirm whether the operation completed. "
+                "It was rolled back and will not be retried automatically."
+            ),
+        },
+    )
+
+
+class RecoveryAttemptCreate(BaseModel):
+    device_id: str
+    pairing_session_id: str
+    phone_device_id: str
+    phone_secret: str
+    client_version: Optional[str] = None
+    replace_attempt_id: Optional[str] = None
+
+
+class RecoveryResumeRequest(BaseModel):
+    phone_device_id: str
+    phone_secret: str
+
+
+class RecoveryClaimRequest(BaseModel):
+    device_id: str
+    ticket: str
+
+
+class RecoveryStepIntent(BaseModel):
+    key: str
+    evidence: Optional[dict] = None
+
+
+class RecoveryStepKey(BaseModel):
+    key: str
+
+
+class RecoveryStepComplete(BaseModel):
+    key: str
+    evidence: Optional[dict] = None
+
+
+class RecoveryCancelRequest(BaseModel):
+    phone_device_id: Optional[str] = None
+    phone_secret: Optional[str] = None
+    device_id: Optional[str] = None
+
+
+@app.post("/api/v1/recovery/attempts")
+def create_recovery_attempt(
+    request: RecoveryAttemptCreate,
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+    if not (1 <= len(request.device_id) <= 128):
+        raise HTTPException(status_code=422, detail="Invalid device id.")
+    if not (1 <= len(request.pairing_session_id) <= 128):
+        raise HTTPException(status_code=422, detail="Invalid pairing session id.")
+    if not (1 <= len(request.phone_device_id) <= 128):
+        raise HTTPException(status_code=422, detail="Invalid phone device id.")
+    if not (32 <= len(request.phone_secret) <= 512):
+        raise HTTPException(status_code=422, detail="Invalid recovery secret.")
+
+    secret_hash = _recovery_digest("secret", request.phone_secret)
+    attempt_id = str(uuid.uuid4())
+    initial_work = secrets.token_urlsafe(32)
+    initial_hash = _recovery_digest("work", initial_work)
+
+    with get_db() as conn:
+        try:
+            with conn.cursor() as cursor:
+                _recovery_apply_lock_timeout(cursor)
+                _lock_user_key_share(cursor, user_id)
+                cursor.execute(
+                    """
+                    SELECT * FROM jcloud_recovery.attempts
+                    WHERE laptop_device_id = %s AND pairing_session_id = %s
+                    FOR UPDATE
+                    """,
+                    (request.device_id, request.pairing_session_id),
+                )
+                existing = cursor.fetchone()
+                if existing is not None:
+                    if not hmac.compare_digest(existing["phone_secret_hash"], secret_hash):
+                        raise HTTPException(status_code=409, detail="recovery_secret_mismatch")
+                    return {
+                        "attempt_id": str(existing["id"]),
+                        "state": existing["state"],
+                        "expires_at": existing["expires_at"],
+                        "initial_work_token": None,
+                        "created": False,
+                    }
+
+                cursor.execute(
+                    """
+                    SELECT id FROM jcloud_recovery.attempts
+                    WHERE laptop_device_id = %s AND state = 'pending'
+                    FOR UPDATE
+                    """,
+                    (request.device_id,),
+                )
+                pending = cursor.fetchone()
+                if pending is not None:
+                    if not request.replace_attempt_id or str(pending["id"]) != request.replace_attempt_id:
+                        raise HTTPException(status_code=409, detail="recovery_attempt_pending")
+                    old = _recovery_attempt_row(cursor, request.replace_attempt_id, user_id, True)
+                    _recovery_ensure_pending(old)
+                    _recovery_end_and_erase(cursor, old, "cancelled", "replaced")
+
+                cursor.execute(
+                    """
+                    INSERT INTO jcloud_recovery.attempts (
+                        id, user_id, laptop_device_id, phone_device_id,
+                        phone_secret_hash, pairing_session_id, expires_at,
+                        initial_work_token_hash, initial_work_expires_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, now() + interval '24 hours', %s, %s)
+                    """,
+                    (
+                        attempt_id,
+                        user_id,
+                        request.device_id,
+                        request.phone_device_id,
+                        secret_hash,
+                        request.pairing_session_id,
+                        initial_hash,
+                        _recovery_now() + RECOVERY_INITIAL_WORK_TTL,
+                    ),
+                )
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except psycopg.errors.UniqueViolation:
+            conn.rollback()
+            raise HTTPException(status_code=409, detail="recovery_attempt_pending")
+        except (psycopg.errors.LockNotAvailable, psycopg.errors.DeadlockDetected) as exc:
+            conn.rollback()
+            _recovery_raise_contention(exc)
+        except psycopg.Error:
+            conn.rollback()
+            logger.exception("Recovery attempt creation failed for user_id=%s", user_id)
+            raise HTTPException(status_code=503, detail={"code": "recovery_unknown"})
+
+    return {
+        "attempt_id": attempt_id,
+        "state": "pending",
+        "expires_at": _recovery_now() + datetime.timedelta(hours=24),
+        "initial_work_token": initial_work,
+        "created": True,
+    }
+
+
+@app.get("/api/v1/recovery/attempts/current")
+def current_recovery_attempt(
+    phone_device_id: str,
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT id, state, expires_at
+                FROM jcloud_recovery.attempts
+                WHERE user_id = %s AND phone_device_id = %s AND state = 'pending'
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (user_id, phone_device_id),
+            )
+            attempt = cursor.fetchone()
+            if attempt is not None and attempt["expires_at"] <= _recovery_now():
+                conn.rollback()
+                return {"state": "none"}
+            if attempt is None:
+                return {"state": "none"}
+            return {
+                "attempt_id": str(attempt["id"]),
+                "state": attempt["state"],
+                "expires_at": attempt["expires_at"],
+            }
+
+
+@app.post("/api/v1/recovery/attempts/{attempt_id}/resume")
+def resume_recovery_attempt(
+    attempt_id: str,
+    request: RecoveryResumeRequest,
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+    ticket = secrets.token_urlsafe(32)
+    ticket_id = str(uuid.uuid4())
+    ticket_hash = _recovery_digest("ticket", ticket)
+    with get_db() as conn:
+        try:
+            with conn.cursor() as cursor:
+                _recovery_apply_lock_timeout(cursor)
+                _lock_user_key_share(cursor, user_id)
+                attempt = _recovery_attempt_row(cursor, attempt_id, user_id, True)
+                _recovery_ensure_pending(attempt)
+                if attempt["phone_device_id"] != request.phone_device_id:
+                    raise HTTPException(status_code=403, detail="recovery_phone_mismatch")
+                if not hmac.compare_digest(
+                    attempt["phone_secret_hash"],
+                    _recovery_digest("secret", request.phone_secret),
+                ):
+                    raise HTTPException(status_code=403, detail="recovery_secret_mismatch")
+                cursor.execute(
+                    """
+                    SELECT id FROM jcloud_recovery.resume_tickets
+                    WHERE attempt_id = %s AND ended_at IS NULL
+                      AND expires_at > %s
+                    FOR UPDATE
+                    """,
+                    (attempt["id"], _recovery_now()),
+                )
+                if cursor.fetchone() is not None:
+                    raise HTTPException(status_code=409, detail="recovery_already_running")
+                expires_at = _recovery_now() + RECOVERY_TICKET_TTL
+                cursor.execute(
+                    """
+                    INSERT INTO jcloud_recovery.resume_tickets
+                        (id, attempt_id, ticket_hash, expires_at)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (ticket_id, attempt["id"], ticket_hash, expires_at),
+                )
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except (psycopg.errors.LockNotAvailable, psycopg.errors.DeadlockDetected) as exc:
+            conn.rollback()
+            _recovery_raise_contention(exc)
+        except psycopg.Error:
+            conn.rollback()
+            logger.exception("Recovery resume ticket issue failed")
+            raise HTTPException(status_code=503, detail={"code": "recovery_unknown"})
+
+    return {
+        "attempt_id": str(attempt["id"]),
+        "ticket": ticket,
+        "expires_at": expires_at,
+    }
+
+
+@app.post("/api/v1/recovery/attempts/{attempt_id}/claim")
+def claim_recovery_ticket(
+    attempt_id: str,
+    request: RecoveryClaimRequest,
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+    work = secrets.token_urlsafe(32)
+    work_hash = _recovery_digest("work", work)
+    with get_db() as conn:
+        try:
+            with conn.cursor() as cursor:
+                _recovery_apply_lock_timeout(cursor)
+                _lock_user_key_share(cursor, user_id)
+                attempt = _recovery_attempt_row(cursor, attempt_id, user_id, True)
+                _recovery_ensure_pending(attempt)
+                if attempt["laptop_device_id"] != request.device_id:
+                    raise HTTPException(status_code=403, detail="recovery_device_mismatch")
+                cursor.execute(
+                    """
+                    SELECT * FROM jcloud_recovery.resume_tickets
+                    WHERE attempt_id = %s AND ticket_hash = %s
+                    FOR UPDATE
+                    """,
+                    (attempt["id"], _recovery_digest("ticket", request.ticket)),
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    raise HTTPException(status_code=403, detail="recovery_ticket_invalid")
+                if row["ended_at"] is not None or row["claimed_at"] is not None:
+                    raise HTTPException(status_code=409, detail="recovery_ticket_used")
+                if row["expires_at"] <= _recovery_now():
+                    raise HTTPException(status_code=410, detail="recovery_ticket_expired")
+                work_expires = _recovery_now() + RECOVERY_WORK_TTL
+                cursor.execute(
+                    """
+                    UPDATE jcloud_recovery.resume_tickets
+                    SET claimed_at = now(), claimed_by_device_id = %s,
+                        work_token_hash = %s, work_expires_at = %s
+                    WHERE id = %s AND claimed_at IS NULL AND ended_at IS NULL
+                    """,
+                    (request.device_id, work_hash, work_expires, row["id"]),
+                )
+                if cursor.rowcount != 1:
+                    raise HTTPException(status_code=409, detail="recovery_ticket_used")
+                cursor.execute(
+                    """
+                    SELECT step, state, generation, current_key, intent_at, completed_at, evidence
+                    FROM jcloud_recovery.attempt_steps
+                    WHERE attempt_id = %s
+                    ORDER BY step
+                    """,
+                    (attempt["id"],),
+                )
+                steps = []
+                for step_row in cursor.fetchall():
+                    steps.append({
+                        "step": step_row["step"],
+                        "state": step_row["state"],
+                        "generation": step_row["generation"],
+                        "current_key": str(step_row["current_key"]),
+                        "intent_at": step_row["intent_at"],
+                        "completed_at": step_row["completed_at"],
+                        "evidence": step_row["evidence"] or {},
+                    })
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except (psycopg.errors.LockNotAvailable, psycopg.errors.DeadlockDetected) as exc:
+            conn.rollback()
+            _recovery_raise_contention(exc)
+        except psycopg.Error:
+            conn.rollback()
+            logger.exception("Recovery ticket claim failed")
+            raise HTTPException(status_code=503, detail={"code": "recovery_unknown"})
+
+    return {
+        "attempt_id": str(attempt["id"]),
+        "state": attempt["state"],
+        "expires_at": attempt["expires_at"],
+        "version": attempt["version"],
+        "steps": steps,
+        "work_token": work,
+        "work_expires_at": work_expires,
+    }
+
+
+@app.post("/api/v1/recovery/attempts/{attempt_id}/steps/{step}/intent")
+def recovery_step_intent(
+    attempt_id: str,
+    step: str,
+    request: RecoveryStepIntent,
+    user: dict = Depends(get_current_user),
+    x_recovery_work: Optional[str] = Header(default=None, alias="X-Recovery-Work"),
+):
+    user_id = user["user_id"]
+    _recovery_require_step(step)
+    key = str(_recovery_uuid(request.key, "step key"))
+    evidence = _recovery_sanitize_evidence(step, request.evidence)
+    payload_hash = _recovery_evidence_digest(evidence)
+    with get_db() as conn:
+        try:
+            with conn.cursor() as cursor:
+                _recovery_apply_lock_timeout(cursor)
+                _lock_user_key_share(cursor, user_id)
+                laptop_device_id = _recovery_attempt_identity(cursor, attempt_id, user_id)
+                device = None
+                if step == "online_refresh_session_created":
+                    _locked_user, device = _lock_device_for_mutation(
+                        cursor, user_id, laptop_device_id
+                    )
+                    if device["status"] != "active":
+                        raise HTTPException(status_code=403, detail="recovery_device_revoked")
+                attempt = _recovery_attempt_row(cursor, attempt_id, user_id, True)
+                _recovery_ensure_pending(attempt)
+                _recovery_require_work(cursor, attempt, x_recovery_work)
+
+                cursor.execute(
+                    """
+                    SELECT outcome FROM jcloud_recovery.step_keys
+                    WHERE attempt_id = %s AND step = %s AND key = %s
+                    """,
+                    (attempt["id"], step, key),
+                )
+                used = cursor.fetchone()
+                if used is not None:
+                    outcome = used["outcome"] or {}
+                    if outcome.get("payload_sha256") != payload_hash:
+                        raise HTTPException(status_code=409, detail="recovery_step_key_conflict")
+                    return {
+                        "step": step,
+                        "state": outcome.get("state"),
+                        "generation": outcome.get("generation"),
+                        "replayed": True,
+                    }
+
+                cursor.execute(
+                    """
+                    SELECT * FROM jcloud_recovery.attempt_steps
+                    WHERE attempt_id = %s AND step = %s
+                    FOR UPDATE
+                    """,
+                    (attempt["id"], step),
+                )
+                existing = cursor.fetchone()
+                if existing is not None and existing["state"] == "completed":
+                    # A completed refresh-session step may be replaced only
+                    # when the following store step is still unconfirmed.
+                    # That is the explicit compensation path: the new
+                    # generation keeps the original snapshot plus the exact
+                    # prior token id, and perform still stops on any newer id.
+                    can_compensate = False
+                    if step == "online_refresh_session_created":
+                        cursor.execute(
+                            """
+                            SELECT state FROM jcloud_recovery.attempt_steps
+                            WHERE attempt_id = %s AND step = 'online_refresh_token_stored'
+                            """,
+                            (attempt["id"],),
+                        )
+                        later = cursor.fetchone()
+                        can_compensate = later is None or later["state"] != "completed"
+                    if not can_compensate:
+                        return {
+                            "step": step,
+                            "state": "completed",
+                            "generation": existing["generation"],
+                            "replayed": True,
+                        }
+                generation = 0
+                if existing is not None:
+                    generation = existing["generation"] + 1
+                    if step == "online_refresh_session_created":
+                        previous = dict(existing["evidence"] or {})
+                        # A new generation is the explicit compensation path:
+                        # keep the original snapshot and add the exact row that
+                        # the interrupted perform may have created. perform
+                        # revokes only these ids and stops on any newer row.
+                        evidence["old_token_ids"] = list(previous.get("old_token_ids") or [])
+                        if previous.get("new_token_id"):
+                            evidence["compensate_token_ids"] = [str(previous["new_token_id"])]
+                        payload_hash = _recovery_evidence_digest(evidence)
+                    else:
+                        cursor.execute(
+                            """
+                            SELECT id FROM refresh_tokens
+                            WHERE user_id = %s AND device_id = %s AND revoked = FALSE
+                            ORDER BY id
+                            FOR UPDATE
+                            """,
+                            (user_id, attempt["laptop_device_id"]),
+                        )
+                        evidence["old_token_ids"] = [str(row["id"]) for row in cursor.fetchall()]
+                        payload_hash = _recovery_evidence_digest(evidence)
+                    cursor.execute(
+                        """
+                        UPDATE jcloud_recovery.attempt_steps
+                        SET state = 'intent', generation = %s, current_key = %s,
+                            intent_at = now(), completed_at = NULL, evidence = %s::jsonb
+                        WHERE attempt_id = %s AND step = %s
+                        """,
+                        (generation, key, json.dumps(evidence), attempt["id"], step),
+                    )
+                else:
+                    if step == "online_refresh_session_created":
+                        cursor.execute(
+                            """
+                            SELECT id FROM refresh_tokens
+                            WHERE user_id = %s AND device_id = %s AND revoked = FALSE
+                            ORDER BY id
+                            FOR UPDATE
+                            """,
+                            (user_id, attempt["laptop_device_id"]),
+                        )
+                        evidence["old_token_ids"] = [str(row["id"]) for row in cursor.fetchall()]
+                        payload_hash = _recovery_evidence_digest(evidence)
+                    cursor.execute(
+                        """
+                        INSERT INTO jcloud_recovery.attempt_steps
+                            (attempt_id, step, state, generation, current_key, intent_at, evidence)
+                        VALUES (%s, %s, 'intent', 0, %s, now(), %s::jsonb)
+                        """,
+                        (attempt["id"], step, key, json.dumps(evidence)),
+                    )
+                cursor.execute(
+                    """
+                    INSERT INTO jcloud_recovery.step_keys
+                        (attempt_id, step, key, outcome)
+                    VALUES (%s, %s, %s, %s::jsonb)
+                    """,
+                    (
+                        attempt["id"], step, key,
+                        json.dumps({
+                            "state": "intent",
+                            "generation": generation,
+                            "payload_sha256": payload_hash,
+                        }),
+                    ),
+                )
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except (psycopg.errors.LockNotAvailable, psycopg.errors.DeadlockDetected) as exc:
+            conn.rollback()
+            _recovery_raise_contention(exc)
+        except psycopg.Error:
+            conn.rollback()
+            logger.exception("Recovery step intent failed for %s", step)
+            raise HTTPException(status_code=503, detail={"code": "recovery_unknown"})
+
+    return {
+        "step": step,
+        "state": "intent",
+        "generation": generation,
+        "evidence": evidence,
+        "replayed": False,
+    }
+
+
+@app.post("/api/v1/recovery/attempts/{attempt_id}/steps/{step}/perform")
+def recovery_step_perform(
+    attempt_id: str,
+    step: str,
+    request: RecoveryStepKey,
+    user: dict = Depends(get_current_user),
+    x_recovery_work: Optional[str] = Header(default=None, alias="X-Recovery-Work"),
+):
+    user_id = user["user_id"]
+    _recovery_require_step(step)
+    if step != "online_refresh_session_created":
+        raise HTTPException(
+            status_code=400, detail="Only the refresh-session step is performed by the account."
+        )
+    key = str(_recovery_uuid(request.key, "step key"))
+    with get_db() as conn:
+        try:
+            with conn.cursor() as cursor:
+                _recovery_apply_lock_timeout(cursor)
+                _lock_user_key_share(cursor, user_id)
+                laptop_device_id = _recovery_attempt_identity(cursor, attempt_id, user_id)
+                _locked_user, device = _lock_device_for_mutation(
+                    cursor, user_id, laptop_device_id
+                )
+                if device["status"] != "active":
+                    raise HTTPException(status_code=403, detail="recovery_device_revoked")
+                attempt = _recovery_attempt_row(cursor, attempt_id, user_id, True)
+                _recovery_ensure_pending(attempt)
+                _recovery_require_work(cursor, attempt, x_recovery_work)
+                if attempt["laptop_device_id"] != laptop_device_id:
+                    raise HTTPException(status_code=409, detail="recovery_device_mismatch")
+                cursor.execute(
+                    """
+                    SELECT * FROM jcloud_recovery.attempt_steps
+                    WHERE attempt_id = %s AND step = %s
+                    FOR UPDATE
+                    """,
+                    (attempt["id"], step),
+                )
+                step_row = cursor.fetchone()
+                if step_row is None or str(step_row["current_key"]) != key:
+                    raise HTTPException(status_code=409, detail="recovery_step_key_stale")
+                if step_row["state"] not in ("intent", "unknown"):
+                    raise HTTPException(status_code=409, detail="recovery_step_not_performable")
+                evidence = step_row["evidence"] or {}
+                if evidence.get("new_token_id"):
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "recovery_step_already_performed",
+                            "new_token_id": evidence["new_token_id"],
+                        },
+                    )
+                old_ids = evidence.get("old_token_ids") or []
+                if not isinstance(old_ids, list) or not old_ids:
+                    # An empty snapshot is valid only when no token existed.
+                    old_ids = []
+                compensate_ids = evidence.get("compensate_token_ids") or []
+                if not isinstance(compensate_ids, list):
+                    compensate_ids = []
+                target_ids = sorted(set(old_ids) | set(compensate_ids))
+                cursor.execute(
+                    """
+                    SELECT id FROM refresh_tokens
+                    WHERE user_id = %s AND device_id = %s AND revoked = FALSE
+                    ORDER BY id
+                    FOR UPDATE
+                    """,
+                    (user_id, attempt["laptop_device_id"]),
+                )
+                current_ids = [str(row["id"]) for row in cursor.fetchall()]
+                outside = sorted(set(current_ids) - set(target_ids))
+                if outside:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "recovery_superseded",
+                            "message": "A newer refresh session exists; nothing was revoked.",
+                        },
+                    )
+                if target_ids:
+                    cursor.execute(
+                        """
+                        UPDATE refresh_tokens
+                        SET revoked = TRUE
+                        WHERE user_id = %s AND device_id = %s AND id = ANY(%s::bigint[])
+                        """,
+                        (user_id, attempt["laptop_device_id"], [int(value) for value in target_ids]),
+                    )
+                raw_token, new_token_id = create_refresh_token(
+                    cursor, user_id, attempt["laptop_device_id"]
+                )
+                evidence["new_token_id"] = str(new_token_id)
+                evidence["performed_at"] = _recovery_now().isoformat()
+                cursor.execute(
+                    """
+                    UPDATE jcloud_recovery.attempt_steps
+                    SET evidence = %s::jsonb
+                    WHERE attempt_id = %s AND step = %s
+                    """,
+                    (json.dumps(evidence), attempt["id"], step),
+                )
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except (psycopg.errors.LockNotAvailable, psycopg.errors.DeadlockDetected) as exc:
+            conn.rollback()
+            _recovery_raise_contention(exc)
+        except psycopg.Error:
+            conn.rollback()
+            logger.exception("Recovery step perform failed")
+            raise HTTPException(status_code=503, detail={"code": "recovery_unknown"})
+
+    return {
+        "step": step,
+        "state": "intent",
+        "new_token_id": str(new_token_id),
+        "refresh_token": raw_token,
+        "device_id": attempt["laptop_device_id"],
+    }
+
+
+@app.post("/api/v1/recovery/attempts/{attempt_id}/steps/{step}/complete")
+def recovery_step_complete(
+    attempt_id: str,
+    step: str,
+    request: RecoveryStepComplete,
+    user: dict = Depends(get_current_user),
+    x_recovery_work: Optional[str] = Header(default=None, alias="X-Recovery-Work"),
+):
+    user_id = user["user_id"]
+    _recovery_require_step(step)
+    key = str(_recovery_uuid(request.key, "step key"))
+    supplied = _recovery_sanitize_evidence(
+        step, request.evidence if request.evidence is not None else {}
+    )
+    ended = False
+    with get_db() as conn:
+        try:
+            with conn.cursor() as cursor:
+                _recovery_apply_lock_timeout(cursor)
+                _lock_user_key_share(cursor, user_id)
+                laptop_device_id = _recovery_attempt_identity(cursor, attempt_id, user_id)
+                device = None
+                if step in (
+                    "online_device_registered",
+                    "online_refresh_session_created",
+                    "online_refresh_token_stored",
+                ):
+                    _locked_user, device = _lock_device_for_mutation(
+                        cursor, user_id, laptop_device_id
+                    )
+                attempt = _recovery_attempt_row(cursor, attempt_id, user_id, True)
+                _recovery_ensure_pending(attempt)
+                _recovery_require_work(cursor, attempt, x_recovery_work)
+                cursor.execute(
+                    """
+                    SELECT * FROM jcloud_recovery.attempt_steps
+                    WHERE attempt_id = %s AND step = %s
+                    FOR UPDATE
+                    """,
+                    (attempt["id"], step),
+                )
+                step_row = cursor.fetchone()
+                if step_row is None or str(step_row["current_key"]) != key:
+                    raise HTTPException(status_code=409, detail="recovery_step_key_stale")
+                if step_row["state"] == "completed":
+                    return {
+                        "step": step,
+                        "state": "completed",
+                        "generation": step_row["generation"],
+                        "replayed": True,
+                    }
+                evidence = dict(step_row["evidence"] or {})
+                evidence.update(supplied)
+
+                if step == "online_device_registered":
+                    if device is None or device["status"] != "active":
+                        raise HTTPException(status_code=409, detail="recovery_step_not_verified")
+                    evidence["device_id"] = attempt["laptop_device_id"]
+
+                elif step in ("online_refresh_session_created", "online_refresh_token_stored"):
+                    new_token_id = evidence.get("new_token_id")
+                    if not new_token_id:
+                        raise HTTPException(status_code=409, detail="recovery_step_not_verified")
+                    cursor.execute(
+                        """
+                        SELECT id, token_hash, revoked, expires_at
+                        FROM refresh_tokens
+                        WHERE id = %s AND user_id = %s AND device_id = %s
+                        """,
+                        (new_token_id, user_id, attempt["laptop_device_id"]),
+                    )
+                    token_row = cursor.fetchone()
+                    if token_row is None or token_row["revoked"] or token_row["expires_at"] <= _recovery_now():
+                        raise HTTPException(status_code=409, detail="recovery_step_not_verified")
+                    if step == "online_refresh_session_created":
+                        old_ids = evidence.get("old_token_ids") or []
+                        if old_ids:
+                            cursor.execute(
+                                """
+                                SELECT id FROM refresh_tokens
+                                WHERE id = ANY(%s::bigint[]) AND revoked = FALSE
+                                """,
+                                ([int(value) for value in old_ids],),
+                            )
+                            if cursor.fetchone() is not None:
+                                raise HTTPException(
+                                    status_code=409, detail="recovery_step_not_verified"
+                                )
+                    else:
+                        commitment = evidence.get("token_sha256")
+                        if not commitment or not hmac.compare_digest(
+                            str(commitment), str(token_row["token_hash"])
+                        ):
+                            raise HTTPException(status_code=409, detail="recovery_step_not_verified")
+
+                elif step == "attempt_completed":
+                    cursor.execute(
+                        """
+                        SELECT step FROM jcloud_recovery.attempt_steps
+                        WHERE attempt_id = %s AND state = 'completed'
+                        """,
+                        (attempt["id"],),
+                    )
+                    done = {row["step"] for row in cursor.fetchall()}
+                    required = set(RECOVERY_STEPS) - {"attempt_completed"}
+                    if not required.issubset(done):
+                        raise HTTPException(status_code=409, detail="recovery_step_not_verified")
+
+                if step == "attempt_completed":
+                    _recovery_end_and_erase(cursor, attempt, "completed", "laptop:" + attempt["laptop_device_id"])
+                    ended = True
+                else:
+                    cursor.execute(
+                        """
+                        UPDATE jcloud_recovery.attempt_steps
+                        SET state = 'completed', completed_at = now(), evidence = %s::jsonb
+                        WHERE attempt_id = %s AND step = %s
+                        """,
+                        (json.dumps(evidence), attempt["id"], step),
+                    )
+                cursor.execute(
+                    """
+                    INSERT INTO jcloud_recovery.step_keys (attempt_id, step, key, outcome)
+                    VALUES (%s, %s, %s, %s::jsonb)
+                    ON CONFLICT (attempt_id, step, key)
+                    DO UPDATE SET outcome = EXCLUDED.outcome
+                    """,
+                    (
+                        attempt["id"], step, key,
+                        json.dumps({
+                            "state": "completed",
+                            "generation": step_row["generation"],
+                            "evidence": evidence,
+                        }),
+                    ),
+                )
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except (psycopg.errors.LockNotAvailable, psycopg.errors.DeadlockDetected) as exc:
+            conn.rollback()
+            _recovery_raise_contention(exc)
+        except psycopg.Error:
+            conn.rollback()
+            logger.exception("Recovery step completion failed for %s", step)
+            raise HTTPException(status_code=503, detail={"code": "recovery_unknown"})
+
+    return {
+        "step": step,
+        "state": "completed",
+        "generation": step_row["generation"],
+        "attempt_ended": ended,
+        "replayed": False,
+    }
+
+
+@app.get("/api/v1/recovery/attempts/{attempt_id}/steps/{step}/verify")
+def recovery_step_verify(
+    attempt_id: str,
+    step: str,
+    user: dict = Depends(get_current_user),
+    x_recovery_work: Optional[str] = Header(default=None, alias="X-Recovery-Work"),
+    token_sha256: Optional[str] = None,
+):
+    user_id = user["user_id"]
+    _recovery_require_step(step)
+    with get_db() as conn:
+        try:
+            with conn.cursor() as cursor:
+                # Guaranteed read-only transaction: SELECT statements only.
+                cursor.execute("SET TRANSACTION READ ONLY")
+                attempt = _recovery_attempt_row(cursor, attempt_id, user_id, False)
+                if attempt["state"] != "pending":
+                    return {"step": step, "state": "unknown", "reason": "attempt_ended"}
+                if attempt["expires_at"] <= _recovery_now():
+                    return {"step": step, "state": "unknown", "reason": "attempt_expired"}
+                _recovery_require_work(cursor, attempt, x_recovery_work)
+                cursor.execute(
+                    """
+                    SELECT * FROM jcloud_recovery.attempt_steps
+                    WHERE attempt_id = %s AND step = %s
+                    """,
+                    (attempt["id"], step),
+                )
+                step_row = cursor.fetchone()
+                if step_row is None or step_row["state"] == "not_started":
+                    return {"step": step, "state": "not_completed"}
+                evidence = step_row["evidence"] or {}
+                if step_row["state"] in ("intent", "unknown"):
+                    return {"step": step, "state": "unknown"}
+
+                if step in ("online_device_registered",):
+                    cursor.execute(
+                        """
+                        SELECT status FROM devices
+                        WHERE device_id = %s AND user_id = %s
+                        """,
+                        (attempt["laptop_device_id"], user_id),
+                    )
+                    device = cursor.fetchone()
+                    if device is None or device["status"] != "active":
+                        return {"step": step, "state": "unknown", "reason": "device_state"}
+                elif step in ("online_refresh_session_created", "online_refresh_token_stored"):
+                    new_token_id = evidence.get("new_token_id")
+                    if not new_token_id:
+                        return {"step": step, "state": "not_completed"}
+                    cursor.execute(
+                        """
+                        SELECT id, token_hash, revoked, expires_at
+                        FROM refresh_tokens
+                        WHERE id = %s AND user_id = %s AND device_id = %s
+                        """,
+                        (new_token_id, user_id, attempt["laptop_device_id"]),
+                    )
+                    token_row = cursor.fetchone()
+                    if token_row is None or token_row["revoked"]:
+                        return {"step": step, "state": "not_completed"}
+                    if token_row["expires_at"] <= _recovery_now():
+                        return {"step": step, "state": "not_completed", "reason": "expired"}
+                    if step == "online_refresh_token_stored":
+                        commitment = token_sha256 or evidence.get("token_sha256")
+                        if not commitment or not hmac.compare_digest(
+                            str(commitment), str(token_row["token_hash"])
+                        ):
+                            return {"step": step, "state": "not_completed"}
+                return {"step": step, "state": "completed"}
+        except HTTPException:
+            conn.rollback()
+            raise
+        except psycopg.Error:
+            conn.rollback()
+            logger.exception("Recovery step verification failed for %s", step)
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "recovery_unknown", "message": "Verification is unavailable."},
+            )
+
+
+@app.post("/api/v1/recovery/attempts/{attempt_id}/cancel")
+def cancel_recovery_attempt(
+    attempt_id: str,
+    request: RecoveryCancelRequest,
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+    with get_db() as conn:
+        try:
+            with conn.cursor() as cursor:
+                _recovery_apply_lock_timeout(cursor)
+                _lock_user_key_share(cursor, user_id)
+                attempt = _recovery_attempt_row(cursor, attempt_id, user_id, True)
+                _recovery_ensure_pending(attempt)
+                ended_by = None
+                if request.device_id is not None:
+                    if request.device_id != attempt["laptop_device_id"]:
+                        raise HTTPException(status_code=403, detail="recovery_device_mismatch")
+                    ended_by = "laptop:" + request.device_id
+                elif request.phone_device_id is not None and request.phone_secret is not None:
+                    if request.phone_device_id != attempt["phone_device_id"]:
+                        raise HTTPException(status_code=403, detail="recovery_phone_mismatch")
+                    if not hmac.compare_digest(
+                        attempt["phone_secret_hash"],
+                        _recovery_digest("secret", request.phone_secret),
+                    ):
+                        raise HTTPException(status_code=403, detail="recovery_secret_mismatch")
+                    ended_by = "phone"
+                else:
+                    raise HTTPException(status_code=403, detail="recovery_cancel_not_authorized")
+                _recovery_end_and_erase(cursor, attempt, "cancelled", ended_by)
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except (psycopg.errors.LockNotAvailable, psycopg.errors.DeadlockDetected) as exc:
+            conn.rollback()
+            _recovery_raise_contention(exc)
+        except psycopg.Error:
+            conn.rollback()
+            logger.exception("Recovery cancellation failed")
+            raise HTTPException(status_code=503, detail={"code": "recovery_unknown"})
+
+    return {"attempt_id": str(attempt["id"]), "state": "cancelled"}
+
+
+@app.get("/api/v1/recovery/attempts/{attempt_id}/summary")
+def recovery_attempt_summary(
+    attempt_id: str,
+    device_id: str,
+    user: dict = Depends(get_current_user),
+):
+    user_id = user["user_id"]
+    with get_db() as conn:
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("SET TRANSACTION READ ONLY")
+                attempt = _recovery_attempt_row(cursor, attempt_id, user_id, False)
+                if attempt["laptop_device_id"] != device_id:
+                    raise HTTPException(status_code=403, detail="recovery_device_mismatch")
+                cursor.execute(
+                    """
+                    SELECT step, state, generation, completed_at
+                    FROM jcloud_recovery.attempt_steps
+                    WHERE attempt_id = %s
+                    ORDER BY step
+                    """,
+                    (attempt["id"],),
+                )
+                steps = [
+                    {
+                        "step": row["step"],
+                        "state": row["state"],
+                        "generation": row["generation"],
+                        "completed_at": row["completed_at"],
+                    }
+                    for row in cursor.fetchall()
+                ]
+                return {
+                    "attempt_id": str(attempt["id"]),
+                    "state": attempt["state"],
+                    "created_at": attempt["created_at"],
+                    "expires_at": attempt["expires_at"],
+                    "steps": steps,
+                }
+        except HTTPException:
+            conn.rollback()
+            raise
+        except psycopg.Error:
+            conn.rollback()
+            logger.exception("Recovery summary read failed")
+            raise HTTPException(status_code=503, detail={"code": "recovery_unknown"})
 
 
 # =========================================================

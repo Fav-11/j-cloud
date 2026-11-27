@@ -1,0 +1,316 @@
+"""Local SQL/AST and mocked checks for the shared account/device lock order.
+
+These tests do not access PostgreSQL and do not prove real lock contention,
+foreign-key behavior, deadlock detection, or transaction isolation.
+"""
+import ast
+import datetime
+import re
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from test_device_account_lifecycle import backend
+
+
+TOKEN_MUTATION = re.compile(
+    r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:public\.)?refresh_tokens\b",
+    re.IGNORECASE,
+)
+DEVICE_MUTATION = re.compile(
+    r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:public\.)?devices\b",
+    re.IGNORECASE,
+)
+LOCKED_WRITERS = {
+    "refresh_access_token": "_lock_device_for_mutation",
+    "create_device_session": "_lock_device_for_mutation",
+    "revoke_device": "_lock_device_for_mutation",
+    "reactivate_device": "_lock_device_for_mutation",
+    "register_device": "_lock_registration_user",
+    "delete_account": "_lock_account_for_deletion",
+    "recovery_step_perform": "_lock_device_for_mutation",
+}
+LOW_LEVEL_HELPERS = {"create_refresh_token", "_issue_rotated_refresh_token", "_revoke_family"}
+
+
+def function_sources(source):
+    tree = ast.parse(source)
+    lines = source.splitlines()
+    return {
+        node.name: ast.get_source_segment(source, node)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and ast.get_source_segment(source, node)
+    }
+
+
+def unprotected_mutations(source):
+    """Return writers outside the small audited helper/route allowlist."""
+    failures = []
+    for name, body in function_sources(source).items():
+        token = TOKEN_MUTATION.search(body)
+        device = DEVICE_MUTATION.search(body)
+        if not token and not device:
+            continue
+        if name in LOW_LEVEL_HELPERS or name.startswith("_lock_"):
+            continue
+        required = LOCKED_WRITERS.get(name)
+        if required is None:
+            failures.append(f"{name}: unregistered token/device writer")
+            continue
+        lock = body.find(required + "(")
+        first_write = min(match.start() for match in (token, device) if match)
+        if lock < 0 or lock > first_write:
+            failures.append(f"{name}: {required} does not precede mutation")
+    return failures
+
+
+class _Cursor:
+    def __init__(self, log, session=None):
+        self.log = log
+        self.session = session or {
+            "user_id": 7,
+            "device_id": "laptop-1",
+            "expires_at": datetime.datetime.utcnow() + datetime.timedelta(hours=1),
+            "revoked": False,
+            "family_id": "family-1",
+        }
+        self._one = None
+        self._all = []
+        self.rowcount = 1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def execute(self, query, params=None):
+        sql = " ".join(query.split())
+        self.log.append(sql)
+        self._one = None
+        self._all = []
+        if "SELECT id, email, username FROM users" in sql:
+            self._one = {"id": 7, "email": "owner@example.com", "username": "owner"}
+        elif "SELECT device_id, status FROM devices" in sql:
+            self._one = {"device_id": "laptop-1", "status": "active"}
+        elif "SELECT rt.user_id, rt.device_id, rt.family_id" in sql:
+            self._one = dict(self.session)
+        elif "SELECT user_id FROM phone_sessions" in sql:
+            self._one = {"user_id": 7}
+        elif "SELECT user_id,expires_at,revoked,family_id FROM phone_sessions" in sql:
+            self._one = dict(self.session)
+        elif "SELECT user_id,device_id,expires_at,revoked,family_id FROM refresh_tokens" in sql:
+            self._one = dict(self.session)
+        elif "INSERT INTO refresh_tokens" in sql and "RETURNING id" in sql:
+            self._one = {"id": 91}
+        elif "SELECT device_id FROM devices" in sql:
+            self._all = [{"device_id": "laptop-a"}, {"device_id": "laptop-b"}]
+
+    def fetchone(self):
+        return self._one
+
+    def fetchall(self):
+        return self._all
+
+
+class _Connection:
+    def __init__(self, session=None):
+        self.log = []
+        self.session = session
+        self.commits = 0
+        self.rollbacks = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def cursor(self):
+        return _Cursor(self.log, self.session)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+class LockingContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.source = Path("online_backend.py").read_text(encoding="utf-8")
+        cls.functions = function_sources(cls.source)
+
+    def test_no_unregistered_or_inverted_token_device_writer(self):
+        self.assertEqual(unprotected_mutations(self.source), [])
+
+    def test_guard_detects_a_future_direct_writer(self):
+        unsafe = self.source + '''\ndef future_unsafe_route(cursor):
+    cursor.execute("UPDATE refresh_tokens SET revoked = TRUE")
+'''
+        self.assertIn(
+            "future_unsafe_route: unregistered token/device writer",
+            unprotected_mutations(unsafe),
+        )
+
+    def test_device_lock_is_user_first(self):
+        body = self.functions["_lock_device_for_mutation"]
+        self.assertLess(body.index("_lock_user_key_share("), body.index("FOR UPDATE"))
+        self.assertIn("WHERE device_id = %s AND user_id = %s", body)
+
+    def test_registration_advisory_then_user_then_upsert(self):
+        helper = self.functions["_lock_registration_user"]
+        self.assertLess(helper.index("pg_advisory_xact_lock"), helper.index("_lock_user_key_share("))
+        route = self.functions["register_device"]
+        self.assertLess(route.index("_lock_registration_user("), route.index("INSERT INTO devices"))
+        self.assertNotIn("FOR UPDATE", route.split("INSERT INTO devices", 1)[0])
+
+    def test_deletion_locks_user_then_sorted_devices(self):
+        body = self.functions["_lock_account_for_deletion"]
+        self.assertLess(body.index("FROM users"), body.index("FROM devices"))
+        self.assertRegex(body, r"ORDER BY device_id\s+FOR UPDATE")
+        self.assertLess(body.index("FOR UPDATE"), body.index("ORDER BY device_id"))
+
+    def test_refresh_locks_before_locked_reread_and_rotation(self):
+        body = self.functions["refresh_access_token"]
+        lock = body.index("_lock_device_for_mutation(")
+        reread = body.index("FROM refresh_tokens WHERE token_hash=%s FOR UPDATE")
+        rotation = body.index("_issue_rotated_refresh_token(")
+        self.assertLess(lock, reread)
+        self.assertLess(reread, rotation)
+        self.assertIn("conn.rollback()", body)
+
+    def test_phone_refresh_locks_user_before_phone_session(self):
+        body = self.functions["phone_refresh"]
+        lock = body.index("_lock_user_key_share(")
+        locked_session = body.index("FROM phone_sessions")
+        locked_session = body.index("FOR UPDATE", locked_session)
+        self.assertLess(lock, locked_session)
+
+    def test_push_phone_proof_locks_user_before_phone_session(self):
+        source = Path("jcloud_push_b1.py").read_text(encoding="utf-8")
+        body = function_sources(source)["phone"]
+        self.assertLess(body.index("FROM public.users"), body.index("FROM public.phone_sessions"))
+        self.assertIn("FOR KEY SHARE", body)
+
+    def test_device_session_revoke_and_insert_have_one_commit(self):
+        connection = _Connection()
+        with mock.patch.object(backend, "get_db", return_value=connection):
+            result = backend.create_device_session(
+                types.SimpleNamespace(device_id="laptop-1"), {"user_id": 7}
+            )
+        self.assertIn("refresh_token", result)
+        self.assertEqual(connection.commits, 1)
+        self.assertEqual(connection.rollbacks, 0)
+        statements = connection.log
+        self.assertLess(
+            next(i for i, sql in enumerate(statements) if "FOR KEY SHARE" in sql),
+            next(i for i, sql in enumerate(statements) if "FROM devices" in sql and "FOR UPDATE" in sql),
+        )
+        self.assertLess(
+            next(i for i, sql in enumerate(statements) if "UPDATE refresh_tokens" in sql),
+            next(i for i, sql in enumerate(statements) if "INSERT INTO refresh_tokens" in sql),
+        )
+        self.assertIn("RETURNING id", statements[-1])
+
+    def test_device_session_failure_rolls_back_without_success(self):
+        connection = _Connection()
+        with mock.patch.object(backend, "get_db", return_value=connection), mock.patch.object(
+            backend, "create_refresh_token", side_effect=TimeoutError("lock timeout")
+        ), self.assertRaises(backend.HTTPException) as raised:
+            backend.create_device_session(
+                types.SimpleNamespace(device_id="laptop-1"), {"user_id": 7}
+            )
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(connection.commits, 0)
+        self.assertEqual(connection.rollbacks, 1)
+
+    def test_refresh_executes_locked_reread_and_single_rotation_commit(self):
+        rate_connection = _Connection()
+        connection = _Connection()
+        with mock.patch.object(
+            backend, "get_db", side_effect=[rate_connection, connection]
+        ), mock.patch.object(backend, "_check_and_record"), mock.patch.object(
+            backend, "_client_ip", return_value="127.0.0.1"
+        ), mock.patch.object(backend, "create_jwt", return_value="access"), mock.patch.object(
+            backend, "_issue_rotated_refresh_token", return_value="replacement"
+        ):
+            result = backend.refresh_access_token(
+                types.SimpleNamespace(refresh_token="presented"),
+                types.SimpleNamespace(),
+            )
+        self.assertEqual(result["refresh_token"], "replacement")
+        self.assertEqual(connection.commits, 1)
+        self.assertEqual(connection.rollbacks, 0)
+        lock_index = next(i for i, sql in enumerate(connection.log) if "FROM devices" in sql and "FOR UPDATE" in sql)
+        reread_index = next(i for i, sql in enumerate(connection.log) if "FROM refresh_tokens WHERE token_hash=%s FOR UPDATE" in sql)
+        self.assertLess(lock_index, reread_index)
+
+    def test_refresh_rotation_failure_is_not_reported_as_success(self):
+        connection = _Connection()
+        with mock.patch.object(
+            backend, "get_db", side_effect=[_Connection(), connection]
+        ), mock.patch.object(backend, "_check_and_record"), mock.patch.object(
+            backend, "_client_ip", return_value="127.0.0.1"
+        ), mock.patch.object(
+            backend, "_issue_rotated_refresh_token", side_effect=RuntimeError("deadlock")
+        ), self.assertRaises(backend.HTTPException) as raised:
+            backend.refresh_access_token(
+                types.SimpleNamespace(refresh_token="presented"),
+                types.SimpleNamespace(),
+            )
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(connection.commits, 0)
+        self.assertEqual(connection.rollbacks, 1)
+
+    def test_phone_refresh_rotation_preserves_response_and_lock_order(self):
+        connection = _Connection()
+        with mock.patch.object(
+            backend, "get_db", side_effect=[_Connection(), connection]
+        ), mock.patch.object(backend, "_check_and_record"), mock.patch.object(
+            backend, "_client_ip", return_value="127.0.0.1"
+        ), mock.patch.object(backend, "create_jwt", return_value="access"), mock.patch.object(
+            backend, "_issue_rotated_refresh_token", return_value="phone-replacement"
+        ):
+            result = backend.phone_refresh(
+                types.SimpleNamespace(refresh_token="phone-presented"),
+                types.SimpleNamespace(),
+            )
+        self.assertEqual(result["refresh_token"], "phone-replacement")
+        self.assertEqual(connection.commits, 1)
+        user_lock = next(i for i, sql in enumerate(connection.log) if "FOR KEY SHARE" in sql)
+        session_lock = next(i for i, sql in enumerate(connection.log) if "FROM phone_sessions" in sql and "FOR UPDATE" in sql)
+        self.assertLess(user_lock, session_lock)
+
+    def test_phone_refresh_reuse_still_revokes_only_its_family(self):
+        session = {
+            "user_id": 7,
+            "device_id": "laptop-1",
+            "expires_at": datetime.datetime.utcnow() + datetime.timedelta(hours=1),
+            "revoked": True,
+            "family_id": "phone-family",
+        }
+        connection = _Connection(session)
+        with mock.patch.object(
+            backend, "get_db", side_effect=[_Connection(), connection]
+        ), mock.patch.object(backend, "_check_and_record"), mock.patch.object(
+            backend, "_client_ip", return_value="127.0.0.1"
+        ), mock.patch.object(backend, "_revoke_family", return_value=2) as revoke, self.assertRaises(
+            backend.HTTPException
+        ) as raised:
+            backend.phone_refresh(
+                types.SimpleNamespace(refresh_token="spent"),
+                types.SimpleNamespace(),
+            )
+        self.assertEqual(raised.exception.status_code, 401)
+        revoke.assert_called_once_with(mock.ANY, "phone_sessions", 7, "phone-family")
+        self.assertEqual(connection.commits, 1)
+        self.assertFalse(any("UPDATE refresh_tokens" in sql for sql in connection.log))
+
+
+
+if __name__ == "__main__":
+    unittest.main()
