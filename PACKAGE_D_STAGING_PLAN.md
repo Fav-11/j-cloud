@@ -587,8 +587,19 @@ ignored in release mode and accepted only as a plain http(s) URL. The two LAN
 paths use the same default and skip the address preference when the override
 is active; `init()` no longer lets a saved `online_backend_address` defeat it.
 The push service uses the same default for its background-isolate check.
-`flutter analyze` on both edited files reports no issues. Nothing was built,
-installed or run on a phone.
+`flutter analyze` on both edited files reports no issues, and
+`test/staging_online_base_url_test.dart` runs the contract once per
+dart-define: no define resolves to production, a valid define is used with its
+trailing slash stripped, and a define carrying credentials, a query or a
+fragment falls back to production instead of redirecting traffic.
+
+Nothing was built, installed or run on a phone, and that step is currently
+blocked twice over: no Android device is attached to this machine, and the
+staging services are loopback-bound (`uvicorn … --host 127.0.0.1` on 9123 and
+both laptop instances on 127.0.0.1), so a phone could not reach them even
+attached. A phone run needs both the staging backend and a laptop instance
+bound to a LAN address port and a host allow-listed in the Windows firewall,
+which is a deliberate change to make rather than a defect to fix.
 
 **D4 — staging-only attempt TTL, implemented.** The insert binds
 `now() + %s` from `_recovery_attempt_ttl()` instead of the embedded literal,
@@ -599,7 +610,9 @@ staging value, the 24 h boundary, and the production/unset/invalid fallbacks;
 read 180 s in the response and 176 s in the database, and cancelled cleanly.
 
 **Still unexecuted:** the phone steps in §4 F (pinned LAN Resume over TLS,
-interrupted-attempt survival, phone-side expiry) now that D2 and D4 exist. The
+interrupted-attempt survival, phone-side expiry) now that D2 and D4 exist. They
+also need the loopback bind described above lifted, so the phone has an address
+to dial. The
 throwaway project stays until those run (§9). The two `venv-backend` processes
 started for these runs are disposable; the original staging backend was
 restarted on `127.0.0.1:9123` and the relay client was left stopped.
