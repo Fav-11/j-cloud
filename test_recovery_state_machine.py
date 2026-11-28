@@ -167,7 +167,9 @@ class _FakeCursor:
         fake = self.fake
         params = () if params is None else params
 
-        if sql.startswith("SET LOCAL lock_timeout") or sql.startswith("SET TRANSACTION"):
+        if (sql.startswith("SET LOCAL lock_timeout")
+                or sql.startswith("SET TRANSACTION")
+                or sql.startswith("SELECT set_config('lock_timeout'")):
             return
         if "SELECT id, email, username FROM users" in sql:
             self._one = {"id": USER["user_id"], "email": USER["email"], "username": USER["username"]}
@@ -194,7 +196,8 @@ class _FakeCursor:
                 self._one = attempt
             return
         if sql.startswith("INSERT INTO jcloud_recovery.attempts"):
-            attempt_id, user_id, laptop, phone, secret_hash, pair, work_hash, work_exp = params
+            (attempt_id, user_id, laptop, phone, secret_hash, pair,
+             ttl, work_hash, work_exp) = params
             fake.attempts[attempt_id] = {
                 "id": attempt_id,
                 "user_id": user_id,
@@ -204,7 +207,7 @@ class _FakeCursor:
                 "verifier_version": 1,
                 "pairing_session_id": pair,
                 "created_at": _now(),
-                "expires_at": _now() + datetime.timedelta(hours=24),
+                "expires_at": _now() + ttl,
                 "state": "pending",
                 "ended_at": None,
                 "ended_by": None,
@@ -575,6 +578,61 @@ class RecoveryStateMachineTests(unittest.TestCase):
                 USER,
             )
         self.assertEqual(raised.exception.status_code, 404)
+
+
+class RecoveryAttemptTtlTests(unittest.TestCase):
+    """Package D decision D4: the shortening override is staging-only."""
+
+    KEYS = ("JCLOUD_RECOVERY_ATTEMPT_TTL_SECONDS", "JCLOUD_ENV")
+
+    def _ttl(self, **env):
+        with mock.patch.dict(os.environ, env, clear=False):
+            for key in self.KEYS:
+                if key not in env:
+                    os.environ.pop(key, None)
+            return backend._recovery_attempt_ttl()
+
+    def test_default_is_the_one_day_policy(self):
+        self.assertEqual(self._ttl(), datetime.timedelta(hours=24))
+
+    def test_staging_honours_the_override(self):
+        self.assertEqual(
+            self._ttl(JCLOUD_ENV="staging",
+                      JCLOUD_RECOVERY_ATTEMPT_TTL_SECONDS="180"),
+            datetime.timedelta(seconds=180),
+        )
+
+    def test_staging_accepts_the_one_day_boundary(self):
+        self.assertEqual(
+            self._ttl(JCLOUD_ENV="staging",
+                      JCLOUD_RECOVERY_ATTEMPT_TTL_SECONDS="86400"),
+            datetime.timedelta(seconds=86400),
+        )
+
+    def test_production_ignores_the_override(self):
+        with self.assertLogs("my_cloud_online", level="WARNING"):
+            self.assertEqual(
+                self._ttl(JCLOUD_ENV="production",
+                          JCLOUD_RECOVERY_ATTEMPT_TTL_SECONDS="180"),
+                datetime.timedelta(hours=24),
+            )
+
+    def test_unset_environment_ignores_the_override(self):
+        with self.assertLogs("my_cloud_online", level="WARNING"):
+            self.assertEqual(
+                self._ttl(JCLOUD_RECOVERY_ATTEMPT_TTL_SECONDS="180"),
+                datetime.timedelta(hours=24),
+            )
+
+    def test_invalid_and_out_of_range_values_fall_back(self):
+        for seconds in ("abc", "30", "90000"):
+            with self.subTest(seconds=seconds), \
+                    self.assertLogs("my_cloud_online", level="WARNING"):
+                self.assertEqual(
+                    self._ttl(JCLOUD_ENV="staging",
+                              JCLOUD_RECOVERY_ATTEMPT_TTL_SECONDS=seconds),
+                    datetime.timedelta(hours=24),
+                )
 
 
 if __name__ == "__main__":

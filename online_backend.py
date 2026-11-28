@@ -7803,6 +7803,16 @@ RECOVERY_INITIAL_WORK_TTL = datetime.timedelta(minutes=5)
 RECOVERY_TICKET_TTL = datetime.timedelta(minutes=15)
 RECOVERY_WORK_TTL = datetime.timedelta(minutes=30)
 RECOVERY_LOCK_TIMEOUT_MS = 5000
+RECOVERY_ATTEMPT_TTL = datetime.timedelta(hours=24)
+
+# Package D decision D4. The attempt lifetime can be shortened for the expiry
+# check, but only on a deployment that explicitly declares itself staging: the
+# override is ignored everywhere else, so an environment variable cannot give
+# production a different lifetime than the approved roughly-one-day policy.
+RECOVERY_ATTEMPT_TTL_ENV = "JCLOUD_RECOVERY_ATTEMPT_TTL_SECONDS"
+RECOVERY_ENVIRONMENT_ENV = "JCLOUD_ENV"
+RECOVERY_STAGING_ENVIRONMENT = "staging"
+RECOVERY_ATTEMPT_TTL_MIN_SECONDS = 60
 
 # Evidence is a bounded set of non-secret references per step. Unknown keys
 # are rejected so a client cannot smuggle a token or secret into the record.
@@ -7821,6 +7831,48 @@ RECOVERY_EVIDENCE_KEYS = {
 
 def _recovery_now():
     return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _recovery_attempt_ttl() -> datetime.timedelta:
+    """Attempt lifetime, honouring a staging-only shortening override.
+
+    `JCLOUD_RECOVERY_ATTEMPT_TTL_SECONDS` is read per call so one staging
+    process can run the expiry check without a code change. It is ignored
+    unless `JCLOUD_ENV=staging`, and a value outside 60 s .. 24 h falls back
+    to the policy default with a warning, so a typo cannot silently change
+    how long a recovery attempt lives.
+    """
+    raw = (os.getenv(RECOVERY_ATTEMPT_TTL_ENV) or "").strip()
+    if not raw:
+        return RECOVERY_ATTEMPT_TTL
+
+    environment = (os.getenv(RECOVERY_ENVIRONMENT_ENV) or "").strip().lower()
+    if environment != RECOVERY_STAGING_ENVIRONMENT:
+        logger.warning(
+            "%s is set but %s is not %r; keeping the 24-hour attempt lifetime.",
+            RECOVERY_ATTEMPT_TTL_ENV,
+            RECOVERY_ENVIRONMENT_ENV,
+            RECOVERY_STAGING_ENVIRONMENT,
+        )
+        return RECOVERY_ATTEMPT_TTL
+
+    try:
+        seconds = int(raw)
+    except (TypeError, ValueError):
+        seconds = 0
+
+    if not (RECOVERY_ATTEMPT_TTL_MIN_SECONDS <= seconds
+            <= int(RECOVERY_ATTEMPT_TTL.total_seconds())):
+        logger.warning(
+            "Ignoring %s=%r: it must be an integer of %s..%s seconds.",
+            RECOVERY_ATTEMPT_TTL_ENV,
+            raw,
+            RECOVERY_ATTEMPT_TTL_MIN_SECONDS,
+            int(RECOVERY_ATTEMPT_TTL.total_seconds()),
+        )
+        return RECOVERY_ATTEMPT_TTL
+
+    return datetime.timedelta(seconds=seconds)
 
 
 def _recovery_digest(label: str, value: str) -> str:
@@ -8039,6 +8091,7 @@ def create_recovery_attempt(
         raise HTTPException(status_code=422, detail="Invalid recovery secret.")
 
     secret_hash = _recovery_digest("secret", request.phone_secret)
+    attempt_ttl = _recovery_attempt_ttl()
     attempt_id = str(uuid.uuid4())
     initial_work = secrets.token_urlsafe(32)
     initial_hash = _recovery_digest("work", initial_work)
@@ -8091,7 +8144,7 @@ def create_recovery_attempt(
                         phone_secret_hash, pairing_session_id, expires_at,
                         initial_work_token_hash, initial_work_expires_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, now() + interval '24 hours', %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, now() + %s, %s, %s)
                     """,
                     (
                         attempt_id,
@@ -8100,6 +8153,7 @@ def create_recovery_attempt(
                         request.phone_device_id,
                         secret_hash,
                         request.pairing_session_id,
+                        attempt_ttl,
                         initial_hash,
                         _recovery_now() + RECOVERY_INITIAL_WORK_TTL,
                     ),
@@ -8122,7 +8176,7 @@ def create_recovery_attempt(
     return {
         "attempt_id": attempt_id,
         "state": "pending",
-        "expires_at": _recovery_now() + datetime.timedelta(hours=24),
+        "expires_at": _recovery_now() + attempt_ttl,
         "initial_work_token": initial_work,
         "created": True,
     }
