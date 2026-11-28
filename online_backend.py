@@ -7955,8 +7955,19 @@ def _recovery_require_work(cursor, attempt, raw_work: Optional[str]) -> str:
 
 
 def _recovery_apply_lock_timeout(cursor) -> None:
-    """Bounded wait; contention leaves the result unconfirmed, never retried."""
-    cursor.execute("SET LOCAL lock_timeout = %s", (f"{RECOVERY_LOCK_TIMEOUT_MS}ms",))
+    """Bounded wait; contention leaves the result unconfirmed, never retried.
+
+    `SET` does not accept bind parameters (a `%s` placeholder there is a
+    syntax error at or near "$1", which made every recovery handler return
+    503 on a real database). `set_config(..., is_local => true)` is the
+    parameterisable equivalent of SET LOCAL and is transaction-scoped.
+    Measured 2026-11-28 on the staging project: before this, creating a
+    recovery attempt failed with psycopg.errors.SyntaxError.
+    """
+    cursor.execute(
+        "SELECT set_config('lock_timeout', %s, true)",
+        (f"{RECOVERY_LOCK_TIMEOUT_MS}ms",),
+    )
 
 
 def _recovery_raise_contention(exc) -> None:

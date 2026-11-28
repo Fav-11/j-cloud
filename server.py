@@ -7418,9 +7418,11 @@ def pair_device(
     else:
         active_online_token = pair_req.user_token
 
-    _online_user_token = active_online_token
-
-    save_online_user_token(active_online_token)
+    # Deliberately NOT published yet. Every step below takes the token as
+    # an explicit argument, so the laptop's saved identity does not need it
+    # until the pairing is actually committed (see the commit point after
+    # the pairing record is written). Saving it here meant a REFUSED
+    # pairing still left the refused account's token on disk.
 
     local_device_id = get_or_create_device_id()
     if not local_device_id:
@@ -7614,6 +7616,25 @@ def pair_device(
                 ),
             )
         recovery.complete(pairing_recovery.STEP_PAIRING_RECORD, step_key)
+
+    # -----------------------------------------------------
+    # Commit the online access token.
+    #
+    # This is the first point where the laptop is definitely paired to
+    # THIS account: registration has succeeded and the pairing record has
+    # been written (and, under recovery, verified). Committing here means
+    # a refused or abandoned pairing changes no credential at all.
+    #
+    # Before 2026-11-28 this ran before registration. A measured run left
+    # account B's access token on disk after B's pairing was refused with
+    # 409 device_registered_to_other_account, while the pairing record
+    # still named account A: the laptop was paired to A but authenticated
+    # to the online backend as B, and the mismatch survived a restart.
+    # -----------------------------------------------------
+
+    _online_user_token = active_online_token
+
+    save_online_user_token(active_online_token)
 
     # -----------------------------------------------------
     # 5. Create/find local DeviceModel

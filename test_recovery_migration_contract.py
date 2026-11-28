@@ -134,6 +134,16 @@ class RecoveryRouteContractTests(unittest.TestCase):
             self.assertIn("_lock_user_key_share(cursor, user_id)", source, handler)
             self.assertIn("conn.rollback()", source, handler)
 
+    def test_lock_timeout_is_set_without_a_bind_parameter(self):
+        # Measured on the staging project 2026-11-28: `SET LOCAL
+        # lock_timeout = %s` is a syntax error at or near "$1", so every
+        # recovery handler returned 503. `set_config` is the parameterisable
+        # equivalent of SET LOCAL.
+        source = self.text.split("def _recovery_apply_lock_timeout(", 1)[1]
+        source = source.split("\ndef ", 1)[0]
+        self.assertIn("set_config('lock_timeout'", source)
+        self.assertNotIn("SET LOCAL lock_timeout = %s", source)
+
     def test_contention_and_database_errors_never_report_success(self):
         self.assertIn("def _recovery_raise_contention(", self.text)
         self.assertIn("recovery_unknown", self.text)
