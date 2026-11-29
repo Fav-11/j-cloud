@@ -18,6 +18,7 @@ import sys
 import threading
 import uuid
 import winreg
+from contextlib import contextmanager
 from functools import wraps
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, List, Optional
@@ -1135,7 +1136,53 @@ _pair_session: Optional[dict] = None
 
 _pair_session_lock = threading.Lock()
 
+# Package C (Decision 32 / E-1 Option B): one state-changing pairing
+# transaction at a time on this laptop. Non-blocking by design: a competing
+# request is refused with the busy outcome rather than queued or retried.
+# The lock serializes across sessions and routes; the per-session claim in
+# check_pairing_session_attempt stays underneath it and still decides whether
+# one particular session may proceed.
+_pairing_transaction_lock = threading.Lock()
+
 _pair_popup_open = False
+
+
+def _busy_pairing_error() -> CodedHTTPException:
+    """The explicit busy outcome, reusing the sentence the phone already knows.
+
+    The phone classifies this by code, never by text; keeping the wording
+    verbatim means no new compatibility surface.
+    """
+
+    return CodedHTTPException(
+        status_code=409,
+        code="pairing_in_progress",
+        detail="This pairing request is already being completed. Please wait.",
+    )
+
+
+@contextmanager
+def _pairing_transaction():
+    """Hold the laptop-wide pairing lock, or refuse immediately as busy."""
+
+    if not _pairing_transaction_lock.acquire(blocking=False):
+        raise _busy_pairing_error()
+
+    try:
+        yield
+    finally:
+        _pairing_transaction_lock.release()
+
+
+def _serialized_pairing(endpoint):
+    """Run one pairing endpoint inside the laptop-wide transaction lock."""
+
+    @wraps(endpoint)
+    def wrapped(*args, **kwargs):
+        with _pairing_transaction():
+            return endpoint(*args, **kwargs)
+
+    return wrapped
 
 
 def _load_or_create_lan_certificate() -> str:
@@ -7302,11 +7349,26 @@ def pair_start(request: Request):
         "in_progress": False,
     }
 
-    with _pair_session_lock:
-        if _pair_session is not None:
-            logger.info("Check-code pairing: an older request was replaced.")
+    with _pairing_transaction():
+        with _pair_session_lock:
+            live = _pair_session
 
-        _pair_session = session
+            if live is not None and _utcnow() >= live["expires"]:
+                _pair_session = None
+                live = None
+
+            # Scope B: a live session is itself permission to hold the
+            # pairing, so another phone cannot start its own session while
+            # it exists. The same phone may still restart its own session,
+            # so a retry from the screen that owns it never has to wait for
+            # the TTL to run out.
+            if live is not None and live["source"] != source:
+                raise _busy_pairing_error()
+
+            if live is not None:
+                logger.info("Check-code pairing: an older request was replaced.")
+
+            _pair_session = session
 
     logger.info("Check-code pairing started from %s.", source)
 
@@ -7333,20 +7395,25 @@ def pair_reveal(reveal_req: PairRevealRequest, request: Request):
     if len(phone_nonce) != 32:
         raise HTTPException(status_code=400, detail="Invalid pairing request")
 
-    with _pair_session_lock:
+    # Package C: setting the check code is state-changing, so reveal is a
+    # competing pairing caller like the others.
+    with _pairing_transaction():
+        with _pair_session_lock:
 
-        session = _get_live_pair_session(reveal_req.session_id, source)
+            session = _get_live_pair_session(reveal_req.session_id, source)
 
-        # Only once: a second phone value chosen after seeing ours
-        # would let a fake phone or laptop pick the code.
-        if session["code"] is not None:
-            raise _pair_session_ended_error()
+            # Only once: a second phone value chosen after seeing ours
+            # would let a fake phone or laptop pick the code.
+            if session["code"] is not None:
+                raise _pair_session_ended_error()
 
-        code = _pair_check_code(_lan_cert_sha256, session["nonce"], phone_nonce)
+            code = _pair_check_code(
+                _lan_cert_sha256, session["nonce"], phone_nonce
+            )
 
-        session["code"] = code
+            session["code"] = code
 
-        laptop_nonce = session["nonce"]
+            laptop_nonce = session["nonce"]
 
     _show_check_code_popup(code, source)
 
@@ -7354,6 +7421,7 @@ def pair_reveal(reveal_req: PairRevealRequest, request: Request):
 
 
 @app.post("/api/v1/system/pair")
+@_serialized_pairing
 @_pairing_session_transaction
 def pair_device(
     pair_req: PairRequest,
@@ -7835,6 +7903,17 @@ def pair_resume(
     resume_req: PairResumeRequest,
     request: Request,
     db: Session = Depends(get_db),
+):
+    """Package C: Resume is a competing pairing caller like the others."""
+
+    with _pairing_transaction():
+        return _pair_resume_locked(resume_req, request, db)
+
+
+def _pair_resume_locked(
+    resume_req: PairResumeRequest,
+    request: Request,
+    db: Session,
 ):
     """Finish an interrupted pairing over the LAN with a phone-issued ticket.
 
