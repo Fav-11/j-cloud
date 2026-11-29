@@ -142,6 +142,11 @@ def install_push_b1(app, get_current_user, get_db):
         uid = user.get("user_id")
         if type(uid) is not int or uid < 1:
             reject()
+        # Account deletion locks the user before cascading through child rows.
+        # Acquire the same parent lock before retaining the phone-session lock.
+        cur.execute("SELECT 1 FROM public.users WHERE id=%s FOR KEY SHARE", (uid,))
+        if cur.fetchone() is None:
+            reject(401, "User account no longer exists.")
         rt = req.refresh_token.get_secret_value().strip()
         guard = req.guard.get_secret_value()
         if not opaque(req.registration_id) or not opaque(guard) or not (32 <= len(rt) <= 512):

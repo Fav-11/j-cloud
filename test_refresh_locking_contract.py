@@ -11,6 +11,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from pydantic import SecretStr
+
+import jcloud_push_b1
 from test_device_account_lifecycle import backend
 
 
@@ -138,6 +141,35 @@ class _Connection:
         self.rollbacks += 1
 
 
+class _DeletedAccountCursor(_Cursor):
+    """The account row is gone, so the parent lock shares nothing."""
+
+    def execute(self, query, params=None):
+        sql = " ".join(query.split())
+        if "FROM public.users" in sql:
+            self.log.append(sql)
+            self._one = None
+            self._all = []
+            return
+        super().execute(query, params)
+
+
+class _DeletedAccountConnection(_Connection):
+    def cursor(self):
+        return _DeletedAccountCursor(self.log)
+
+
+class _PushApp:
+    def __init__(self):
+        self.routes = {}
+
+    def post(self, path):
+        def register(handler):
+            self.routes[path] = handler
+            return handler
+        return register
+
+
 class LockingContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -195,6 +227,32 @@ class LockingContractTests(unittest.TestCase):
         body = function_sources(source)["phone"]
         self.assertLess(body.index("FROM public.users"), body.index("FROM public.phone_sessions"))
         self.assertIn("FOR KEY SHARE", body)
+
+    def test_push_rejects_a_deleted_account_before_child_rows(self):
+        """A gone account is refused at the user lock, before any child lock.
+
+        The parent lock is only useful if the transaction stops there: a request
+        for a deleted account must not take the phone-session row lock or the
+        account-wide advisory lock, because those are exactly the waits a
+        deletion cascade is holding.
+        """
+        app = _PushApp()
+        connection = _DeletedAccountConnection()
+        jcloud_push_b1.install_push_b1(app, lambda: None, lambda: connection)
+        handler = app.routes["/api/v1/notifications/b1/status"]
+        proof = jcloud_push_b1.PhoneProof(
+            refresh_token=SecretStr("t" * 42),
+            registration_id="r" * 43,
+            guard=SecretStr("g" * 43),
+        )
+        with self.assertRaises(backend.HTTPException) as raised:
+            handler(proof, {"user_id": 7})
+        self.assertEqual(raised.exception.status_code, 401)
+        log = connection.log
+        self.assertIn("SELECT 1 FROM public.users", log[2])
+        self.assertFalse(any("phone_sessions" in sql for sql in log))
+        self.assertFalse(any("pg_advisory_xact_lock" in sql for sql in log))
+        self.assertFalse(any("INSERT INTO public.jcloud_push" in sql for sql in log))
 
     def test_device_session_revoke_and_insert_have_one_commit(self):
         connection = _Connection()
