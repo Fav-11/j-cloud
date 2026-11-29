@@ -1483,7 +1483,7 @@ class PairingRecovery:
         except pairing_recovery.RecoveryUnsupported:
             return None
         except pairing_recovery.RecoveryError as exc:
-            raise _recovery_stopped(exc)
+            raise _recovery_stopped(exc, "attempt start")
         work = created.get("initial_work_token")
         if not work:
             # An idempotent retry must not be given a second initial token.
@@ -1505,7 +1505,7 @@ class PairingRecovery:
         try:
             self.client.intent(self.attempt_id, step, key, evidence or {}, self.work)
         except pairing_recovery.RecoveryError as exc:
-            raise _recovery_stopped(exc)
+            raise _recovery_stopped(exc, step)
         return key
 
     def complete(self, step: str, key: str, evidence=None):
@@ -1514,13 +1514,13 @@ class PairingRecovery:
                 self.attempt_id, step, key, evidence or {}, self.work
             )
         except pairing_recovery.RecoveryError as exc:
-            raise _recovery_stopped(exc)
+            raise _recovery_stopped(exc, step)
 
     def perform(self, step: str, key: str) -> dict:
         try:
             return self.client.perform(self.attempt_id, step, key, self.work)
         except pairing_recovery.RecoveryError as exc:
-            raise _recovery_stopped(exc)
+            raise _recovery_stopped(exc, step)
 
     def verify(self, step: str, token_sha256: str | None = None) -> dict:
         try:
@@ -1528,7 +1528,7 @@ class PairingRecovery:
                 self.attempt_id, step, self.work, token_sha256
             )
         except pairing_recovery.RecoveryError as exc:
-            raise _recovery_stopped(exc)
+            raise _recovery_stopped(exc, step)
 
     def finish(self):
         key = self.intent(pairing_recovery.STEP_COMPLETED)
@@ -1549,11 +1549,31 @@ _RECOVERY_CODES = {
 }
 
 
-def _recovery_stopped(exc) -> CodedHTTPException:
-    """Map a recovery failure to a calm, non-success response."""
+def _recovery_stopped(exc, step: str | None = None) -> CodedHTTPException:
+    """Map a recovery failure to a calm, non-success response.
+
+    The laptop's log is the only durable record of why an account-side
+    recovery call failed: the machine code survives, but the account's status
+    line, the step it stopped at, and whether the outcome was ever
+    established do not all reach the log otherwise. Telling an abandoned
+    call the account is still executing from a definite refusal is what
+    decides whether Resume pairing can simply continue, so those are written
+    here. The account's message and the work authorization are not.
+    """
     code = exc.code if exc.code in _RECOVERY_CODES else "recovery_unknown"
     if isinstance(exc, pairing_recovery.RecoveryUnsupported):
         code = "recovery_unsupported"
+    cause = getattr(exc, "cause", "") or ""
+    logger.warning(
+        "Account recovery stopped at %s: account returned status %s "
+        "(code %s, outcome %s) after %.1fs%s; the pairing was not confirmed.",
+        step or "attempt start",
+        exc.status_code,
+        code,
+        "unknown" if exc.unknown else "refused",
+        getattr(exc, "elapsed", 0.0) or 0.0,
+        f", transport {cause}" if cause else "",
+    )
     return CodedHTTPException(
         status_code=503 if exc.unknown else 409,
         code=code,
@@ -7847,7 +7867,7 @@ def pair_resume(
             resume_req.attempt_id, persisted_device_id, resume_req.ticket
         )
     except pairing_recovery.RecoveryError as exc:
-        raise _recovery_stopped(exc)
+        raise _recovery_stopped(exc, "resume claim")
 
     account_work = claim.get("work_token")
     if not account_work:

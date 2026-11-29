@@ -7,6 +7,9 @@ Run with:
     venv\\Scripts\\python.exe -m unittest test_pairing_recovery_client -v
 """
 
+import importlib
+import os
+import re
 import unittest
 from unittest import mock
 
@@ -115,6 +118,100 @@ class AccountRecoveryClientTests(unittest.TestCase):
             with self.assertRaises(recovery.RecoveryError) as raised:
                 self.client.perform("attempt-1", recovery.STEP_REFRESH_SESSION, "k")
         self.assertEqual(raised.exception.code, "recovery_superseded")
+        self.assertFalse(raised.exception.unknown)
+
+    def test_default_timeout_outlasts_a_slow_but_successful_step(self):
+        """A committed step must never be abandoned by an impatient client.
+
+        The account handler waits on a bounded per-step lock against a remote
+        database before it may return 503, so a call can take several times
+        longer than that wait without being a failure. A client that gives up
+        first splits intent from completion: the server keeps going, the laptop
+        has already moved on, and the pairing stalls mid-recovery with no
+        automatic retry.
+        """
+        client_source = os.path.realpath(recovery.__file__)
+        with open(client_source, encoding="utf-8") as handle:
+            client_text = handle.read()
+        default_literal = re.search(
+            r"ACCOUNT_RECOVERY_TIMEOUT_SECONDS\",\s*\"(\d+)\"",
+            client_text,
+        )
+        self.assertIsNotNone(
+            default_literal, "the client timeout constant disappeared"
+        )
+        self.assertEqual(self.client.timeout, int(default_literal.group(1)))
+
+        backend_source = os.path.join(
+            os.path.dirname(client_source), "online_backend.py"
+        )
+        with open(backend_source, encoding="utf-8") as handle:
+            backend_text = handle.read()
+        lock_ms = int(
+            re.search(r"RECOVERY_LOCK_TIMEOUT_MS\s*=\s*(\d+)", backend_text).group(1)
+        )
+        self.assertGreater(
+            self.client.timeout * 1000,
+            lock_ms * 3,
+            "the client timeout is too close to the server lock wait",
+        )
+
+    def test_timeout_is_overridable_from_the_environment(self):
+        with mock.patch.dict(
+            os.environ, {"ACCOUNT_RECOVERY_TIMEOUT_SECONDS": "7"}
+        ):
+            reloaded = importlib.reload(recovery)
+            try:
+                self.assertEqual(reloaded.RECOVERY_CALL_TIMEOUT_SECONDS, 7)
+                self.assertEqual(
+                    reloaded.AccountRecoveryClient("https://account.example/", "t").timeout,
+                    7,
+                )
+            finally:
+                importlib.reload(recovery)
+
+    def test_transport_failure_carries_cause_and_elapsed(self):
+        """A time the call actually spent is what makes it attributable.
+
+        The laptop's log is the only durable record of an abandoned call, so
+        the failure must carry the transport class and the seconds spent: a
+        timeout the account is still executing and a bare refusal look
+        identical otherwise.
+        """
+        with mock.patch.object(
+            recovery.requests,
+            "request",
+            side_effect=recovery.requests.ConnectionError("offline"),
+        ) as call:
+            with self.assertRaises(recovery.RecoveryError) as raised:
+                self.client.intent(
+                    "attempt-1", recovery.STEP_DEVICE, "key-1", {}, "work-value"
+                )
+        self.assertEqual(raised.exception.cause, "ConnectionError")
+        self.assertGreater(raised.exception.elapsed, 0.0)
+        self.assertTrue(raised.exception.unknown)
+        self.assertEqual(call.call_count, 1)
+
+    def test_answered_refusal_has_no_transport_cause(self):
+        """The account answered, so nothing about transport may be claimed.
+
+        A refusal's elapsed is still measured, because how long the account
+        took belongs in the log next to its status.
+        """
+        with mock.patch.object(
+            recovery.requests,
+            "request",
+            return_value=_response(
+                409, {"detail": {"code": "recovery_superseded"}}
+            ),
+        ):
+            with self.assertRaises(recovery.RecoveryError) as raised:
+                self.client.perform(
+                    "attempt-1", recovery.STEP_REFRESH_SESSION, "key-1"
+                )
+        self.assertEqual(raised.exception.cause, "")
+        self.assertIsInstance(raised.exception.elapsed, float)
+        self.assertGreaterEqual(raised.exception.elapsed, 0.0)
         self.assertFalse(raised.exception.unknown)
 
     def test_client_never_repeats_a_state_changing_call(self):

@@ -14,9 +14,20 @@ Security rules enforced here:
 No automatic retry is performed anywhere in this module.
 """
 
+import os
+import time
 import uuid
 
 import requests
+
+# A recovery step may legitimately take longer than a plain HTTP call: the
+# handler waits on a bounded per-step lock and the database is a remote pool.
+# Abandoning a request the server is still executing splits intent from
+# completion and forces the user into "Resume pairing" for a pairing that was
+# working, so wait well past the server-side lock timeout (5s) plus round trips.
+RECOVERY_CALL_TIMEOUT_SECONDS = int(
+    os.getenv("ACCOUNT_RECOVERY_TIMEOUT_SECONDS", "45") or "45"
+)
 
 STEPS = (
     "online_device_registered",
@@ -42,13 +53,29 @@ STEP_COMPLETED = STEPS[8]
 
 
 class RecoveryError(Exception):
-    """A recovery call failed or its outcome cannot be established."""
+    """A recovery call failed or its outcome cannot be established.
 
-    def __init__(self, status_code: int, code: str, detail: str = ""):
+    `cause` and `elapsed` are for attribution only: the laptop's log is the
+    only record of why an account-side call failed, and a timeout that the
+    server is still executing looks identical to a refusal without them.
+    """
+
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        detail: str = "",
+        cause: str = "",
+        elapsed: float = 0.0,
+    ):
         super().__init__(code)
         self.status_code = status_code
         self.code = code
         self.detail = detail
+        # The transport failure class, empty when the account answered.
+        self.cause = cause
+        # Seconds the call took; 0.0 when it was never measured.
+        self.elapsed = elapsed
 
     @property
     def unknown(self) -> bool:
@@ -99,7 +126,12 @@ def parse_pairing_recovery(payload) -> dict | None:
 class AccountRecoveryClient:
     """Account recovery API client bound to one account access token."""
 
-    def __init__(self, base_url: str, access_token: str, timeout: int = 10):
+    def __init__(
+        self,
+        base_url: str,
+        access_token: str,
+        timeout: int = RECOVERY_CALL_TIMEOUT_SECONDS,
+    ):
         self.base_url = base_url.rstrip("/")
         self._access_token = access_token
         self.timeout = timeout
@@ -108,6 +140,7 @@ class AccountRecoveryClient:
         headers = {"Authorization": f"Bearer {self._access_token}"}
         if work:
             headers["X-Recovery-Work"] = work
+        started = time.monotonic()
         try:
             response = requests.request(
                 method,
@@ -116,8 +149,17 @@ class AccountRecoveryClient:
                 json=body,
                 timeout=self.timeout,
             )
-        except requests.RequestException:
-            raise RecoveryError(0, "recovery_unreachable")
+        except requests.RequestException as exc:
+            # The account may still be executing this call, so the failure
+            # carries the transport cause and the time already spent: the
+            # laptop can log how far it got instead of a bare 503.
+            raise RecoveryError(
+                0,
+                "recovery_unreachable",
+                cause=type(exc).__name__,
+                elapsed=time.monotonic() - started,
+            ) from exc
+        elapsed = time.monotonic() - started
         try:
             data = response.json()
         except ValueError:
@@ -134,7 +176,12 @@ class AccountRecoveryClient:
         else:
             code = "recovery_failed"
             message = ""
-        raise RecoveryError(response.status_code, code, message)
+        raise RecoveryError(
+            response.status_code,
+            code,
+            message,
+            elapsed=elapsed,
+        )
 
     def create_attempt(
         self,
