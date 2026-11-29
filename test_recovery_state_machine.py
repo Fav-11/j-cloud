@@ -188,7 +188,10 @@ class _FakeCursor:
         if "FROM jcloud_recovery.attempts" in sql and "state = 'pending'" in sql and "SELECT id" in sql:
             for attempt in fake.attempts.values():
                 if attempt["laptop_device_id"] == params[0] and attempt["state"] == "pending":
-                    self._one = {"id": attempt["id"]}
+                    self._one = {
+                        "id": attempt["id"],
+                        "expires_at": attempt["expires_at"],
+                    }
             return
         if "FROM jcloud_recovery.attempts" in sql and "WHERE id = %s AND user_id = %s" in sql:
             attempt = fake.attempts.get(str(params[0]))
@@ -434,6 +437,40 @@ class RecoveryStateMachineTests(unittest.TestCase):
         )
         self.assertNotEqual(second["attempt_id"], first["attempt_id"])
         self.assertNotIn(first["attempt_id"], self.fake.attempts)
+
+    def test_expired_pending_attempt_does_not_block_a_new_pairing(self):
+        """An expired attempt grants nothing, not a permanent 409.
+
+        The phone's existence check already reports an expired attempt as
+        "none", so the laptop must not be refused forever by the row.
+        """
+        first, _ = self._created()
+        self.fake.attempts[first["attempt_id"]]["expires_at"] = (
+            _now() - datetime.timedelta(minutes=1)
+        )
+        second, attempt = self._created(pairing="pair-2")
+        self.assertEqual(second["state"], "pending")
+        self.assertTrue(second["initial_work_token"])
+        self.assertNotEqual(second["attempt_id"], first["attempt_id"])
+        self.assertNotIn(first["attempt_id"], self.fake.attempts)
+        self.assertEqual(attempt["state"], "pending")
+
+    def test_expired_same_pair_attempt_creates_a_fresh_attempt(self):
+        """A replay of an expired attempt is not answered as resumable."
+
+        The idempotent reply carries no work token, which the laptop turns
+        into "already recorded, tap Resume"; Resume would then refuse the
+        expired attempt, so the replay must start a new attempt instead.
+        """
+        first, _ = self._created()
+        self.fake.attempts[first["attempt_id"]]["expires_at"] = (
+            _now() - datetime.timedelta(minutes=1)
+        )
+        replay, attempt = self._created()
+        self.assertTrue(replay["initial_work_token"])
+        self.assertNotEqual(replay["attempt_id"], first["attempt_id"])
+        self.assertEqual(len(self.fake.attempts), 1)
+        self.assertEqual(attempt["state"], "pending")
 
     def test_resume_requires_exact_secret_and_is_single_use(self):
         created, _ = self._created()

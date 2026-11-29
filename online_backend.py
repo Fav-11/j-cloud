@@ -7821,7 +7821,7 @@ RECOVERY_EVIDENCE_KEYS = {
     "local_user_resolved": frozenset({"local_user_id"}),
     "old_local_device_sessions_revoked": frozenset({"local_session_ids"}),
     "local_pairing_record_saved": frozenset({"pairing_record_sha256"}),
-    "online_refresh_session_created": frozenset(),
+    "online_refresh_session_created": frozenset({"new_token_id"}),
     "online_refresh_token_stored": frozenset({"token_sha256"}),
     "local_device_ownership_transferred": frozenset({"local_device_id"}),
     "local_phone_session_issued": frozenset({"local_session_id"}),
@@ -7831,6 +7831,19 @@ RECOVERY_EVIDENCE_KEYS = {
 
 def _recovery_now():
     return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _recovery_utc(value):
+    """Normalise a stored timestamp for comparison against the recovery clock.
+
+    `refresh_tokens.expires_at` is a naive `TIMESTAMP` that is always written
+    in UTC (see `create_refresh_token`), while `_recovery_now()` is
+    timezone-aware. Comparing the two directly raises TypeError, so a naive
+    value is read as UTC here; an aware value is returned unchanged.
+    """
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=datetime.timezone.utc)
+    return value
 
 
 def _recovery_attempt_ttl() -> datetime.timedelta:
@@ -7920,6 +7933,22 @@ def _recovery_sanitize_evidence(step: str, evidence) -> dict:
         else:
             cleaned[key] = int(value)
     return cleaned
+
+
+def _recovery_step_evidence(cursor, attempt_id, step: str) -> dict:
+    """Read another step of the same attempt for its recorded references."""
+    cursor.execute(
+        """
+        SELECT evidence FROM jcloud_recovery.attempt_steps
+        WHERE attempt_id = %s AND step = %s
+        """,
+        (attempt_id, step),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        return {}
+    evidence = row["evidence"]
+    return evidence if isinstance(evidence, dict) else {}
 
 
 def _recovery_evidence_digest(evidence: dict) -> str:
@@ -8113,23 +8142,36 @@ def create_recovery_attempt(
                 if existing is not None:
                     if not hmac.compare_digest(existing["phone_secret_hash"], secret_hash):
                         raise HTTPException(status_code=409, detail="recovery_secret_mismatch")
-                    return {
-                        "attempt_id": str(existing["id"]),
-                        "state": existing["state"],
-                        "expires_at": existing["expires_at"],
-                        "initial_work_token": None,
-                        "created": False,
-                    }
+                    if existing["expires_at"] > _recovery_now():
+                        return {
+                            "attempt_id": str(existing["id"]),
+                            "state": existing["state"],
+                            "expires_at": existing["expires_at"],
+                            "initial_work_token": None,
+                            "created": False,
+                        }
+                    # The account is the authority on an attempt's age, so an
+                    # expired row cannot be answered as a resumable retry:
+                    # Resume would refuse it and the phone's existence check
+                    # already reports it as absent. Finalize it on this read
+                    # and let a fresh attempt be recorded below.
+                    _recovery_end_and_erase(cursor, existing, "expired", "system")
 
                 cursor.execute(
                     """
-                    SELECT id FROM jcloud_recovery.attempts
+                    SELECT id, expires_at FROM jcloud_recovery.attempts
                     WHERE laptop_device_id = %s AND state = 'pending'
                     FOR UPDATE
                     """,
                     (request.device_id,),
                 )
                 pending = cursor.fetchone()
+                if pending is not None and pending["expires_at"] <= _recovery_now():
+                    # Same read-path rule as above, and the one-pending-per-
+                    # laptop index means this row must be ended before a new
+                    # attempt can be inserted.
+                    _recovery_end_and_erase(cursor, pending, "expired", "system")
+                    pending = None
                 if pending is not None:
                     if not request.replace_attempt_id or str(pending["id"]) != request.replace_attempt_id:
                         raise HTTPException(status_code=409, detail="recovery_attempt_pending")
@@ -8721,6 +8763,13 @@ def recovery_step_complete(
 
                 elif step in ("online_refresh_session_created", "online_refresh_token_stored"):
                     new_token_id = evidence.get("new_token_id")
+                    if not new_token_id and step == "online_refresh_token_stored":
+                        # Step 6 evidence may only carry the storage
+                        # commitment, so the exact row is the one this attempt
+                        # created at step 5 and recorded there.
+                        new_token_id = _recovery_step_evidence(
+                            cursor, attempt["id"], "online_refresh_session_created"
+                        ).get("new_token_id")
                     if not new_token_id:
                         raise HTTPException(status_code=409, detail="recovery_step_not_verified")
                     cursor.execute(
@@ -8732,7 +8781,9 @@ def recovery_step_complete(
                         (new_token_id, user_id, attempt["laptop_device_id"]),
                     )
                     token_row = cursor.fetchone()
-                    if token_row is None or token_row["revoked"] or token_row["expires_at"] <= _recovery_now():
+                    if token_row is None or token_row["revoked"] or _recovery_utc(
+                        token_row["expires_at"]
+                    ) <= _recovery_now():
                         raise HTTPException(status_code=409, detail="recovery_step_not_verified")
                     if step == "online_refresh_session_created":
                         old_ids = evidence.get("old_token_ids") or []
@@ -8780,22 +8831,27 @@ def recovery_step_complete(
                         """,
                         (json.dumps(evidence), attempt["id"], step),
                     )
-                cursor.execute(
-                    """
-                    INSERT INTO jcloud_recovery.step_keys (attempt_id, step, key, outcome)
-                    VALUES (%s, %s, %s, %s::jsonb)
-                    ON CONFLICT (attempt_id, step, key)
-                    DO UPDATE SET outcome = EXCLUDED.outcome
-                    """,
-                    (
-                        attempt["id"], step, key,
-                        json.dumps({
-                            "state": "completed",
-                            "generation": step_row["generation"],
-                            "evidence": evidence,
-                        }),
-                    ),
-                )
+                    # The terminal step ends the attempt first, and
+                    # _recovery_end_and_erase deletes the attempt row together with
+                    # every attempt_steps row, so a step_keys row written after it
+                    # would violate step_keys_attempt_id_step_fkey. Only non-terminal
+                    # steps (which still have their attempt row) record a key outcome.
+                    cursor.execute(
+                        """
+                        INSERT INTO jcloud_recovery.step_keys (attempt_id, step, key, outcome)
+                        VALUES (%s, %s, %s, %s::jsonb)
+                        ON CONFLICT (attempt_id, step, key)
+                        DO UPDATE SET outcome = EXCLUDED.outcome
+                        """,
+                        (
+                            attempt["id"], step, key,
+                            json.dumps({
+                                "state": "completed",
+                                "generation": step_row["generation"],
+                                "evidence": evidence,
+                            }),
+                        ),
+                    )
             conn.commit()
         except HTTPException:
             conn.rollback()
@@ -8865,6 +8921,12 @@ def recovery_step_verify(
                         return {"step": step, "state": "unknown", "reason": "device_state"}
                 elif step in ("online_refresh_session_created", "online_refresh_token_stored"):
                     new_token_id = evidence.get("new_token_id")
+                    if not new_token_id and step == "online_refresh_token_stored":
+                        # Same exact row as above: the laptop reports only its
+                        # commitment, so the id comes from step 5's evidence.
+                        new_token_id = _recovery_step_evidence(
+                            cursor, attempt["id"], "online_refresh_session_created"
+                        ).get("new_token_id")
                     if not new_token_id:
                         return {"step": step, "state": "not_completed"}
                     cursor.execute(
@@ -8878,7 +8940,7 @@ def recovery_step_verify(
                     token_row = cursor.fetchone()
                     if token_row is None or token_row["revoked"]:
                         return {"step": step, "state": "not_completed"}
-                    if token_row["expires_at"] <= _recovery_now():
+                    if _recovery_utc(token_row["expires_at"]) <= _recovery_now():
                         return {"step": step, "state": "not_completed", "reason": "expired"}
                     if step == "online_refresh_token_stored":
                         commitment = token_sha256 or evidence.get("token_sha256")
