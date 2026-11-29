@@ -104,6 +104,10 @@ $BuildPip = Join-Path $BuildVenv "Scripts\pip.exe"
 Write-Log "Installing pinned dependencies from requirements-desktop.txt + constraints-desktop.txt..."
 & $BuildPip install --upgrade pip
 & $BuildPip install -r $ReqDesktop -c $Constraints
+if ($LASTEXITCODE -ne 0) {
+    Write-Log "ERROR: Dependency installation failed with exit code $LASTEXITCODE"
+    exit 1
+}
 
 # ---- Install PyInstaller ---------------------------------------------
 Write-Log "Installing PyInstaller..."
@@ -126,6 +130,10 @@ Write-Log "Running PyInstaller against $SpecFile..."
     --distpath $DistDir `
     --workpath $BuildDir `
     $SpecFile
+if ($LASTEXITCODE -ne 0) {
+    Write-Log "ERROR: PyInstaller failed with exit code $LASTEXITCODE"
+    exit 1
+}
 
 $ExeDir = Join-Path $DistDir "JCloudServer"
 $ExePath = Join-Path $ExeDir "JCloudServer.exe"
@@ -195,7 +203,12 @@ coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=True, upx_exclude=[], 
         --distpath $DistDir --workpath $BuildDir `
         $SmokeSpec
 
-    $SmokeExe = Join-Path $DistDir "JCloudSmoke" "JCloudSmoke.exe"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Log "ERROR: Smoke harness build failed with exit code $LASTEXITCODE"
+        exit 1
+    }
+
+    $SmokeExe = Join-Path (Join-Path $DistDir "JCloudSmoke") "JCloudSmoke.exe"
     if (-not (Test-Path $SmokeExe)) {
         Write-Log "ERROR: Smoke test harness build failed"
         exit 1

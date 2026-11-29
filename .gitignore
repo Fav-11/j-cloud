@@ -20,3 +20,7 @@ export_sessions/
 *.jks
 key.properties
 lan_tls/
+
+# Package D disposable staging (never committed)
+staging/
+venv-backend/

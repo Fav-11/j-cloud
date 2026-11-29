@@ -112,10 +112,16 @@ When the application first needs to create a Windows Firewall rule (for LAN conn
 
 ### Current Implementation
 
-- Uses a **per-user Scheduled Task** (`AtLogon`, `RunLevel=HighestAvailable` but not `RunAs=Administrator`).
-- Task runs `jcloud_server_task.ps1 start` which launches `JCloudServer.exe`.
+- Uses a **per-user Scheduled Task** (`AtLogon`, `RunLevel=Limited`; no elevation).
+- The installed app's task runs `JCloudServer.exe` directly, with the install
+  directory as its working directory. No PowerShell or helper script is needed.
+- A source checkout's task runs `run_server_background.ps1`, which supplies the
+  venv Python used by `python server.py`.
+- A second launch exits immediately (named mutex), so the sign-in task cannot
+  race a manual launch into two servers.
+- Task Scheduler restarts a crashed installed server up to 3 times, one minute
+  apart. A tray Quit exits with code 0 and is not restarted.
 - User controls via tray menu: **Enable Auto-start** / **Disable Auto-start**.
-- No hidden PowerShell windows (`-WindowStyle Hidden` removed).
 
 ### Limitation
 
