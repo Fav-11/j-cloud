@@ -24,3 +24,11 @@ Rules
 Migrations
   0001  baseline, changes nothing (database stamped at this point on 9 Oct 2026)
   0002  locks the 10 tables away from Supabase's public Data API
+  0014  jcloud_recovery schema: attempts, attempt_steps, step_keys, resume_tickets
+        (RLS on each, no Data-API grants, no raw credentials)
+  0015  turns RLS on for relay_sessions/relay_tokens and removes every anon,
+        authenticated and PUBLIC grant, plus the account-wide defaults
+
+Applied to production on 2026-11-29: 0013 -> 0014 -> 0015, after the automatic
+backup `jcloud_2026-11-29_2109.dump`. Verified afterwards at 0015 with the four
+recovery tables RLS-on and zero anon/authenticated grants.

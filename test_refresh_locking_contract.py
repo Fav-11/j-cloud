@@ -5,7 +5,10 @@ foreign-key behavior, deadlock detection, or transaction isolation.
 """
 import ast
 import datetime
+import os
 import re
+import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -116,6 +119,17 @@ class _Cursor:
 
     def fetchall(self):
         return self._all
+
+
+class _Reply:
+    def __init__(self, status_code, body=None, headers=None):
+        self.status_code = status_code
+        self._body = body or {}
+        self.headers = headers or {}
+        self.text = str(self._body)
+
+    def json(self):
+        return self._body
 
 
 class _Connection:
@@ -368,6 +382,141 @@ class LockingContractTests(unittest.TestCase):
         self.assertEqual(connection.commits, 1)
         self.assertFalse(any("UPDATE refresh_tokens" in sql for sql in connection.log))
 
+
+
+class LaptopRefreshContractTests(unittest.TestCase):
+    """Package E: the laptop half of refresh rotation, against a fake backend.
+
+    E-4 Option B keeps fail-closed reuse detection and adds no replay cache, so
+    the contract is: one HTTP attempt per call, the rotated token replaces the
+    spent one, a transient failure keeps the unspent token for a later attempt,
+    and a lost success response ends in a reuse refusal that deletes the token
+    instead of retrying it.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if not os.environ.get("JCLOUD_TEST_DATA_DIR"):
+            cls._data_dir = tempfile.mkdtemp(prefix="jcloud_refresh_contract_")
+            os.environ["JCLOUD_TEST_DATA_DIR"] = cls._data_dir
+            os.environ["MY_CLOUD_USER_DATA_DIR"] = cls._data_dir
+            os.environ["USER_DATA_DIR"] = cls._data_dir
+            os.environ["DATABASE_URL"] = (
+                "sqlite:///" + (Path(cls._data_dir) / "refresh_contract.db").as_posix()
+            )
+        import server
+
+        cls.server = server
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.token_file = Path(self.tmp.name) / "online_refresh.token"
+        self.token_file.write_text("rt-1", encoding="utf-8")
+        self.patches = [
+            mock.patch.object(self.server, "REFRESH_TOKEN_FILE", str(self.token_file)),
+            mock.patch.object(self.server, "save_online_refresh_token", return_value=True),
+            mock.patch.object(self.server, "save_online_user_token"),
+        ]
+        for patch in self.patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.server._online_refresh_token = "rt-1"
+        self.server._online_user_token = "at-0"
+        self.server._last_refresh_failure = None
+
+    def tearDown(self):
+        self.server._online_refresh_token = None
+        self.server._online_user_token = None
+        self.server._last_refresh_failure = None
+
+    def _rotating_reply(self):
+        return _Reply(200, {"token": "at-1", "refresh_token": "rt-2"})
+
+    def test_concurrent_refresh_rotates_once_and_shares_the_new_token(self):
+        posted = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def fake_post(url, **kwargs):
+            calls.append(kwargs["json"]["refresh_token"])
+            posted.set()
+            self.assertTrue(release.wait(10), "the fake backend was never released")
+            return self._rotating_reply()
+
+        results = {}
+
+        def refresh(name):
+            results[name] = self.server.refresh_online_access_token()
+
+        with mock.patch.object(self.server.requests, "post", side_effect=fake_post):
+            first = threading.Thread(target=refresh, args=("first",))
+            first.start()
+            self.assertTrue(posted.wait(10), "the first refresh never reached the backend")
+            second = threading.Thread(target=refresh, args=("second",))
+            second.start()
+            release.set()
+            first.join(10)
+            second.join(10)
+
+        self.assertEqual(calls, ["rt-1"])
+        self.assertEqual(results, {"first": True, "second": True})
+        self.assertEqual(self.server._online_refresh_token, "rt-2")
+        self.assertEqual(self.server._online_user_token, "at-1")
+        self.server.save_online_refresh_token.assert_called_once_with("rt-2")
+
+    def test_transient_failure_keeps_the_unspent_token_for_a_later_attempt(self):
+        replies = [
+            self.server.requests.ConnectionError("connection reset"),
+            self._rotating_reply(),
+        ]
+        with mock.patch.object(self.server.requests, "post", side_effect=replies) as post:
+            self.assertFalse(self.server.refresh_online_access_token())
+            self.assertEqual(self.server._online_refresh_token, "rt-1")
+            self.assertEqual(self.server._last_refresh_failure, (0, 0))
+            self.assertTrue(self.token_file.exists())
+
+            self.assertTrue(self.server.refresh_online_access_token())
+
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(self.server._online_refresh_token, "rt-2")
+
+    def test_lost_success_response_ends_in_reuse_refusal_and_no_retry(self):
+        """The accepted E-4 outcome, stated as a test rather than a hope.
+
+        The backend rotates and revokes the presented row, then the 200 is lost.
+        The laptop still holds the now-spent token. Retrying it is refused as
+        reuse, the family is revoked and the laptop deletes the token. Nothing
+        replays the rotation outcome and no call issues a second request.
+        """
+        attempts = []
+
+        def fake_post(url, **kwargs):
+            attempts.append(kwargs["json"]["refresh_token"])
+            if len(attempts) == 1:
+                # Server-side rotation happened; the response never arrived.
+                raise self.server.requests.ConnectionError("response lost")
+            return _Reply(401, {"detail": "refresh token reuse detected"})
+
+        with mock.patch.object(self.server.requests, "post", side_effect=fake_post):
+            self.assertFalse(self.server.refresh_online_access_token())
+            self.assertEqual(self.server._online_refresh_token, "rt-1")
+            self.assertTrue(self.token_file.exists())
+
+            self.assertFalse(self.server.refresh_online_access_token())
+
+        self.assertEqual(attempts, ["rt-1", "rt-1"])
+        self.assertIsNone(self.server._online_refresh_token)
+        self.assertEqual(self.server._last_refresh_failure[0], 401)
+        self.assertFalse(self.token_file.exists())
+        self.server.save_online_refresh_token.assert_not_called()
+
+    def test_one_refresh_attempt_per_call(self):
+        body = function_sources(
+            Path("server.py").read_text(encoding="utf-8")
+        )["_refresh_online_access_token_locked"]
+        self.assertEqual(body.count("requests.post("), 1)
+        self.assertNotIn("while ", body)
 
 
 if __name__ == "__main__":

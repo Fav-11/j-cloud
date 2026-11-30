@@ -748,3 +748,47 @@ Checkpoint 5 re-ran the approved local verification after the last phone-side ed
 **Change inspection:** This stage's backend edits were limited to `server.py`, `online_backend.py`, and the previously approved minimal `jcloud_push_b1.py` user-first correction. New backend files are `jcloud_pairing_recovery.py`, `migrations/versions/0014_recovery_attempts.py`, `test_pairing_recovery_client.py`, `test_recovery_state_machine.py`, `test_recovery_migration_contract.py`, and `test_refresh_locking_contract.py`. This stage's phone edits were limited to `MainActivity.kt`, `api_service.dart`, `pairing_screen.dart`, and `root_shell.dart`, with new `network_prefix_service.dart`, `recovery_models.dart`, `pairing_recovery.dart`, and `test/pairing_recovery_test.dart`. Both planning documents were updated. Pre-existing modified/untracked work in both repositories was left in place; `api_service.dart.bak`, `android/gradle.properties`, and unrelated pre-existing edits were not created or altered by this stage. No migration, schema, configuration, dependency, or production change was executed.
 
 **Honest limits:** This checkpoint proves local logic, contracts, compilation, and regression behavior only. Real PostgreSQL migration upgrade/downgrade, RLS, lock contention, deadlock/lock-timeout behavior, and foreign-key locking remain unexecuted. Native Android interface enumeration, OEM prefix values, secure storage on a device, pinned TLS, real LAN discovery, ticket delivery, a physical phone/laptop, a live account, and real interrupted pairing also remain unexecuted. Those are deployment-blocking checks, not passes. Production deployment, production migration, commits, and pushes remain unauthorized.
+
+### 17.9 Recovery Step 6 (Package E) verified locally — 2026-11-29
+
+Package E is verification and documentation under the authorized E-4 Option B, not a
+feature build. It adds no table, column, endpoint, cache or credential retention:
+the fail-closed reuse rule and family revocation are unchanged.
+
+**Added to `test_refresh_locking_contract.py`** (new `LaptopRefreshContractTests`, four
+tests against a fake HTTP endpoint and a temp token file):
+
+- One HTTP attempt per call. `_refresh_online_access_token_locked` contains exactly one
+  `requests.post(` and no retry loop, so no call can consume two tokens.
+- Concurrent callers rotate once. With the first caller holding the refresh lock across
+  a blocked response, the second caller observes the rotated token and returns success
+  without a second request; the replacement is saved once.
+- A transient failure (connection error, no server-side rotation) keeps the still-valid
+  token and its file, reports failure, and a later attempt rotates normally. This is the
+  honest counterpart to E-4: only a lost *success* is unrecoverable.
+- A lost success response ends in reuse refusal, not replay: the first attempt keeps the
+  now-spent token after its response is lost; the next attempt presents the same token,
+  receives 401, deletes the token file and clears memory, with no second request inside
+  either call and no call to `save_online_refresh_token`.
+
+**Executed results:** `test_refresh_locking_contract.LaptopRefreshContractTests` —
+4 tests, `OK`, exit 0, repeated twice to check the threaded test for flakiness. The whole
+module — 19 tests, `OK`, exit 0. No source file changed for this package.
+
+**Limits:** these are mocked laptop-side contract tests. They do not execute
+PostgreSQL, do not prove a real lost response, and do not convert any Package D check
+into a pass. The accepted E-4 limitation is recorded in
+`PAIRING_COMPATIBILITY_ROLLOUT.md` §5 and §6 so it travels with the recovery wording.
+
+**Attempt lifetime (owner input, resolved by code inspection):** `RECOVERY_ATTEMPT_TTL`
+is `datetime.timedelta(hours=24)` with no production override;
+`JCLOUD_RECOVERY_ATTEMPT_TTL_SECONDS` is honoured only when `JCLOUD_ENV=staging` and only
+within 60 s…24 h. The approved roughly-one-day policy is therefore the default and is
+unchanged; no production shortening path exists.
+
+**E-3 parameters (unchanged):** neither the minimum recovery-capable client version nor
+the compatibility-window duration can be recorded as numbers yet. The minimum is the
+first released build that sends `client_version` in the `/api/v1/system/pair` recovery
+object — no released build does, so no value can be named; the window starts at that
+release and its duration remains an owner input at that point. Recording a number now
+would gate on a field no client sends.
