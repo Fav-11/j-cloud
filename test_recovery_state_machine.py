@@ -245,7 +245,18 @@ class _FakeCursor:
         if "FROM jcloud_recovery.resume_tickets" in sql and "ended_at IS NULL" in sql and "SELECT id" in sql:
             for ticket in fake.tickets.values():
                 if ticket["attempt_id"] == str(params[0]) and ticket["ended_at"] is None:
-                    self._one = {"id": ticket["id"]}
+                    self._one = {
+                        "id": ticket["id"],
+                        "claimed_at": ticket["claimed_at"],
+                        "expires_at": ticket["expires_at"],
+                        "work_expires_at": ticket["work_expires_at"],
+                    }
+            return
+        if sql.startswith("UPDATE jcloud_recovery.resume_tickets SET ended_at"):
+            ticket = fake.tickets.get(str(params[0]))
+            if ticket and ticket["ended_at"] is None:
+                ticket["ended_at"] = _now()
+                self.rowcount = 1
             return
         if sql.startswith("INSERT INTO jcloud_recovery.resume_tickets"):
             ticket_id, attempt_id, ticket_hash, expires_at = params
@@ -484,6 +495,55 @@ class RecoveryStateMachineTests(unittest.TestCase):
         with self.assertRaises(backend.HTTPException) as raised:
             backend.resume_recovery_attempt(created["attempt_id"], good, USER)
         self.assertEqual(raised.exception.detail, "recovery_already_running")
+
+    def test_resume_waits_for_a_claimed_ticket_that_is_still_working(self):
+        created, _ = self._created()
+        good = backend.RecoveryResumeRequest(phone_device_id="phone-1", phone_secret="s" * 43)
+        first = backend.resume_recovery_attempt(created["attempt_id"], good, USER)
+        backend.claim_recovery_ticket(
+            created["attempt_id"],
+            backend.RecoveryClaimRequest(device_id="laptop-1", ticket=first["ticket"]),
+            USER,
+        )
+        with self.assertRaises(backend.HTTPException) as raised:
+            backend.resume_recovery_attempt(created["attempt_id"], good, USER)
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(raised.exception.detail, "recovery_already_running")
+
+    def test_resume_retires_a_claimed_ticket_whose_work_window_ended(self):
+        """A failed Resume must not lock the attempt out of any later Resume.
+
+        The one-active-ticket index covers every row with ended_at NULL, so an
+        abandoned ticket has to be ended before the replacement is inserted;
+        otherwise the phone's retry becomes a unique violation, not a Resume.
+        """
+        created, _ = self._created()
+        good = backend.RecoveryResumeRequest(phone_device_id="phone-1", phone_secret="s" * 43)
+        first = backend.resume_recovery_attempt(created["attempt_id"], good, USER)
+        backend.claim_recovery_ticket(
+            created["attempt_id"],
+            backend.RecoveryClaimRequest(device_id="laptop-1", ticket=first["ticket"]),
+            USER,
+        )
+        stale = next(iter(self.fake.tickets.values()))
+        stale["work_expires_at"] = _now() - datetime.timedelta(seconds=1)
+        second = backend.resume_recovery_attempt(created["attempt_id"], good, USER)
+        self.assertTrue(second["ticket"])
+        self.assertNotEqual(second["ticket"], first["ticket"])
+        self.assertIsNotNone(stale["ended_at"])
+        open_tickets = [t for t in self.fake.tickets.values() if t["ended_at"] is None]
+        self.assertEqual(len(open_tickets), 1)
+        self.assertNotEqual(open_tickets[0]["id"], stale["id"])
+
+    def test_resume_retires_an_unclaimed_ticket_after_its_delivery_window(self):
+        created, _ = self._created()
+        good = backend.RecoveryResumeRequest(phone_device_id="phone-1", phone_secret="s" * 43)
+        first = backend.resume_recovery_attempt(created["attempt_id"], good, USER)
+        stale = next(iter(self.fake.tickets.values()))
+        stale["expires_at"] = _now() - datetime.timedelta(seconds=1)
+        second = backend.resume_recovery_attempt(created["attempt_id"], good, USER)
+        self.assertNotEqual(second["ticket"], first["ticket"])
+        self.assertIsNotNone(stale["ended_at"])
 
     def test_claim_binds_device_and_returns_work_once(self):
         created, _ = self._created()

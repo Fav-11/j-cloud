@@ -8279,18 +8279,46 @@ def resume_recovery_attempt(
                     _recovery_digest("secret", request.phone_secret),
                 ):
                     raise HTTPException(status_code=403, detail="recovery_secret_mismatch")
+                now = _recovery_now()
                 cursor.execute(
                     """
-                    SELECT id FROM jcloud_recovery.resume_tickets
+                    SELECT id, claimed_at, expires_at, work_expires_at
+                    FROM jcloud_recovery.resume_tickets
                     WHERE attempt_id = %s AND ended_at IS NULL
-                      AND expires_at > %s
                     FOR UPDATE
                     """,
-                    (attempt["id"], _recovery_now()),
+                    (attempt["id"],),
                 )
-                if cursor.fetchone() is not None:
-                    raise HTTPException(status_code=409, detail="recovery_already_running")
-                expires_at = _recovery_now() + RECOVERY_TICKET_TTL
+                active = cursor.fetchone()
+                if active is not None:
+                    # One active Resume per attempt. An unclaimed ticket owns
+                    # the attempt until its short delivery window closes; a
+                    # claimed one owns it until the laptop's work window ends.
+                    if active["claimed_at"] is None:
+                        running = active["expires_at"] > now
+                    else:
+                        running = (
+                            active["work_expires_at"] is not None
+                            and active["work_expires_at"] > now
+                        )
+                    if running:
+                        raise HTTPException(
+                            status_code=409, detail="recovery_already_running"
+                        )
+                    # The work window has ended, so this ticket is abandoned.
+                    # It must be retired: the one-active-ticket index covers
+                    # every row with ended_at NULL, so leaving it would reject
+                    # the next Resume with a unique violation instead of
+                    # letting the phone retry.
+                    cursor.execute(
+                        """
+                        UPDATE jcloud_recovery.resume_tickets
+                        SET ended_at = now()
+                        WHERE id = %s AND ended_at IS NULL
+                        """,
+                        (active["id"],),
+                    )
+                expires_at = now + RECOVERY_TICKET_TTL
                 cursor.execute(
                     """
                     INSERT INTO jcloud_recovery.resume_tickets

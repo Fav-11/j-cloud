@@ -616,3 +616,95 @@ to dial. The
 throwaway project stays until those run (§9). The two `venv-backend` processes
 started for these runs are disposable; the original staging backend was
 restarted on `127.0.0.1:9123` and the relay client was left stopped.
+
+### 2026-11-29 — the phone is attached; pinned-TLS LAN pairing measured
+
+A physical Android device (`ZPSW8LAULVFEEAO7`) is attached to this machine, so
+the §4 F group is no longer blocked by hardware. The laptop staging instance
+runs on the LAN address with TLS enabled
+(`PKGD_LAPTOP_HOST=10.205.177.210 PKGD_LAPTOP_PORT=8443 PKGD_LAPTOP_TLS=1`,
+certificate SHA-256 `d4ebff32…29be`), and the staging backend is reachable to
+the phone when started with `PKGD_BACKEND_HOST=0.0.0.0`.
+
+**Measured, from the laptop's own log** (`staging/laptop_lan_8443_after_fix.log`):
+the phone at `10.205.177.62` fetched `GET /api/v1/health` over pinned TLS and
+completed two full check-code pairings against `https://10.205.177.210:8443`
+(codes `546507` at 04:59 and `387745` at 05:08). Both pairings registered the
+device (`laptop-8eca90f2` at `10.205.177.210`), saved the active pairing
+(`local user_id=1, online id=1`), and stored the online user token. That is
+real device evidence for the LAN transport and the pairing path; it is not the
+Resume group.
+
+### 2026-11-29/30 — the §4 F phone group is executed on the attached device
+
+Run against the same build (`com.jcloud.mycloud` 1.0.0, D2 override) with the
+backend bound to `0.0.0.0:9123`, the laptop on `https://10.205.177.210:8443`,
+and `JCLOUD_ENV=staging JCLOUD_RECOVERY_ATTEMPT_TTL_SECONDS=60` for the expiry
+steps. Results, including what is still not proven:
+
+**1. Pinned LAN Resume — PASS at the account/LAN boundary, with a phone-side
+defect.** The phone's `POST /api/v1/recovery/attempts/80aadd4c…/resume`
+returned 200 and the laptop claimed the ticket and ran steps 1–5. Step 5
+rotated the refresh session; the step 6 intent then returned 401 because the
+laptop's stored access token had expired an hour after issue, and the phone
+showed "Could not reach your laptop" while the server was still working.
+Retrying immediately returned **409 `recovery_already_running`**: nothing set
+`resume_tickets.ended_at`, so an abandoned ticket kept the one-active-ticket
+index occupied — a retry inside the work window got 409, and one after it would
+have hit the unique index. Fixed in `online_backend.py` (retire the abandoned
+ticket before issuing a new one) with three regression tests
+(`test_recovery_state_machine` 21/21), and the staging backend restarted on the
+fixed code. The next Resume returned 200 and the laptop completed
+`online_refresh_session_created`, `online_refresh_token_stored`,
+`local_device_ownership_transferred`, `local_phone_session_issued` and
+`attempt_completed` with no failures; the attempt was then erased
+(`ATTEMPTS ROWS: 0`). That is a real pinned-LAN Resume with ticket delivery.
+Two phone-side defects were observed and belong to the app repository: the app
+abandons the Resume about 10 s after the tap while the handler finished about
+6 s later (it reported "could not reach" for a Resume the server completed),
+and the laptop's access log contains no `POST /pair/resume` line, consistent
+with the phone closing that LAN connection before the reply.
+
+**2. Interrupted-attempt survival — PASS.** The staging backend was killed the
+instant the attempt row appeared (`staging/_interrupt_new_attempt.py`). The
+attempt (`7cac7bfa…`) stayed `pending` with its 60-second window, the laptop
+returned 503 to the phone, and the phone showed its failure screen. After the
+backend restarted, the row was unchanged — same id, `created_at` and
+`expires_at` — and the app kept its failure screen through a force-stop and
+relaunch.
+
+**3. Expiry — PASS at the account boundary; the on-device prompt was not
+captured.** Once the window had elapsed, `GET /recovery/attempts/current` with
+the row's own phone identity returned `{"state":"none"}`, `POST …/resume`
+returned **410 `Recovery attempt has expired.`**, and a new attempt for the same
+laptop was accepted (200, `created:true`) with the expired row retired
+(`probe_recovery_expiry.py` left `ATTEMPTS ROWS: 0`). The phone-side prompt
+could not be driven on this build: its connect rows (LAN, Remote, Quick Tunnel)
+do not open the pairing screen, and in the device's landscape orientation the
+failure screen overflows by 66 px, putting "Continue Offline" and "Pair
+anyway" off-screen. The app's own lookup was in the backend log
+(`phone_device_id=7e7a5b5a…`), but the interrupted row carries `60684bed…`: the
+app used different phone identities for the lookup and the pairing request, so
+the absence of a prompt cannot be attributed to expiry alone. Both are phone
+items to check in the app repository; this repository has no phone source.
+
+The ticket-retirement fix and its tests are uncommitted working-tree work like
+the rest of Package D.
+
+**Two launch defects fixed, both found by these runs.**
+
+1. A second laptop instance on an occupied port started its discovery thread
+   and then died in uvicorn with `WinError 10048`, leaving a log that looked
+   like a live laptop (`staging/laptop_lan_8443_e2e.log`, 19:15).
+   `staging/run_laptop_staging.py` now refuses the start with exit 2 before it
+   initialises the certificate or binds.
+2. The staging backend launcher was loopback-only, so a phone could not reach
+   it. `staging/_start_backend_live.py` now honours `PKGD_BACKEND_HOST` and
+   `PKGD_BACKEND_PORT` (default `127.0.0.1:9123` unchanged) and keeps its
+   single-owner port guard on the chosen host.
+
+Both guards were executed: the backend launcher exited **2** against the port it
+already owns, and the laptop launcher exited **2** against the LAN address the
+running instance already holds. A LAN backend run also needs a Windows firewall
+allow rule for the chosen port; that rule is a deliberate change and was not
+made here.
