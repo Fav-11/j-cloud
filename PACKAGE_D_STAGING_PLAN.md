@@ -653,8 +653,9 @@ Retrying immediately returned **409 `recovery_already_running`**: nothing set
 index occupied — a retry inside the work window got 409, and one after it would
 have hit the unique index. Fixed in `online_backend.py` (retire the abandoned
 ticket before issuing a new one) with three regression tests
-(`test_recovery_state_machine` 21/21), and the staging backend restarted on the
-fixed code. The next Resume returned 200 and the laptop completed
+(`test_recovery_state_machine` 21/21, committed as `ca8f76d` on 2026-11-30),
+and the staging backend restarted on the fixed code. The next Resume returned
+200 and the laptop completed
 `online_refresh_session_created`, `online_refresh_token_stored`,
 `local_device_ownership_transferred`, `local_phone_session_issued` and
 `attempt_completed` with no failures; the attempt was then erased
@@ -688,8 +689,11 @@ app used different phone identities for the lookup and the pairing request, so
 the absence of a prompt cannot be attributed to expiry alone. Both are phone
 items to check in the app repository; this repository has no phone source.
 
-The ticket-retirement fix and its tests are uncommitted working-tree work like
-the rest of Package D.
+The ticket-retirement fix and its three tests are **committed** as `ca8f76d`
+(2026-11-30). Nothing from the §4 F run remains uncommitted in the tracked tree;
+what is still outstanding is not a commit — the rebuilt laptop is not installed,
+and the on-device prompt and the phone's Resume timeout are app-repository
+defects.
 
 **Two launch defects fixed, both found by these runs.**
 

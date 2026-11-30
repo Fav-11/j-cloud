@@ -112,12 +112,12 @@ done, are recorded here rather than implied.
 | # | Item | Result |
 |---|---|---|
 | 1 | Package D verification | Phone `ZPSW8LAULVFEEAO7` is attached. Pinned-TLS LAN pairing measured twice at `https://10.205.177.210:8443` from `10.205.177.62` (codes `546507`, `387745`), device registered, pairing saved. Two launch defects fixed: the laptop launcher now refuses an occupied port (exit 2), and the backend launcher gained `PKGD_BACKEND_HOST`/`PKGD_BACKEND_PORT` for a LAN bind, with the same guard. **§4 F group now executed:** pinned LAN Resume with ticket delivery completed steps 1–9 and erased the attempt; an attempt survived a backend kill across its 60 s window; expiry returns `state:none` on the phone lookup, 410 on resume, and does not block a new attempt. The run also found and fixed a Resume blocker — an abandoned resume ticket was never retired, so every retry was refused 409 or would hit the one-active-ticket index (fix in `online_backend.py`, three tests, `test_recovery_state_machine` 21/21). **Still not done:** the on-device expiry prompt (this build's connect rows do not open the pairing screen and its landscape layout clips the actions) and the phone-side Resume timeout, which abandons a Resume the server completes. |
-| 2 | Package E (Recovery Step 6) | Implemented as authorized: verification and documentation only, E-4 Option B. Four new tests in `test_refresh_locking_contract.py` (one attempt per call; concurrent callers share one rotation; transient failure keeps the unspent token; lost success ends in reuse refusal with the token deleted and no replay). The E-4 limitation is now stated in `PAIRING_COMPATIBILITY_ROLLOUT.md` §5/$6 and `RECOVERY_IMPLEMENTATION_PLAN.md` §17.9. No source change, no replay cache. |
+| 2 | Package E (Recovery Step 6) | Implemented as authorized: verification and documentation only, E-4 Option B. Four new tests in `test_refresh_locking_contract.py` (one attempt per call; concurrent callers share one rotation; transient failure keeps the unspent token; lost success ends in reuse refusal with the token deleted and no replay). The E-4 limitation is now stated in `PAIRING_COMPATIBILITY_ROLLOUT.md` §5/$6 and `RECOVERY_IMPLEMENTATION_PLAN.md` §17.9. No source change, no replay cache. Committed 2026-11-30 as `50b2838` (tests plus `MIGRATIONS.txt` and §17.9). |
 | 3 | Deployment | **Production migration applied and verified.** Read-before: 0013, no `jcloud_recovery` schema, pg_net present. `jcloud_migrate.ps1 upgrade` took backup `jcloud_2026-11-29_2109.dump` and applied 0013 → 0014 → 0015 (exit 0). After: 0015, four `jcloud_recovery` tables all `rls=true` with zero anon/authenticated grants, `relay_sessions` and `relay_tokens` now `rls=true`. Installer rebuilt from this commit: `JCloudServer-Setup.exe`, SHA-256 `aae0e91d…4c99`, whose frozen exe passed the smoke harness (`SMOKE_OK`). **Not done:** installing it. The running staging laptop holds TCP 8443, so installing and letting the app autostart now would collide with the verification stack. |
 | 4 | Second-copy confirmation | `sha256sum -c CHECKSUMS.sha256` passes for all four artifacts, and both bundles verify in fresh empty repositories ("The bundle records a complete history"). **Not done:** copying `staging/item_zero/` off this machine — that needs a destination you supply (USB drive, another machine, cloud folder). |
 | 5 | Owner inputs | Attempt lifetime confirmed: `RECOVERY_ATTEMPT_TTL` is 24 h with no production override; only a `JCLOUD_ENV=staging` process may shorten it within 60 s…24 h. E-3 parameters remain undeterminable until a released build sends `client_version`; recording a number now would gate on a field no client sends. Teardown stays deferred because §4 F still needs the throwaway project and the staging stack. |
 
-**Full suite:** `python -m unittest discover -p "test_*.py"` — **370 tests, OK, exit 0** (366 before, plus the four Package E tests).
+**Full suite:** `python -m unittest discover -p "test_*.py"` — **370 tests, OK, exit 0** (366 before, plus the four Package E tests). The same suite is **373 tests, OK, exit 0** after the three ticket-retirement tests added on 2026-11-30 (`ca8f76d`); no source changed after that run.
 
 **What still blocks a completion claim:** installing the rebuilt laptop on a machine where the busy contract can be exercised with two clients, and the off-machine copy. The three §4 F device checks ran on 2026-11-29/30; see below for what the phone run did and did not prove.
 
@@ -144,5 +144,10 @@ tests. After the fix, the next Resume completed steps 5–9 and erased the attem
   laptop" for a Resume the account completed about six seconds later. These are
   app-repository items; no phone source exists here.
 
-The ticket-retirement fix and its tests remain uncommitted, like the rest of
-Package D.
+The ticket-retirement fix and its three tests are **committed** as `ca8f76d`
+(2026-11-30), and the four Package E refresh-contract tests as `50b2838`. The
+tracked working tree is clean; nothing from these runs is still sitting uncommitted
+in it. The §4 F raw evidence stays in the git-ignored `staging/` tree by design,
+and the outstanding items are not commits — the rebuilt laptop is not installed,
+and the on-device prompt and the phone's Resume timeout are app-repository
+defects.
