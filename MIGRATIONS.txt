@@ -28,13 +28,15 @@ Migrations
         (RLS on each, no Data-API grants, no raw credentials)
   0015  turns RLS on for relay_sessions/relay_tokens and removes every anon,
         authenticated and PUBLIC grant, plus the account-wide defaults
+  0016  types devices laptop/phone and backfills the `phone-` prefix rows
+  0017  widens the notification outbox's kind CHECK to allow 'premium_ended'
 
 Applied to production on 2026-11-29: 0013 -> 0014 -> 0015, after the automatic
 backup `jcloud_2026-11-29_2109.dump`. Verified afterwards at 0015 with the four
 recovery tables RLS-on and zero anon/authenticated grants.
 
 Stage 3 / E-6 (written 2026-12-02, committed together with the backend change
-that uses them, NOT YET APPLIED to any database):
+that uses them, APPLIED to production on 2026-12-02):
 
   0016  devices.device_type TEXT NOT NULL DEFAULT 'laptop' with CHECK
         (device_type IN ('laptop','phone')) and the `phone-` prefix backfill -
@@ -42,17 +44,41 @@ that uses them, NOT YET APPLIED to any database):
         the anon/authenticated grants removed, as 0015 did
   0017  widens the notification outbox's kind CHECK to allow 'premium_ended'
 
-NOT APPLIED. No `jcloud_migrate.ps1 upgrade` has run for 0016/0017, so production
-(and staging) are still at 0015: `devices` has no `device_type` column and the
-Basic count is still unscoped. A local contract test pins the intended behaviour
-(`test_device_account_lifecycle.BasicDeviceTypeScopeTests`, 20 local tests pass),
-but nothing here has been exercised against PostgreSQL, staging, production or a
-real downgraded account, so F1/F2/F3 are NOT closed and may not be reported as
-fixed.
+APPLIED on 2026-12-02 via `.\jcloud_migrate.ps1 upgrade` (0015 -> 0016 -> 0017),
+verified read-only afterwards, so production is at 0017: `devices` has the
+`device_type` column and the `phone-%` rows are backfilled. The scoped-count
+backend change is committed (`d3ff523`) but not pushed or deployed, so the running
+backend keeps the old unscoped count until that deployment.
 
-Apply before deploying (order is migration first, then the backend):
-  .\jcloud_migrate.ps1 upgrade        # from the laptop, session pooler; 0015 -> 0016 -> 0017
-Verify afterwards read-only: head at 0017; devices typed (phone-% -> 'phone'); RLS
-on every table with zero anon/authenticated grants; the CHECK rejects anything but
-laptop/phone; the outbox accepts 'premium_ended'. Deployment of the backend is a
-separate authorization and has not been executed.
+Verified on 2026-12-02:
+
+- Production, read-only: head 0017; the `phone-%` backfill has run, so pre-existing
+  `phone-%` rows are typed 'phone'; RLS on, zero anon/authenticated grants.
+- A disposable PostgreSQL 17 replay of the real 0016 and 0017 (upgrade then
+  downgrade back to 0013, with a schema snapshot between): 0016 adds
+  `device_type` with its CHECK, backfills a pre-0016 phone row, re-asserts RLS and
+  drops the anon/authenticated grants; 0017 widens the outbox CHECK to accept
+  'premium_ended' (and rejected it beforehand, in 0013's shape).
+- F1 end-to-end on that database, driving the real `register_device()` function
+  (`staging/stage3_downgrade_e2e.py`, 16/16 checks): a Premium row with an expired
+  term registers its phone as `'phone'`; the same transaction applies
+  `_apply_premium_expiry` and queues exactly one `premium_ended` outbox row; the
+  laptop then registers under Basic while the laptop-scoped count is 0 and the
+  pre-0016 unscoped count is 1 (the original 403). Re-registering the phone after
+  the laptop is active succeeds, and `device_type='tablet'` is refused 400.
+- That run found and fixed a remaining false 403 (F1-C): the Basic guard itself
+  ran for every device class, so a phone activation was refused once the account's
+  one laptop was active. `register_device` now enforces the limit only for a laptop
+  registration, and `reactivate_device` only for a laptop row (commit `2825f64`).
+- Flutter: `_ensurePhoneDeviceId`'s register POST already sends
+  `device_type: "phone"` (`relay_service.dart:585`), so new phone rows are typed at
+  registration; `list_devices` and `devices_screen.dart` surface the type.
+
+Local contract tests pin the behaviour these migrations rely on:
+`test_device_account_lifecycle.py` passes 22 tests (13 in `BasicDeviceTypeScopeTests`,
+including the two F1-C guards), `test_refresh_locking_contract.py` 19, and
+`test_recovery_state_machine.py` 21 plus 3 subtests, each in its own process.
+
+Read-only at any time: `.\jcloud_migrate.ps1 verify` (security/version report) and
+`.\jcloud_migrate.ps1 current` (prints 0017). Running `upgrade` again is a no-op that
+only spends a backup and the YES prompt.

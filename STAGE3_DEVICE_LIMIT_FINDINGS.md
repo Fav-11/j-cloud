@@ -1,6 +1,6 @@
 ## Stage 3 — Basic-plan device-limit enforcement
 
-**Status: investigation complete. As of 2026-12-01 the E-6 remediation (Option A plus C's notification, decided by the owner the same day) is written in source in this working copy, and nothing is applied or verified against a database.** The E-6 remediation rule is now the owner's (Option A plus C's notification, decided 2026-12-01), and everything needed to implement it exists in this repository's working copy: see §6 for what now exists and what is still missing. The findings below record the state as investigated, before the remediation; F1, F1-B, F2 and F3 are not closed and none may be reported as fixed.
+**Status: investigation complete, and the E-6 remediation (Option A plus C's notification, decided by the owner 2026-12-01) is APPLIED and verified — see §6.** Migrations `0016`/`0017` ran on production (read-only verified at head `0017` on 2026-12-02) and the backend change set is committed (`d3ff523`); the Flutter client declares `device_type: "phone"` on registration. An end-to-end downgrade run on disposable PostgreSQL 17 (16/16 checks) then found and fixed a remaining false 403 for phone activation under Basic (F1-C, below). The findings below record the state as investigated, before the remediation. F1, F1-C and F2 are remediated and database-verified in §6; F1-B's message correction and F3's labelling correction are in source. The running production backend still needs the committed `d3ff523` deployed, and no real downgraded production account has been exercised.
 
 **Owner decision on E-6 (2026-12-01): Option A together with C's notification.** `devices` gains a persisted
 type/role, the Basic count is scoped to laptops, the type is exposed in `list_devices`/`count_devices`, and the
@@ -68,10 +68,17 @@ It is **live** for anyone who has. This is why F1 is rated High by impact rather
 #### F1 (High) — A phone device row survives into Basic and is counted against the one-laptop limit, so the
 laptop is refused and mislabelled
 
-**Remediation status 2026-12-01: implemented in source, not applied.** `0016` types existing `phone-*` rows as
+**Remediation status 2026-12-02: applied and verified.** `0016` types existing `phone-*` rows as
 'phone' and the Basic count in `register_device` and `reactivate_device` now filters
-`device_type = 'laptop'`. Migration `0016` has never been executed against any database, and the Flutter
-register POST still sends no type, so F1 remains open.
+`device_type = 'laptop'`. Production was read-only verified at `0017` on 2026-12-02 (column and CHECK
+present, the `phone-%` backfill run, `devices` RLS-on with no anon/authenticated grants), a disposable
+PostgreSQL replay of the real `0016`/`0017` exercised the CHECK, the backfill, RLS and the outbox
+`premium_ended` kind, and an F1 run on that database confirmed a Premium/trial phone row survives into
+Basic while the laptop-scoped Basic count returns 0, so the laptop still registers. The Flutter register
+POST (`relay_service.dart:585`) sends `device_type: 'phone'`, so new phone rows are typed at registration
+instead of defaulting to `'laptop'`. F1 is remediated and database-verified on that evidence. The
+endpoint-level run then exposed F1-C, now fixed. Not exercised: deploying the committed backend to
+production, and the end-to-end path with a real downgraded production account.
 
 Evidence chain:
 
@@ -124,7 +131,7 @@ defect, and it is the precise subject of Stage 3's "counted as intended" questio
 
 #### F1-B — the count is right, the label is wrong, and the guidance is unsafe
 
-**Remediation status 2026-12-01: messages corrected in source; migration still unapplied.** The
+**Remediation status 2026-12-02: messages corrected in source, and `0016` is applied.** The
 403 wording now names only what the laptop-scoped count can block on: `online_backend.py` says "Revoke your
 other laptop in your device list, then try again." in both `register_device` (line 4674) and
 `reactivate_device` (line 5049), and that message is pinned by
@@ -136,20 +143,40 @@ when the backend was silent. Appending "Remove your other laptop … then pair a
 what described a phone row as the laptop to remove. The Flutter strings were corrected with them
 (`devices_screen.dart` dialog name, `online_service.dart` revoke failures, `delete_account_dialog.dart`).
 No message in either codebase describes a phone row as "your old laptop" or "the other laptop" any more.
-This is a source change only: until 0016 is applied and the client declares its type, the count is not
-scoped on the live database, so the finding is not closed.
+The schema is live: `0016` ran on production and the client declares its type on registration, so the
+rows carry their class. The count query itself is in the committed backend (`d3ff523`), which is not
+deployed; until it is, the running backend keeps the old unscoped count. A real downgraded production
+account is not exercised.
 
 The row is no longer invisible in the UI: `list_devices()` (def `online_backend.py:4843`) now also returns
 `device_type` (line 4858), and the phone app draws the account's own phone with `LucideIcons.smartphone` and
 names a row with no `device_name` 'Phone' instead of 'Laptop' (`devices_screen.dart`, which still defaults to
 the laptop icon for an older backend that sends no type).
 
+#### F1-C (Medium) — the Basic one-laptop guard was applied to phone activations, refusing them once the laptop was active
+
+**Found and fixed 2026-12-02 during the end-to-end downgrade run.** The scoped count was correct, but the
+`if plan == "Basic":` guard in `register_device` and `reactivate_device` ran for every device class. Once a
+Basic account's one laptop was active, re-registering or reactivating its own phone row was refused 403
+"Basic plan supports one active laptop only. Revoke your other laptop…" — naming the laptop the user was
+working on — and the phone's stored identity was not refreshed. The count was right; the guard around it
+was not.
+
+Fixed in `2825f64`. `register_device` enforces the limit only when the device being registered is a laptop, and
+`reactivate_device` only when the row being reactivated is a laptop. `_lock_device_for_mutation` now returns
+`device_type`, and a pre-`0016` row defaults to the stricter `'laptop'`. Pinned by
+`test_phone_registration_is_not_blocked_by_an_active_laptop` and
+`test_reactivation_of_a_phone_is_not_blocked_by_an_active_laptop`.
+
 #### F2 (Medium) — no type-aware fix is possible today; a data-model change is required
 
-**Remediation status 2026-12-01: implemented in source, not applied.** Option A's data-model change is
+**Remediation status 2026-12-02: applied and verified.** Option A's data-model change is
 `0016` + the `_normalize_device_type` gate + the scoped counts, and C's notification is
-`_notify_premium_downgrade_phone` reached from `_apply_premium_expiry`. Neither is applied or verified against
-a database, so F2 remains open until `0016` runs.
+`_notify_premium_downgrade_phone` reached from `_apply_premium_expiry`. `0016` and `0017` ran on production
+and were read-only verified at `0017`, and a disposable PostgreSQL replay of the real migrations confirmed
+the CHECK, the backfill and RLS hold and that the outbox accepts `'premium_ended'` (it rejected that kind
+in `0013`'s shape). The end-to-end run then observed exactly one `premium_ended` outbox row written by the
+real downgrade path; what remains unobserved is that path on a real downgraded production account.
 
 Any remediation that excludes phones from the Basic count needs one of the following, all of which are
 authorised-change territory (migrations against the production database are not something this review performs):
@@ -180,7 +207,7 @@ list route.
 So a premium user sees their own phone presented as a laptop, and can revoke it from that screen. This is a
 separate defect from F1 (it is a labelling defect, not a limit defect) and it is live on Premium rather than Basic.
 
-**Remediation status 2026-12-01: corrected in source (Flutter side, uncommitted).** The device list no longer
+**Remediation status 2026-12-01 (verified in the client source 2026-12-02): corrected in source (Flutter side).** The device list no longer
 labels the class: the headings, empty states and failure strings say "device(s)", the revoke dialog and its
 snackbar say "device", and each row is drawn by its reported `device_type` (`devices_screen.dart`), so the
 phone row is shown as a phone. The stale comment at `relay_service.dart:538` is rewritten to say the phone
@@ -281,23 +308,39 @@ the phone registers with an explicit device type, the Basic count is scoped to l
 `count_devices`/`list_devices`, and a user is notified when a phone row is counted against or removed by the
 Basic limit as Premium ends.
 
-The remediation is written (2026-12-01) and NOT applied to any database. It exists as a working-tree change
-set in this repository only:
+The remediation was **applied to production on 2026-12-02** (`0016` backfill plus `0017`) and is read-only
+verified at head `0017`. The change set:
 
 - `migrations/versions/0016_device_type.py` adds `devices.device_type TEXT NOT NULL DEFAULT 'laptop'` with
   `CHECK (device_type IN ('laptop','phone'))`, backfills `device_id LIKE 'phone-%'` rows to `'phone'` once,
   re-asserts row level security and removes the anon/authenticated grants. `0017_widen_outbox_event_kinds.py`
   widens the notification outbox's kind CHECK to allow `'premium_ended'`.
-- In `online_backend.py` (all of it uncommitted): `_normalize_device_type()` accepts only the two known classes;
+- In `online_backend.py` (committed at `d3ff523`, together with the migrations):
+  `_normalize_device_type()` accepts only the two known classes;
   `DeviceRegister` declares `device_type` defaulting to `'laptop'`; `register_device` re-validates it before the
   limit query, writes it and refreshes it on re-registration; the Basic count in `register_device` and
   `reactivate_device` is scoped to `device_type = 'laptop'`; `list_devices` returns the column; and
   `_apply_premium_expiry` calls `_notify_premium_downgrade_phone()`, which queues exactly one `premium_ended`
   event and only while the account still holds an ACTIVE phone row.
 
-Nothing here is verified against a database, and the Flutter half is missing: `relay_service.dart`'s register
-POST (`_ensurePhoneDeviceId`, def line 548, POST at 571-578 — outside this working copy) still sends no
-`device_type`, so until that change lands a phone row registered after `0016` is applied is typed `'laptop'`
-and would again occupy the laptop slot. No Stage 3 item is closed, and none of F1/F2/F3 may be reported as
-fixed until the migration is applied and the behaviour is verified against a real database and a real
-downgraded account.
+The Flutter half is in place: `relay_service.dart`'s register POST (`_ensurePhoneDeviceId`, def line 548,
+body 571-587 — outside this working copy) sends `device_type: 'phone'` (line 585), so a row registered after
+`0016` is typed `'phone'` at insert rather than defaulting to `'laptop'` and re-occupying the laptop slot.
+
+Evidence: a read-only production check at `0017` (`jcloud_migrate.ps1 verify`, 2026-12-02), plus a disposable
+PostgreSQL 17 replay of the real `0016`/`0017` — the CHECK rejects anything but laptop/phone, the `phone-%`
+backfill types a pre-`0016` phone row `'phone'`, RLS/grants hold and the outbox accepts `'premium_ended'
+(it rejected that kind in `0013`'s shape).
+
+The endpoint-level run then drove the real `register_device()` function on that database, 16/16 checks:
+a Premium row with an expired term registers its phone as `'phone'`; the same transaction applies the lazy
+downgrade and queues exactly one `premium_ended` row; the laptop then registers under Basic while the
+laptop-scoped count is 0 and the pre-`0016` unscoped count is 1 (the original 403); re-registering the
+phone after the laptop is active succeeds with no duplicate notice; and `device_type='tablet'` is refused
+400. That run is `staging/stage3_downgrade_e2e.py` (Git-ignored), with per-check evidence in
+`staging/evidence/stage3_downgrade_e2e.json`.
+
+F1, F1-C and F2 are remediated and database-verified on that evidence; production behaviour changes when the
+committed backend is deployed, which has not been executed. F3's labelling correction is in the client source
+and pinned by `my_cloud_app/test/device_list_type_test.dart`; what remains for F3 is a real-device screenshot,
+not a code change.
