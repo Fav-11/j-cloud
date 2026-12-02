@@ -32,3 +32,27 @@ Migrations
 Applied to production on 2026-11-29: 0013 -> 0014 -> 0015, after the automatic
 backup `jcloud_2026-11-29_2109.dump`. Verified afterwards at 0015 with the four
 recovery tables RLS-on and zero anon/authenticated grants.
+
+Stage 3 / E-6 (written 2026-12-02, committed together with the backend change
+that uses them, NOT YET APPLIED to any database):
+
+  0016  devices.device_type TEXT NOT NULL DEFAULT 'laptop' with CHECK
+        (device_type IN ('laptop','phone')) and the `phone-` prefix backfill -
+        Basic's one-laptop limit counts laptop rows only; RLS re-asserted and
+        the anon/authenticated grants removed, as 0015 did
+  0017  widens the notification outbox's kind CHECK to allow 'premium_ended'
+
+NOT APPLIED. No `jcloud_migrate.ps1 upgrade` has run for 0016/0017, so production
+(and staging) are still at 0015: `devices` has no `device_type` column and the
+Basic count is still unscoped. A local contract test pins the intended behaviour
+(`test_device_account_lifecycle.BasicDeviceTypeScopeTests`, 20 local tests pass),
+but nothing here has been exercised against PostgreSQL, staging, production or a
+real downgraded account, so F1/F2/F3 are NOT closed and may not be reported as
+fixed.
+
+Apply before deploying (order is migration first, then the backend):
+  .\jcloud_migrate.ps1 upgrade        # from the laptop, session pooler; 0015 -> 0016 -> 0017
+Verify afterwards read-only: head at 0017; devices typed (phone-% -> 'phone'); RLS
+on every table with zero anon/authenticated grants; the CHECK rejects anything but
+laptop/phone; the outbox accepts 'premium_ended'. Deployment of the backend is a
+separate authorization and has not been executed.

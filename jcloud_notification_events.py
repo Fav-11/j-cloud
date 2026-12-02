@@ -1,16 +1,17 @@
 """B2b: automatic account events queued into the private B2a outbox.
 
-First event: payment_success only. Rules:
-- Best-effort. A notification can NEVER block, delay or roll back a payment.
-  Every write runs inside a SAVEPOINT on the caller's payment transaction, so
-  a failure here undoes only the notification rows.
-- Only called AFTER ownership is proven (Paystack email == account email)
-  and the entitlement was applied for the first time.
+Kinds today: payment_success, payment_review, cloud_save_done/failed,
+laptop_online/offline, server_restarted, account_deletion, premium_ended.
+Rules, for every one of them:
+- Best-effort. A notification can NEVER block, delay or roll back the
+  operation that caused it. Every write runs inside a SAVEPOINT on the
+  caller's transaction, so a failure here undoes only the notification rows.
+- Only called AFTER ownership is proven and the state change it reports
+  has actually been applied.
 - One outbox row per active, confirmed phone registration with a live phone
   session. Deterministic event ids make repeats a no-op (ON CONFLICT).
-- Nothing about the payment (amount, plan, reference) is stored in the
-  outbox or sent to Google. The phone learns the event kind only after an
-  authenticated claim.
+- Nothing sensitive is stored in the outbox or sent to Google. The phone
+  learns the event kind only after an authenticated claim.
 """
 from __future__ import annotations
 import base64
@@ -161,6 +162,22 @@ def enqueue_account_deletion(cursor, user_id, device_ids):
         return _enqueue(cursor, "account_deletion", user_id, source_ref)
     except Exception:
         logger.warning("Account deletion notification was not queued for user_id=%s.", user_id)
+        return 0
+
+
+def enqueue_premium_ended(cursor, user_id, source_ref):
+    """Never raises. Source key is per account + Premium term, so retries dedupe.
+
+    Stage 3 / E-6: Premium (or the trial-equivalent access it granted) has
+    ended and the account held an ACTIVE phone device row. The caller has
+    already checked for that row, so this carries no extra query. The
+    notification stays generic: the outbox holds the kind only, and the
+    phone's wording is the client's to render.
+    """
+    try:
+        return _enqueue(cursor, "premium_ended", user_id, source_ref)
+    except Exception:
+        logger.warning("Premium-ended notification was not queued for user_id=%s.", user_id)
         return 0
 
 

@@ -5919,13 +5919,20 @@ def reactivate_removed_laptop(user_token: str) -> None:
     )
 
     if res.status_code == 403:
-        base = detail.strip() or "Your plan does not allow another active laptop."
-        if not base.endswith("."):
-            base += "."
-        raise HTTPException(
-            status_code=403,
-            detail=f"{base} Remove your other laptop from your account, then pair again.",
-        )
+        # Basic's one-laptop limit counts LAPTOP rows only (0016), so a
+        # refusal here is always about another laptop and never about the
+        # account's own phone. The backend's detail already names the row
+        # it wants revoked; a sentence of our own is added only when it
+        # was silent, and that sentence names what the count can block on.
+        # Nothing here may describe a phone row as a laptop.
+        base = detail.strip()
+        if not base:
+            base = (
+                "Your Basic plan supports one active laptop only. "
+                "Remove your other laptop from your device list, "
+                "then pair again."
+            )
+        raise HTTPException(status_code=403, detail=base)
 
     if res.status_code == 404:
         raise HTTPException(
@@ -5975,13 +5982,20 @@ def raise_registration_error() -> None:
     kind, detail = _last_registration_failure or ("other", "unknown error")
 
     if kind == "limit":
-        base = detail.strip() or "Your plan does not allow another laptop."
-        if not base.endswith("."):
-            base += "."
-        raise HTTPException(
-            status_code=403,
-            detail=f"{base} Remove your old laptop from your account, then pair again.",
-        )
+        # Basic's one-laptop limit counts LAPTOP rows only (0016), so a
+        # refusal is always about another laptop and never about the
+        # account's own phone. The backend's detail already names the row
+        # it wants revoked; a sentence of our own is added only when it
+        # was silent, and that sentence names what the count can block on.
+        # Nothing here may describe a phone row as a laptop.
+        base = detail.strip()
+        if not base:
+            base = (
+                "Your Basic plan supports one active laptop only. "
+                "Remove your other laptop from your device list, "
+                "then pair again."
+            )
+        raise HTTPException(status_code=403, detail=base)
 
     if kind == "device_conflict":
         # Package A: a stable, truthful code. An active device owned by
@@ -12043,11 +12057,20 @@ def reactivate_laptop(current_user: UserModel = Depends(require_auth)):
 
     if res.status_code == 403:
 
+        # Basic's one-laptop limit counts LAPTOP rows only (0016), so the
+        # refusal is always about another laptop and never about the
+        # account's own phone. The backend's detail already names it, so
+        # it is surfaced verbatim; the hard-coded fallback names what the
+        # count can block on, never a phone row as "the other laptop".
         raise HTTPException(
             status_code=403,
             detail=(
-                "Your Basic plan already has an active laptop. "
-                "Revoke the other laptop first."
+                _registration_detail(res).strip()
+                or (
+                    "Your Basic plan already has an active laptop. "
+                    "Revoke your other laptop in your device list, "
+                    "then reactivate this laptop."
+                )
             ),
         )
 

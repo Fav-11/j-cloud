@@ -97,6 +97,32 @@ BASIC_DOWNLOAD_LIMIT = 10
 
 BASIC_LAPTOP_LIMIT = 1
 
+# Basic's one-laptop limit counts LAPTOP rows only. A phone row is a
+# separate class (relay/phone client, `phone-` prefixed ids) and never
+# occupies the laptop slot, so a Premium downgrade cannot leave the
+# account's own laptop locked out by its phone. Phones are still gated
+# at the relay/session layer, so this widens nothing.
+DEVICE_TYPE_LAPTOP = "laptop"
+DEVICE_TYPE_PHONE = "phone"
+ALLOWED_DEVICE_TYPES = (DEVICE_TYPE_LAPTOP, DEVICE_TYPE_PHONE)
+
+
+def _normalize_device_type(value):
+    """Accept only the two known classes; reject anything else loudly."""
+    if value is None:
+        return DEVICE_TYPE_LAPTOP
+    candidate = str(value).strip()
+    if candidate not in ALLOWED_DEVICE_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "device_type must be one of: "
+                + ", ".join(ALLOWED_DEVICE_TYPES)
+                + "."
+            ),
+        )
+    return candidate
+
 # Seven-day full-access trial for accounts created after rollout.
 # Written once at account creation; never reset by login or reinstall.
 TRIAL_DURATION_DAYS = 7
@@ -1405,6 +1431,11 @@ class UserLogin(BaseModel):
 class DeviceRegister(BaseModel):
     device_id: str
     device_name: str
+    # The registering client's device class: 'laptop' or 'phone'.
+    # Chooses which rows the Basic one-laptop limit counts. Defaults to
+    # 'laptop' so an older client that never sends the field is treated
+    # as the more restricted class, never the less restricted one.
+    device_type: str = "laptop"
     local_ip: Optional[str] = None
     tunnel_url: Optional[str] = None
 
@@ -1954,6 +1985,7 @@ def _plan_from_row(row) -> dict:
             "plan": "Locked",
             "status": "inactive",
             "premium_expired": False,
+            "premium_expires_at": None,
             "is_trial": False,
             "trial_started_at": None,
             "trial_expires_at": None,
@@ -1990,6 +2022,7 @@ def _plan_from_row(row) -> dict:
             "plan": "Premium",
             "status": "active",
             "premium_expired": False,
+            "premium_expires_at": _iso_or_none(row.get("premium_expires_at")),
             "is_trial": False,
             "trial_started_at": None,
             "trial_expires_at": None,
@@ -2004,6 +2037,7 @@ def _plan_from_row(row) -> dict:
             "plan": "Premium",
             "status": "active",
             "premium_expired": premium_expired,
+            "premium_expires_at": _iso_or_none(row.get("premium_expires_at")),
             "is_trial": True,
             "trial_started_at": trial_started_at,
             "trial_expires_at": trial_expires_at,
@@ -2015,6 +2049,7 @@ def _plan_from_row(row) -> dict:
             "plan": "Basic",
             "status": "active",
             "premium_expired": premium_expired,
+            "premium_expires_at": _iso_or_none(row.get("premium_expires_at")),
             "is_trial": False,
             "trial_started_at": None,
             "trial_expires_at": None,
@@ -2025,6 +2060,7 @@ def _plan_from_row(row) -> dict:
         "plan": "Locked",
         "status": "inactive",
         "premium_expired": premium_expired,
+        "premium_expires_at": _iso_or_none(row.get("premium_expires_at")),
         "is_trial": False,
         "trial_started_at": None,
         "trial_expires_at": None,
@@ -2039,6 +2075,13 @@ def _apply_premium_expiry(cursor, user_id: int, plan_result: dict) -> None:
     The write therefore joins the caller's transaction instead of
     committing on a separate connection. No-op when the plan is
     still Premium or was never active.
+
+    Device rows are never written here. After 0016 the Basic limit
+    counts laptops only, so a phone row that outlives Premium no
+    longer takes the account's laptop slot; what the downgrade owes
+    the user is a truthful notification, not a silent revocation.
+    _notify_premium_downgrade_phone() below READS `devices` for that
+    purpose and writes nothing.
     """
 
     if not plan_result.get("premium_expired"):
@@ -2060,6 +2103,70 @@ def _apply_premium_expiry(cursor, user_id: int, plan_result: dict) -> None:
             user_id,
         ),
     )
+
+    # The lazily-detected lapse is the single Premium -> Basic
+    # transition this backend persists, so it is the single place the
+    # downgrade notice is due. Best-effort and ordered last: a
+    # notification can never roll back or delay the downgrade itself.
+    _notify_premium_downgrade_phone(
+        cursor,
+        user_id,
+        plan_result.get("premium_expires_at"),
+    )
+
+
+def _notify_premium_downgrade_phone(
+    cursor,
+    user_id: int,
+    premium_expires_at=None,
+) -> None:
+    """
+    Queue ONE generic "Premium ended" notice for the account's phones.
+
+    Fires only when the account still holds an ACTIVE phone row. That
+    row is the thing whose limit treatment changed: before 0016 it was
+    counted against the Basic one-laptop limit, so the user's own
+    laptop could be refused for a row they never saw. Reading `devices`
+    here is how the notice stays truthful instead of firing on every
+    downgrade, including accounts with no phone.
+
+    The source key is the account plus the Premium term, so a retried
+    request that re-detects the same lapse re-queues the same event id
+    and the outbox's ON CONFLICT keeps it to one notice.
+
+    Never raises: no push, no reference and no plan detail is worth
+    failing an authenticated request over.
+    """
+
+    try:
+        cursor.execute(
+            """
+            SELECT device_id
+            FROM devices
+            WHERE user_id = %s
+              AND status = 'active'
+              AND device_type = %s
+            ORDER BY device_id
+            LIMIT 1
+            """,
+            (user_id, DEVICE_TYPE_PHONE),
+        )
+        if cursor.fetchone() is None:
+            return
+
+        from jcloud_notification_events import enqueue_premium_ended
+
+        enqueue_premium_ended(
+            cursor,
+            user_id,
+            "premium-ended:%s:%s" % (user_id, premium_expires_at or "unset"),
+        )
+    except Exception:
+        # No device id, token or plan detail in the log.
+        logger.warning(
+            "Premium-ended notification was not queued for user_id=%s.",
+            user_id,
+        )
 
 
 def _insert_subscription_row(cursor, user_id: int) -> None:
@@ -4459,11 +4566,19 @@ def register_device(
 ):
     user_id = user["user_id"]
 
+    # The class is client-declared, so it is re-validated here before it
+    # can reach either the limit query or the stored row. An unknown
+    # value is a 400, never a silent fallback that would widen the
+    # limit accounting.
+    device_type = _normalize_device_type(device.device_type)
+
     logger.info(
-        "DEVICE REGISTER RECEIVED: device_id=%s tunnel_url=%s local_ip=%s",
+        "DEVICE REGISTER RECEIVED: device_id=%s tunnel_url=%s local_ip=%s"
+        " device_type=%s",
         device.device_id,
         device.tunnel_url,
         device.local_ip,
+        device_type,
     )
 
     with get_db() as conn:
@@ -4516,7 +4631,17 @@ def register_device(
                 # -------------------------------------------------
                 # Basic users may have only one ACTIVE laptop.
                 #
-                # Revoked devices do not count toward the limit.
+                # Revoked devices do not count toward the limit, and
+                # neither do phone rows: the limit is defined on
+                # laptops, so a phone client created under Premium or
+                # trial cannot take the user's own laptop slot when
+                # Premium lapses. (Phone clients remain gated by the
+                # relay/session layer, so this is a scoping fix, not a
+                # new entitlement.)
+                #
+                # The device being (re)registered is excluded either
+                # way; re-registering the very same laptop is not a
+                # second laptop.
                 # -------------------------------------------------
 
                 if plan == "Basic":
@@ -4529,6 +4654,7 @@ def register_device(
                             user_id = %s
                             AND device_id != %s
                             AND status = 'active'
+                            AND device_type = 'laptop'
                         """,
                         (
                             user_id,
@@ -4544,7 +4670,11 @@ def register_device(
 
                         raise HTTPException(
                             status_code=403,
-                            detail=("Basic plan supports " "one active laptop only."),
+                            detail=(
+                                "Basic plan supports one active laptop only. "
+                                "Revoke your other laptop in your device "
+                                "list, then try again."
+                            ),
                         )
 
                 # -------------------------------------------------
@@ -4559,10 +4689,12 @@ def register_device(
                         device_name,
                         local_ip,
                         tunnel_url,
+                        device_type,
                         last_seen
                     )
                     VALUES (
                         %s, %s, %s, %s, %s,
+                        %s,
                         CURRENT_TIMESTAMP
                     )
 
@@ -4572,6 +4704,7 @@ def register_device(
                         device_name = EXCLUDED.device_name,
                         local_ip = EXCLUDED.local_ip,
                         tunnel_url = EXCLUDED.tunnel_url,
+                        device_type = EXCLUDED.device_type,
                         last_seen = CURRENT_TIMESTAMP,
                         status = 'active'
                     WHERE
@@ -4585,6 +4718,7 @@ def register_device(
                         device.device_name,
                         device.local_ip,
                         device.tunnel_url,
+                        device_type,
                     ),
                 )
 
@@ -4715,13 +4849,13 @@ def list_devices(
     with get_db() as conn:
 
         with conn.cursor() as cursor:
-
             cursor.execute(
                 """
                 SELECT
                     id,
                     device_id,
                     device_name,
+                    device_type,
                     local_ip,
                     tunnel_url,
                     status,
@@ -4893,6 +5027,7 @@ def reactivate_device(
                             user_id = %s
                             AND device_id != %s
                             AND status = 'active'
+                            AND device_type = 'laptop'
                         """,
                         (
                             user_id,
@@ -4911,8 +5046,9 @@ def reactivate_device(
                         raise HTTPException(
                             status_code=403,
                             detail=(
-                                "Basic plan supports one active laptop "
-                                "only. Revoke the other laptop first."
+                                "Basic plan supports one active laptop only. "
+                                "Revoke your other laptop in your device "
+                                "list, then try again."
                             ),
                         )
 
