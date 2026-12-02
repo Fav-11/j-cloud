@@ -5742,19 +5742,53 @@ def reconcile_pairing_identity() -> bool:
         db.close()
 
 
+def _is_device_identity(value) -> bool:
+    """True when [value] is a laptop device identity, not stray file contents.
+
+    The persisted identity is minted as ``laptop-<hex>`` and the online
+    backend stores whatever string it is sent. One predicate decides this
+    for both accessors below, so a corrupted ``.device_id`` cannot be
+    trusted by one path and refused by the other.
+
+    A bare ``laptop-`` is not an identity: it has no id part. Requiring a
+    non-empty suffix matters because the online backend rejects a value
+    with no suffix, and a laptop that kept presenting one would never
+    reconcile. The charset is deliberately not checked here - the backend
+    is the gate for what may be stored, and legacy ids that predate this
+    predicate must still be readable locally.
+    """
+
+    return (
+        isinstance(value, str)
+        and value.startswith("laptop-")
+        and len(value) > len("laptop-")
+    )
+
+
 def get_or_create_device_id() -> str:
 
     existing = _read_secret(DEVICE_ID_FILE)
 
-    if existing:
+    # A present-but-corrupt file is not an identity. Falling through lets
+    # reconcile_pairing_identity() recover the real token from unambiguous
+    # local DB state instead of handing stray bytes to the online backend.
+    if _is_device_identity(existing):
 
         return existing
+
+    if existing:
+
+        logger.warning(
+            "Ignoring a corrupted laptop device identity in %s; "
+            "reconciling identity instead.",
+            DEVICE_ID_FILE,
+        )
 
     if reconcile_pairing_identity():
 
         recovered = _read_secret(DEVICE_ID_FILE)
 
-        if recovered:
+        if _is_device_identity(recovered):
 
             return recovered
 
@@ -5786,7 +5820,7 @@ def get_persisted_device_id() -> str | None:
     Used by renewal flow where device identity must already exist.
     """
     existing = _read_secret(DEVICE_ID_FILE)
-    if existing and isinstance(existing, str) and existing.startswith("laptop-"):
+    if _is_device_identity(existing):
         return existing
     return None
 

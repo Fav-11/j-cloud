@@ -267,6 +267,45 @@ class DeviceAccountLifecycleTests(unittest.TestCase):
         self.assertIn("status = 'active'", count_sql)
         self.assertEqual(count_params, (7, "laptop-stable"))
 
+    def test_malformed_device_id_is_refused_before_any_database_work(self):
+        """A corrupted local identity must not become a device row."""
+        connection = _Connection(plan=_basic_plan(), register_rowcount=1)
+
+        with self.assertRaises(backend.HTTPException) as raised:
+            self._register(connection, _device("garbage-not-laptop-prefix"))
+
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertEqual(connection.log, [])
+        self.assertFalse(connection.committed)
+
+    def test_device_id_must_be_a_known_class_with_an_alphanumeric_suffix(self):
+        for value in (
+            "laptop-",
+            "-abc",
+            "laptop-bad suffix",
+            "laptop-" + "a" * 64,
+            "phone_underscore",
+            "sqlite:///j_cloud.db",
+        ):
+            with self.subTest(device_id=value):
+                connection = _Connection(plan=_basic_plan(), register_rowcount=1)
+
+                with self.assertRaises(backend.HTTPException) as raised:
+                    self._register(connection, _device(value))
+
+                self.assertEqual(raised.exception.status_code, 400)
+                self.assertEqual(connection.log, [])
+
+    def test_phone_identity_is_still_accepted(self):
+        connection = _Connection(plan=_basic_plan(), register_rowcount=1)
+
+        result = self._register(
+            connection, _device("phone-1a2b3c4d", device_type="phone")
+        )
+
+        self.assertEqual(result["device_id"], "phone-1a2b3c4d")
+        self.assertTrue(connection.committed)
+
     def test_basic_genuinely_different_second_laptop_is_rejected(self):
         connection = _Connection(
             plan=_basic_plan(),

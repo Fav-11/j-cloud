@@ -123,6 +123,44 @@ def _normalize_device_type(value):
         )
     return candidate
 
+
+# Longest legitimate id seen from either client is well under this. The cap
+# keeps stray file contents from being stored as a device identity.
+MAX_DEVICE_ID_LENGTH = 64
+
+
+def _normalize_device_id(value):
+    """Accept only a well-formed ``<class>-<suffix>`` device identity.
+
+    ``devices.device_id`` is ``TEXT UNIQUE NOT NULL`` and a row is created for
+    whatever the client sends, so an unvalidated value that is not an identity
+    at all (a corrupted local ``.device_id``, or any other stray string) would
+    become a real device - possibly consuming the Basic laptop slot under an id
+    that no later reconciliation can match. Both known clients prefix their ids
+    with the device class: laptops mint ``laptop-<hex>`` (``server.py``
+    ``get_or_create_device_id``) and phones ``phone-<base36>``
+    (``relay_service.dart``). Requiring one of those prefixes plus an ASCII
+    alphanumeric suffix rejects everything else without excluding any id an
+    existing client can send. The prefix is not required to match
+    ``device_type``: the class is decided by that separately validated field.
+    """
+    candidate = str(value or "").strip()
+    prefix, _, suffix = candidate.partition("-")
+
+    if (
+        1 <= len(candidate) <= MAX_DEVICE_ID_LENGTH
+        and prefix in ALLOWED_DEVICE_TYPES
+        and suffix
+        and suffix.isascii()
+        and suffix.isalnum()
+    ):
+        return candidate
+
+    raise HTTPException(
+        status_code=400,
+        detail="device_id must be 'laptop-<id>' or 'phone-<id>'.",
+    )
+
 # Seven-day full-access trial for accounts created after rollout.
 # Written once at account creation; never reset by login or reinstall.
 TRIAL_DURATION_DAYS = 7
@@ -4571,6 +4609,10 @@ def register_device(
     # value is a 400, never a silent fallback that would widen the
     # limit accounting.
     device_type = _normalize_device_type(device.device_type)
+
+    # Likewise the id: a value that is not a device identity must never
+    # reach the upsert. Checked before the connection is opened.
+    device.device_id = _normalize_device_id(device.device_id)
 
     logger.info(
         "DEVICE REGISTER RECEIVED: device_id=%s tunnel_url=%s local_ip=%s"

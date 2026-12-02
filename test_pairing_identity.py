@@ -413,6 +413,48 @@ class PairingIdentityTest(unittest.TestCase):
         self.assertFalse(res.json()["paired"])
         self.assertIsNone(self._read_device_file())
 
+    def test_corrupted_device_identity_is_reconciled_not_returned(self):
+        """A present-but-corrupt .device_id is never handed out as identity.
+
+        get_or_create_device_id() used to return any non-empty value, so a
+        corrupted file reached the online backend as this laptop's id. The
+        renewal path was safe only because get_persisted_device_id()
+        validated. Both accessors now share one predicate.
+        """
+        user_id = self._add_user()
+        device_pk = self._add_device(user_id, "laptop-reconcile1")
+        self._add_session(user_id, device_pk)
+
+        for corrupt in ("garbage-not-laptop-prefix", "laptop-"):
+            with self.subTest(device_id=corrupt):
+                server._write_secret(
+                    server.DEVICE_ID_FILE,
+                    corrupt,
+                    allow_unprotected=True,
+                )
+
+                self.assertEqual(
+                    server.get_or_create_device_id(), "laptop-reconcile1"
+                )
+                self.assertEqual(self._read_device_file(), "laptop-reconcile1")
+
+    def test_corrupted_identity_without_evidence_mints_a_valid_id(self):
+        """Corruption is not an identity: with no pairing evidence, mint one."""
+        for corrupt in ("garbage-not-laptop-prefix", "laptop-"):
+            with self.subTest(device_id=corrupt):
+                server._write_secret(
+                    server.DEVICE_ID_FILE,
+                    corrupt,
+                    allow_unprotected=True,
+                )
+
+                device_id = server.get_or_create_device_id()
+
+                self.assertTrue(device_id.startswith("laptop-"))
+                self.assertGreater(len(device_id), len("laptop-"))
+                self.assertNotEqual(device_id, corrupt)
+                self.assertEqual(self._read_device_file(), device_id)
+
 
     def test_08_authorized_repair_transfers_active_device_and_revokes_sessions(self):
         old_user = self._add_user("deleted-owner")
