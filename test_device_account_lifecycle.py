@@ -108,6 +108,7 @@ class _Cursor:
         register_rowcount=1,
         reactivate_rowcount=1,
         device_status="active",
+        device_type="laptop",
         devices_for_deletion=None,
     ):
         self.log = log
@@ -122,6 +123,7 @@ class _Cursor:
         self.register_rowcount = register_rowcount
         self.reactivate_rowcount = reactivate_rowcount
         self.device_status = device_status
+        self.device_type = device_type
         self.devices_for_deletion = list(devices_for_deletion or [])
         self.rowcount = 0
         self._one = None
@@ -150,8 +152,12 @@ class _Cursor:
             }
         elif "SELECT id FROM users WHERE id = %s FOR UPDATE" in sql:
             self._one = {"id": params[0]}
-        elif "SELECT device_id, status FROM devices" in sql and "FOR UPDATE" in sql:
-            self._one = {"device_id": params[0], "status": self.device_status}
+        elif "SELECT device_id, status, device_type FROM devices" in sql and "FOR UPDATE" in sql:
+            self._one = {
+                "device_id": params[0],
+                "status": self.device_status,
+                "device_type": self.device_type,
+            }
         elif "UPDATE devices SET status = 'active'" in sql:
             self.rowcount = self.reactivate_rowcount
         elif "SELECT COUNT(*) AS device_count FROM devices" in sql:
@@ -630,6 +636,51 @@ class BasicDeviceTypeScopeTests(unittest.TestCase):
         self.assertFalse(
             any(
                 "UPDATE devices SET status = 'active'" in sql
+                for sql, _ in connection.log
+            )
+        )
+
+    def test_phone_registration_is_not_blocked_by_an_active_laptop(self):
+        """A phone never occupies the laptop slot, so it cannot be refused by it.
+
+        The Basic guard exists to keep a second LAPTOP out. Applying it to a
+        phone registration refused the account's own phone whenever its one
+        laptop was active, with a message telling the user to revoke that
+        laptop - a false 403 the scoped count alone did not remove.
+        """
+        connection = _Connection(
+            plan=_basic_plan(),
+            laptop_other_devices=1,
+            register_rowcount=1,
+        )
+
+        result = self._register(connection, _device("phone-stable", "phone"))
+
+        self.assertEqual(result["device_id"], "phone-stable")
+        self.assertTrue(connection.committed)
+        self.assertFalse(
+            any(
+                "SELECT COUNT(*) AS device_count" in sql
+                for sql, _ in connection.log
+            )
+        )
+
+    def test_reactivation_of_a_phone_is_not_blocked_by_an_active_laptop(self):
+        """Reactivation follows the same class rule as registration."""
+        connection = _Connection(
+            plan=_basic_plan(),
+            laptop_other_devices=1,
+            device_status="revoked",
+            device_type="phone",
+        )
+
+        result = self._reactivate(connection, "phone-revoked")
+
+        self.assertEqual(result["reactivated"], True)
+        self.assertTrue(connection.committed)
+        self.assertFalse(
+            any(
+                "SELECT COUNT(*) AS device_count" in sql
                 for sql, _ in connection.log
             )
         )

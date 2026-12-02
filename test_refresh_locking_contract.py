@@ -99,8 +99,12 @@ class _Cursor:
         self._all = []
         if "SELECT id, email, username FROM users" in sql:
             self._one = {"id": 7, "email": "owner@example.com", "username": "owner"}
-        elif "SELECT device_id, status FROM devices" in sql:
-            self._one = {"device_id": "laptop-1", "status": "active"}
+        elif "SELECT device_id, status, device_type FROM devices" in sql:
+            self._one = {
+                "device_id": "laptop-1",
+                "status": "active",
+                "device_type": "laptop",
+            }
         elif "SELECT rt.user_id, rt.device_id, rt.family_id" in sql:
             self._one = dict(self.session)
         elif "SELECT user_id FROM phone_sessions" in sql:

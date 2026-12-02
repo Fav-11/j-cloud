@@ -1547,7 +1547,7 @@ def _lock_device_for_mutation(cursor, user_id: int, device_id: str):
     user = _lock_user_key_share(cursor, user_id)
     cursor.execute(
         """
-        SELECT device_id, status
+        SELECT device_id, status, device_type
         FROM devices
         WHERE device_id = %s AND user_id = %s
         FOR UPDATE
@@ -4644,7 +4644,12 @@ def register_device(
                 # second laptop.
                 # -------------------------------------------------
 
-                if plan == "Basic":
+                # The limit is defined on laptops, so it applies only when the
+                # incoming device is one. A phone registration never adds a
+                # laptop and must not be refused because the account's one
+                # Basic laptop is active - that produced a false 403 telling
+                # the user to revoke the very laptop they were using.
+                if plan == "Basic" and device_type == DEVICE_TYPE_LAPTOP:
 
                     cursor.execute(
                         """
@@ -5017,7 +5022,13 @@ def reactivate_device(
 
                 plan = plan_result["plan"]
 
-                if plan == "Basic":
+                # Same rule as registration: reactivating a phone does not
+                # occupy the laptop slot, so an active laptop must not block
+                # it. A pre-0016 row (no column) defaults to 'laptop', the
+                # stricter reading.
+                reactivating_type = device.get("device_type") or DEVICE_TYPE_LAPTOP
+
+                if plan == "Basic" and reactivating_type == DEVICE_TYPE_LAPTOP:
 
                     cursor.execute(
                         """

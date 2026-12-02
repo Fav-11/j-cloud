@@ -174,10 +174,12 @@ class _FakeCursor:
         if "SELECT id, email, username FROM users" in sql:
             self._one = {"id": USER["user_id"], "email": USER["email"], "username": USER["username"]}
             return
-        if "SELECT device_id, status FROM devices" in sql:
+        if "SELECT device_id, status, device_type FROM devices" in sql:
             row = fake.devices.get(params[0])
             if row and row["user_id"] == params[1]:
-                self._one = dict(row)
+                picked = dict(row)
+                picked.setdefault("device_type", "laptop")
+                self._one = picked
             return
         if "FROM jcloud_recovery.attempts" in sql and "pairing_session_id = %s" in sql:
             for attempt in fake.attempts.values():
