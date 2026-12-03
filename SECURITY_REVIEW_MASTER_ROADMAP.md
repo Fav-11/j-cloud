@@ -1950,6 +1950,13 @@ Recorded 2026-12-01 from the Stage 3 investigation. As with §12.6, "present in 
 - **Reproducibility:** 25 of 26 suites are now tracked. The hermetic sweep is **429 tests** (432 minus the live probe); all of them run without a database, network or server startup.
 - **Exclusions:** test files only; no source, migration, deployment or push. The untracked documentation (`AGENTS.md`, `STAGE6_REGRESSION_REVIEW.md`, the Stage 4 findings) is unchanged.
 
+### 2026-12-03 (later still) — live connection probe gated behind JCLOUD_LIVE_PROBE and tracked
+
+- **Change:** `test_connection_stability.py` is now tracked. Under pytest its three probes are skipped unless `JCLOUD_LIVE_PROBE=1`; a direct `python test_connection_stability.py` still runs the full diagnostic, because that invocation is an explicit request for it.
+- **Measured here:** default `pytest -q test_connection_stability.py` → **3 skipped in 0.59 s**, no network; `JCLOUD_LIVE_PROBE=1 --collect-only` → **3 tests collected**; `py_compile` clean. The probes still return tuples, so even when opted in pytest records a pass — the printed summary is the result, as the docstring now says.
+- **Effect:** all **26** suites are in the repository. The default sweep is **429 passed + 3 skipped**; no test touches the network, a database or server startup.
+- **Exclusions:** test file and these records only; no source, migration, deployment or push.
+
 ## 12.8 Stage 4 issue disposition register
 
 Recorded 2026-12-02 from the Stage 4 investigation, under the owner's 2026-12-02 authorization for read-only investigation only. As with §12.6 and §12.7, "present in source" is not "exercised": **no PostgreSQL instance, staging database, real account, deployed build or migration was involved**, and the execution tests this stage's claims rest on are deferred to §12.8.1. Nothing below may be read as a remediation, a live verification, or a pass. **Updated 2026-12-03:** S4-1 … S4-6 were implemented in `db0f565` after this register was written; the rows below now record that implementation, and the no-security-pass rule still applies.

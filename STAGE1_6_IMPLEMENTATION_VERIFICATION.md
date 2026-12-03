@@ -136,6 +136,12 @@ passes regardless of the probe's outcome. The reproducible count is therefore
 **429 hermetic tests across 25 tracked suites**, plus those 3 non-asserting live
 probes; the earlier 432 figure includes them.
 
+**Update (same day, later still).** The probe now carries a
+`JCLOUD_LIVE_PROBE` skip guard and is tracked: under pytest it reports
+`3 skipped` by default and contacts nothing, and `JCLOUD_LIVE_PROBE=1` collects
+all three. All 26 suites are now in the repository; the default sweep is
+**429 passed + 3 skipped**.
+
 ### 3.4 Not fixed here — the built bundle predates `HEAD`
 
 `verify_bundle_vs_head.py` **does run in this environment** (PyInstaller is
