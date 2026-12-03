@@ -276,10 +276,9 @@ source files, plus `migrations/versions` for the head):
 - `relay_client.py` and `server.py` added SQL of their own: none.
 
 So alembic head stays **0017** (`migrations/versions` ends at 0017, applied
-2026-12-02) and no migration file was written. `verify_bundle_vs_head.py` **could
-not be run here**: it imports PyInstaller, which is not installed in this
-environment (`ModuleNotFoundError: No module named 'PyInstaller'`), so the
-bundle/head equality is asserted from the versions directory, not from a run.
+2026-12-02) and no migration file was written.
+
+**Correction (2026-12-03):** `verify_bundle_vs_head.py` *does* run in this environment — PyInstaller is installed in `venv` — and it reports **MISMATCH** for `server.py` and `relay_client.py`, i.e. `dist/` predates the Stage 4/6 commit. The migration-head statement below is unaffected (head stays 0017); the bundle is stale by design, because no rebuild or deployment was authorized.
 
 **Not run here, and why:** any PostgreSQL execution (no database is available in this
 working copy, and none is needed for this stage because no schema change was
