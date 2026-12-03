@@ -35,7 +35,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.middleware.base import BaseHTTPMiddleware
 from psycopg.rows import dict_row
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 
 # =========================================================
 # Configuration
@@ -407,6 +407,21 @@ def _int_env(name: str, default: int) -> int:
             logger.warning("Invalid %s=%r; using default %s.", name, raw, default)
 
     return default
+
+
+def _bool_env(name: str, default: bool) -> bool:
+    """Read an opt-in flag. Unset or empty means `default`."""
+    raw = os.getenv(name)
+
+    if raw is None:
+        return default
+
+    value = str(raw).strip().lower()
+
+    if not value:
+        return default
+
+    return value in ("1", "true", "yes", "on")
 
 
 DB_POOL_MIN_SIZE = _int_env("DB_POOL_MIN_SIZE", 1)
@@ -1598,6 +1613,43 @@ def _lock_device_for_mutation(cursor, user_id: int, device_id: str):
     return user, device
 
 
+def _lock_devices_for_mutation(cursor, user_id: int, device_ids):
+    """Batch counterpart of _lock_device_for_mutation.
+
+    The parent account is locked first, then every named device row in
+    device_id order, so two concurrent revoke-batch calls can never
+    deadlock against each other.
+
+    Raises 404 (the same convention as revoke_device) when ANY named
+    device is not owned by this account, so the batch endpoint cannot be
+    used to probe for other users' device IDs. Returns the locked rows
+    keyed by device_id.
+    """
+    user = _lock_user_key_share(cursor, user_id)
+
+    # Deterministic order and de-duplication: the lock order below is the
+    # same no matter what order the caller sent.
+    ordered = list(dict.fromkeys(device_ids))
+
+    cursor.execute(
+        """
+        SELECT device_id, status, device_type
+        FROM devices
+        WHERE user_id = %s AND device_id = ANY(%s)
+        ORDER BY device_id
+        FOR UPDATE
+        """,
+        (user_id, sorted(ordered)),
+    )
+    owned = {row["device_id"]: row for row in cursor.fetchall()}
+
+    for device_id in ordered:
+        if device_id not in owned:
+            raise HTTPException(status_code=404, detail="Device not found.")
+
+    return user, owned
+
+
 def _lock_registration_user(cursor, user_id: int):
     """Serialize Basic-limit registration, then lock its parent account."""
     cursor.execute("SELECT pg_advisory_xact_lock(%s)", (user_id,))
@@ -2701,6 +2753,12 @@ def health():
         "service": "j-cloud-online",
         "version": app.version,
         "database": "ok" if database_ok else "unavailable",
+        # S4-4: report the relay's configured state explicitly so a
+        # relay-less deployment is visible here instead of silently
+        # answering 503 on every relay call. This is a fact about this
+        # process, never an authorization decision: /health carries no
+        # user identity and grants nothing to anyone.
+        "relay": "configured" if RELAY_SERVER_SECRET else "not_configured",
     }
 
     return JSONResponse(
@@ -4152,6 +4210,28 @@ def device_revocation_check(
                 """, (user_id,))
             account_events = cursor.fetchall()
 
+            # S4-5: best-effort retention sweep for the durable log. It
+            # runs in the transaction this laptop already opened (no new
+            # connection, no cron) and a failure is swallowed: the reads
+            # above and the response below must never depend on this
+            # delete succeeding.
+            try:
+                cursor.execute(
+                    """
+                    DELETE FROM jcloud_notify_private.revocation_events
+                    WHERE revoked_at <
+                        CURRENT_TIMESTAMP - (%s * INTERVAL '1 day')
+                    """,
+                    (REVOCATION_EVENT_RETENTION_DAYS,),
+                )
+            except Exception:
+                logger.exception(
+                    "revocation_events retention sweep failed (non-fatal) "
+                    "for user_id=%s device_id=%s",
+                    user_id,
+                    device_id,
+                )
+
     events = []
     for row in device_events:
         events.append({
@@ -4950,6 +5030,109 @@ def revoke_device(device_id: str, user: dict = Depends(get_current_user)):
             raise HTTPException(status_code=503,
                 detail="Device revocation is temporarily unavailable. Try again later.")
     return {"message": "Device revoked successfully.", "device_id": device_id}
+
+
+class DeviceRevokeBatchRequest(BaseModel):
+    # Bounded so a single call cannot ask the database to plan an
+    # unbounded device list; a caller with more devices repeats the call.
+    device_ids: list[str] = Field(..., min_length=1, max_length=100)
+
+
+@app.post("/api/v1/devices/revoke-batch")
+def revoke_devices_batch(
+    request: DeviceRevokeBatchRequest,
+    user: dict = Depends(get_current_user),
+):
+    """S4-6: revoke several of the CALLER'S OWN devices in one call.
+
+    Same rules as DELETE /api/v1/devices/{device_id}, which stays the
+    single-device path and is unchanged:
+
+      1. The caller is authenticated (get_current_user, the
+         client-facing trust domain). No relay secret is involved and
+         none is added, so no check moves to a weaker domain.
+      2. Every named device must belong to the caller. A device owned by
+         another account answers 404 for the WHOLE call, so the endpoint
+         cannot be used to probe for other users' device IDs.
+      3. The parent row is locked first, then every device row in
+         device_id order, so concurrent batches cannot deadlock.
+      4. ONE transaction revokes every named device, its refresh tokens
+         and its relay sessions - or none of them. A half-revoked batch
+         was the harm: a device left active keeps a live relay session.
+
+    An already-revoked device is a no-op, not an error, and is reported
+    in `already_revoked` so the caller can tell the two apart.
+    """
+    user_id = user["user_id"]
+
+    # S6-2: bind `owned` BEFORE the try. Its only assignment is inside the
+    # try below (from _lock_devices_for_mutation), so a failing lock query -
+    # the common database-failure mode - left it unbound and the
+    # `except Exception` handler that is supposed to answer 503 raised
+    # UnboundLocalError instead (a 500), losing both the promise in the
+    # docstring above and the log line that explains the failure. The
+    # HTTPException paths (404 for a device this account does not own, 401
+    # for a deleted account) raise before any use of `owned` and are
+    # re-raised unchanged, so this changes nothing on those paths.
+    owned: dict = {}
+
+    with get_db() as conn:
+        try:
+            with conn.cursor() as cursor:
+                _locked_user, owned = _lock_devices_for_mutation(
+                    cursor, user_id, request.device_ids
+                )
+
+                already_revoked = sorted(
+                    device_id
+                    for device_id, row in owned.items()
+                    if row["status"] == "revoked"
+                )
+
+                cursor.execute("""
+                    UPDATE devices SET status='revoked'
+                    WHERE user_id=%s AND device_id = ANY(%s)
+                    """, (user_id, list(owned)))
+                cursor.execute("""
+                    UPDATE refresh_tokens SET revoked=TRUE
+                    WHERE user_id=%s AND device_id = ANY(%s) AND revoked=FALSE
+                    """, (user_id, list(owned)))
+                cursor.execute("""
+                    UPDATE relay_sessions
+                    SET status='revoked',revoked_at=CURRENT_TIMESTAMP
+                    WHERE user_id=%s AND revoked_at IS NULL
+                      AND (phone_device_id = ANY(%s)
+                           OR laptop_device_id = ANY(%s))
+                    """, (user_id, list(owned), list(owned)))
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except Exception:
+            conn.rollback()
+            logger.exception(
+                "Batch device revocation failed for user_id=%s devices=%s",
+                user_id,
+                list(owned),
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Device revocation is temporarily unavailable. "
+                       "Try again later.",
+            )
+
+    logger.warning(
+        "Batch device revocation: user_id=%s revoked=%s already_revoked=%s",
+        user_id,
+        [d for d in owned if d not in already_revoked],
+        already_revoked,
+    )
+    return {
+        "message": "Devices revoked successfully.",
+        "device_ids": list(owned),
+        "revoked": [d for d in owned if d not in already_revoked],
+        "already_revoked": already_revoked,
+    }
 
 # =========================================================
 # Reactivate Device
@@ -6766,9 +6949,27 @@ def reconcile_pending_payment(
 # The secret is soft-required: without it the rest of the backend
 # keeps working (existing behaviour is never broken) and only the
 # relay endpoints below return 503 so the relay fails closed.
+#
+# S4-4: the owner may OPT IN to a hard requirement with
+# RELAY_REQUIRE_SECRET, which turns the warning below into a startup
+# refusal so a relay-less deployment cannot be shipped silently. The
+# default stays soft-required on purpose: the test suites import this
+# module without the secret, so an unconditional fail-closed import
+# would break every suite that runs here. Opting in never relaxes
+# anything - it only makes an unusable relay loud instead of quiet, and
+# it never turns the 503 into a 401.
 RELAY_SERVER_SECRET = (os.getenv("RELAY_SERVER_SECRET") or "").strip()
 
+RELAY_REQUIRE_SECRET = _bool_env("RELAY_REQUIRE_SECRET", False)
+
 if not RELAY_SERVER_SECRET:
+    if RELAY_REQUIRE_SECRET:
+        raise RuntimeError(
+            "RELAY_SERVER_SECRET is not set and RELAY_REQUIRE_SECRET is "
+            "enabled - refusing to start. Every relay endpoint would "
+            "answer 503; set RELAY_SERVER_SECRET or unset "
+            "RELAY_REQUIRE_SECRET."
+        )
     logger.warning(
         "RELAY_SERVER_SECRET is not set - relay endpoints are DISABLED "
         "(they will return 503). Set the env var to enable the relay."
@@ -6785,6 +6986,15 @@ RELAY_TOKEN_TTL_SECONDS = _int_env("RELAY_TOKEN_TTL_SECONDS", 120)
 # hard session cap is 8 h, so nothing revoked longer ago can be live.
 RELAY_REVOCATION_RETENTION_HOURS = _int_env(
     "RELAY_REVOCATION_RETENTION_HOURS", 24
+)
+
+# S4-5: retention for the durable revocation log. The table is
+# append-only by design and deliberately carries no FK to users, so
+# nothing else deletes from it and account deletion cannot take the
+# rows with it. This lazy sweep - triggered by a laptop poll inside the
+# transaction that read already opened, never a cron - bounds its growth.
+REVOCATION_EVENT_RETENTION_DAYS = _int_env(
+    "REVOCATION_EVENT_RETENTION_DAYS", 7
 )
 
 # Per-user cap on GENUINELY pending relay sessions. A phone losing

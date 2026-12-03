@@ -5742,6 +5742,13 @@ def reconcile_pairing_identity() -> bool:
         db.close()
 
 
+# S6-3: mirror of the online backend's MAX_DEVICE_ID_LENGTH
+# (online_backend.py). The laptop does not import that module; it restates
+# the bound so an id the backend will refuse can be recognised locally and
+# re-minted instead of being trusted forever.
+_DEVICE_ID_MAX_LENGTH = 64
+
+
 def _is_device_identity(value) -> bool:
     """True when [value] is a laptop device identity, not stray file contents.
 
@@ -5753,15 +5760,31 @@ def _is_device_identity(value) -> bool:
     A bare ``laptop-`` is not an identity: it has no id part. Requiring a
     non-empty suffix matters because the online backend rejects a value
     with no suffix, and a laptop that kept presenting one would never
-    reconcile. The charset is deliberately not checked here - the backend
-    is the gate for what may be stored, and legacy ids that predate this
-    predicate must still be readable locally.
+    reconcile.
+
+    S6-3: the rule below mirrors the online backend's ``_normalize_device_id``
+    (online_backend.py) for laptop ids - a ``laptop-`` prefix, a non-empty
+    ASCII alphanumeric suffix, and at most ``_DEVICE_ID_MAX_LENGTH``
+    characters. The old laxer rule (prefix plus any non-empty suffix, any
+    length) accepted ids the backend answers 400 to: such an id was trusted
+    locally forever and refused forever, with no self-repair. Requiring the
+    same set the backend requires makes "accepted here" and "storable
+    online" one set, so an id that can never register falls through to
+    reconciliation and a re-mint - the path a clearly corrupt id already
+    takes - instead of wedging the laptop. This moves the predicate towards
+    the stricter of the two domains, never away from it.
     """
 
+    if not isinstance(value, str) or not value.startswith("laptop-"):
+        return False
+
+    suffix = value[len("laptop-") :]
+
     return (
-        isinstance(value, str)
-        and value.startswith("laptop-")
-        and len(value) > len("laptop-")
+        bool(suffix)
+        and suffix.isascii()
+        and suffix.isalnum()
+        and len(value) <= _DEVICE_ID_MAX_LENGTH
     )
 
 
@@ -6327,6 +6350,16 @@ def _refresh_online_access_token_locked() -> bool:
 
         if not new_token:
             logger.warning("Online backend did not return " "a new access token.")
+            # S6-1: a 200 whose body carries no token is a backend or
+            # proxy contract failure, not a refusal that can never
+            # succeed. Record it as a distinct sentinel so the
+            # revocation branch in check_revocation_events() does not
+            # read "no failure recorded" as "this grant is gone" and
+            # sign the laptop out on a deployment bug or a truncated
+            # proxy response. -1 cannot be confused with a real HTTP
+            # status or with (0, 0) (transport failure), so the laptop
+            # keeps its entitlement and retries on the next tick.
+            _last_refresh_failure = (-1, 0)
             return False
 
         # D54: the old refresh token is now spent online. Keep the
@@ -10913,8 +10946,57 @@ def _check_revocation_events(timeout: float = 10) -> bool:
         if refresh_online_access_token():
             response = get()
         else:
+            # S4-2: a 401 here means this laptop's access token is
+            # dead. The refresh that would replace it was refused, so
+            # the only remaining question is WHY - and only two of the
+            # answers mean the laptop is no longer entitled.
+            #
+            # A 401/403 from the refresh endpoint (or having no refresh
+            # token to present at all) is a refusal that can never
+            # succeed: that laptop's grant is gone and waiting 5 more
+            # minutes to re-learn it only leaves it online meanwhile.
+            #
+            # Anything else - 429 lockout, or a transport failure with
+            # the backend unreachable (_last_refresh_failure[0] == 0) -
+            # is NOT revocation, so it is still left alone: the laptop
+            # keeps its entitlement and retries on the next tick.
+            # S6-1: `refresh_status is None` alone must NOT revoke. Two
+            # different situations used to look identical here: "we never
+            # presented a refresh token, so this can never succeed" and
+            # "the refresh ran and the backend answered something that
+            # was not a refusal" (a malformed 200 - sentinel (-1, 0)).
+            # Only the first is permanent. A backend contract failure,
+            # a 429 lockout or an unreachable backend leaves the laptop
+            # paired and retries on the next tick, which is what S4-2
+            # intended.
+            refresh_status = None
+            if _last_refresh_failure is not None:
+                refresh_status = _last_refresh_failure[0]
+
+            if refresh_status in (401, 403) or (
+                refresh_status is None and not _online_refresh_token
+            ):
+                logger.warning(
+                    "Revocation check: access token refused and the refresh "
+                    "cannot succeed (status=%s) for device_id=%s",
+                    refresh_status,
+                    device_id,
+                )
+                _handle_revocation(
+                    device_id,
+                    kind="token_refresh_refused",
+                    reason=(
+                        "the online account refused to refresh this laptop's "
+                        "access token"
+                    ),
+                )
+                return True
+
             logger.warning(
-                "Unable to refresh online access token while checking revocation events."
+                "Unable to refresh online access token while checking "
+                "revocation events (status=%s); not treating it as "
+                "revocation.",
+                refresh_status,
             )
             return False
 
@@ -10924,7 +11006,11 @@ def _check_revocation_events(timeout: float = 10) -> bool:
             "Revocation check: device not found (404) for device_id=%s",
             device_id,
         )
-        _handle_revocation(device_id)
+        _handle_revocation(
+            device_id,
+            kind="account_deleted",
+            reason="the online account no longer has this device",
+        )
         return True
 
     if response.status_code != 200:
@@ -10939,6 +11025,8 @@ def _check_revocation_events(timeout: float = 10) -> bool:
         data = response.json()
         if data.get("revoked"):
             events = data.get("events", [])
+            reason = ""
+            kind = "device_revoked"
             for event in events:
                 logger.warning(
                     "REVOCATION EVENT DETECTED: device_id=%s kind=%s reason=%s revoked_at=%s",
@@ -10947,7 +11035,13 @@ def _check_revocation_events(timeout: float = 10) -> bool:
                     event.get("reason"),
                     event.get("revoked_at"),
                 )
-            _handle_revocation(device_id)
+                # The first event is the one that ends the laptop right
+                # now; keep its kind and reason for the tray toast.
+                if not reason and event.get("reason"):
+                    reason = event.get("reason")
+                if event.get("kind"):
+                    kind = event.get("kind")
+            _handle_revocation(device_id, kind=kind, reason=reason)
             return True
     except Exception as e:
         logger.warning("Failed to parse revocation check response: %s", e)
@@ -10956,7 +11050,29 @@ def _check_revocation_events(timeout: float = 10) -> bool:
     return False
 
 
-def _handle_revocation(device_id: str) -> None:
+def _revocation_tray_message(kind: str, reason: str) -> str:
+    """One plain sentence for the tray: what happened, what the laptop did."""
+    if kind == "account_deleted":
+        message = (
+            "This J-Cloud account was closed, so the laptop has been "
+            "signed out and its relay connections dropped."
+        )
+    elif kind == "token_refresh_refused":
+        message = (
+            "The online account refused to refresh this laptop's access, "
+            "so it has been signed out and its relay connections dropped."
+        )
+    else:
+        message = (
+            "This laptop was revoked, so it has been signed out and its "
+            "relay connections dropped."
+        )
+    if reason:
+        message = f"{message} Reason: {reason}"
+    return message
+
+
+def _handle_revocation(device_id: str, kind: str = "device_revoked", reason: str = "") -> None:
     """Handle detected revocation - invalidate local state."""
     # Clear cached device status so it can't be resurrected
     _clear_device_status(device_id)
@@ -10985,6 +11101,25 @@ def _handle_revocation(device_id: str) -> None:
         db.rollback()
     finally:
         db.close()
+
+    # S4-1: the relay client polls for phone sessions on this laptop's
+    # own grant. It must not outlive the grant, so stop it here: its
+    # poll loop ends and every live relay socket is cancelled, whose
+    # finally block closes the socket. Without this the phone's
+    # already-paired session would keep bridging until the relay's own
+    # entitlement re-check noticed - after more traffic had flowed.
+    try:
+        from relay_client import stop_relay_client
+
+        stop_relay_client()
+    except Exception as e:
+        logger.warning("Could not stop the relay client on revocation: %s", e)
+
+    # The user sees the WHY, not just that sync stopped.
+    try:
+        _notify_tray(_revocation_tray_message(kind, reason), "J-Cloud")
+    except Exception as e:
+        logger.warning("Could not show the revocation notification: %s", e)
 
 
 def _presence_loop() -> None:

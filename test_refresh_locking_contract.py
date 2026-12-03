@@ -36,6 +36,7 @@ LOCKED_WRITERS = {
     "register_device": "_lock_registration_user",
     "delete_account": "_lock_account_for_deletion",
     "recovery_step_perform": "_lock_device_for_mutation",
+    "revoke_devices_batch": "_lock_devices_for_mutation",
 }
 LOW_LEVEL_HELPERS = {"create_refresh_token", "_issue_rotated_refresh_token", "_revoke_family"}
 
@@ -223,6 +224,38 @@ class LockingContractTests(unittest.TestCase):
         self.assertLess(body.index("FROM users"), body.index("FROM devices"))
         self.assertRegex(body, r"ORDER BY device_id\s+FOR UPDATE")
         self.assertLess(body.index("FOR UPDATE"), body.index("ORDER BY device_id"))
+
+    def test_batch_revocation_locks_user_then_devices_in_device_id_order(self):
+        """S4-6: the batch route takes the same locks, in the same order.
+
+        The batch writer is registered with its own helper because it
+        locks SEVERAL device rows, not one: the parent account first,
+        then every named device sorted by device_id, so two concurrent
+        batches for the same account can never deadlock against each
+        other. The lock must still precede the first write.
+        """
+        helper = self.functions["_lock_devices_for_mutation"]
+        self.assertLess(
+            helper.index("_lock_user_key_share("), helper.index("FOR UPDATE")
+        )
+        # The device rows are taken in a deterministic order, and the parent
+        # account is locked before the first of them.
+        self.assertRegex(helper, r"ORDER BY device_id\s+FOR UPDATE")
+        self.assertLess(
+            helper.index("ORDER BY device_id"), helper.index("FOR UPDATE")
+        )
+        self.assertIn("WHERE user_id = %s AND device_id = ANY(%s)", helper)
+
+        route = self.functions["revoke_devices_batch"]
+        lock = route.index("_lock_devices_for_mutation(")
+        self.assertLess(
+            lock,
+            route.index("UPDATE devices SET status='revoked'"),
+        )
+        self.assertLess(
+            route.index("UPDATE refresh_tokens SET revoked=TRUE"),
+            route.index("UPDATE relay_sessions"),
+        )
 
     def test_refresh_locks_before_locked_reread_and_rotation(self):
         body = self.functions["refresh_access_token"]

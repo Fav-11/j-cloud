@@ -372,6 +372,7 @@ class RelayClient:
         ) != "1"
 
         self._active_tasks: set[asyncio.Task] = set()
+        # Handles stopped here are never restarted: revocation is final.
         # session_id -> task, so a poll can never start a SECOND join
         # for a session that is already being joined.
         self._session_tasks: dict[str, asyncio.Task] = {}
@@ -422,6 +423,14 @@ class RelayClient:
         )
         self._poll_delay = self._poll_interval
 
+        # S4-1: set when this laptop is told it is no longer entitled
+        # (revocation, account deletion, or a refresh refusal that can
+        # never succeed). Ends the poll loop so no new session is joined.
+        # The loop the client runs on is retained alongside it, so a
+        # plain thread (the presence/revocation check) can stop it.
+        self._stop_event = asyncio.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
     # ------------------------- lifecycle ---------------------------
 
     async def run(self) -> None:
@@ -431,7 +440,9 @@ class RelayClient:
             self._local_port,
         )
 
-        while True:
+        self._loop = asyncio.get_running_loop()
+
+        while not self._stop_event.is_set():
             try:
                 await self._poll_once()
             except asyncio.CancelledError:
@@ -447,7 +458,57 @@ class RelayClient:
             # towards _poll_max_interval, and the jitter stops every
             # laptop on the account from polling in synchronized bursts
             # after a backend hiccup.
-            await asyncio.sleep(self._current_poll_delay())
+            #
+            # Waiting on the stop event keeps the same interval, but a
+            # revocation now ends the wait immediately instead of
+            # leaving the laptop relay-capable for the rest of the poll
+            # delay.
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(), timeout=self._current_poll_delay()
+                )
+            except asyncio.TimeoutError:
+                pass
+
+        logger.info("Relay client stopped.")
+
+    def request_stop(self) -> None:
+        """Stop this client and drop its relay sockets from another thread.
+
+        The laptop calls this when it learns it is no longer entitled
+        (S4-1). Safe to call from a plain thread and more than once. It
+        does two things, both on the client's own loop:
+
+          1. set the stop event, which ends the poll loop so no session
+             is joined or polled again; and
+          2. cancel every live session task, whose finally block closes
+             the relay socket - that is what ends this laptop's relay
+             access now, rather than when the relay next re-checks it.
+
+        If the client never started, the event is set directly: run()
+        checks it before its first poll and there are no tasks to
+        cancel.
+        """
+
+        loop = self._loop
+
+        if loop is None or loop.is_closed():
+            self._stop_event.set()
+            return
+
+        try:
+            loop.call_soon_threadsafe(self._apply_stop)
+        except RuntimeError:
+            # The loop shut down between the check and the hand-off.
+            self._stop_event.set()
+
+    def _apply_stop(self) -> None:
+        """Set the stop event on the client's loop; never called directly."""
+
+        self._stop_event.set()
+
+        for task in [t for t in self._active_tasks if not t.done()]:
+            task.cancel()
 
     def _note_poll_success(self) -> None:
         self._poll_delay = self._poll_interval
@@ -1233,6 +1294,23 @@ class RelayClient:
                     close_stream(stream_id)
 
 
+_ACTIVE_CLIENT: RelayClient | None = None
+
+
+def stop_relay_client() -> None:
+    """Stop the running relay client, if any. Idempotent.
+
+    The laptop calls this when it learns it is no longer entitled
+    (S4-1). It is safe from a plain thread and from a loop that was
+    never started: request_stop() handles both.
+    """
+
+    client = _ACTIVE_CLIENT
+
+    if client is not None:
+        client.request_stop()
+
+
 def start_relay_client(
     *,
     backend_url: str,
@@ -1263,5 +1341,9 @@ def start_relay_client(
         tls_insecure=os.getenv("RELAY_TLS_INSECURE", "0") == "1",
         e2e_enabled=os.getenv("RELAY_E2E_DISABLED", "0") != "1",
     )
+
+    global _ACTIVE_CLIENT
+
+    _ACTIVE_CLIENT = client
 
     return asyncio.ensure_future(client.run())
