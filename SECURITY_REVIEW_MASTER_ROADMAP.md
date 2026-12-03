@@ -1942,6 +1942,14 @@ Recorded 2026-12-01 from the Stage 3 investigation. As with §12.6, "present in 
 - **Deliberately not built:** E-3's `client_version` gate. No released client sends the field and no floor is determinable, so enabling it now would refuse every pairing; the roadmap records building it as unauthorized package work. Its definition of done is the first recovery-capable release.
 - **Exclusions:** no source, test, migration, commit, push or deployment change; this entry and the branch-status text are working-tree documentation changes.
 
+### 2026-12-03 (later) — hermetic test suites tracked; one live probe left out
+
+- **What was asked:** track the remaining untracked test suites so the sweep is reproducible from a clean checkout.
+- **Tracked:** `test_auto_start`, `test_firewall_rules`, `test_local_renewal`, `test_relay_join_policy`, `test_relay_session_lifecycle`, `test_require_auth_failures`, `test_s4_verification`, `test_sandbox_root` and `test_startup_notification` (176 tests), with `test_system_status` added in `07c6740`. Each was audited for machine paths and secrets (none: the `C:\Users\…` strings are parser fixtures) and re-run as the exact file committed: **all green**.
+- **Excluded, deliberately:** `test_connection_stability.py`. It is a live diagnostic, not a test — it calls `j-cloud-online.fastapicloud.dev` and `13.51.64.177:7700` and its `test_*` functions return tuples, so pytest reports three passes whatever happens. Tracking it would add network dependence and a false result; it stays a manual probe until someone adds an opt-in guard.
+- **Reproducibility:** 25 of 26 suites are now tracked. The hermetic sweep is **429 tests** (432 minus the live probe); all of them run without a database, network or server startup.
+- **Exclusions:** test files only; no source, migration, deployment or push. The untracked documentation (`AGENTS.md`, `STAGE6_REGRESSION_REVIEW.md`, the Stage 4 findings) is unchanged.
+
 ## 12.8 Stage 4 issue disposition register
 
 Recorded 2026-12-02 from the Stage 4 investigation, under the owner's 2026-12-02 authorization for read-only investigation only. As with §12.6 and §12.7, "present in source" is not "exercised": **no PostgreSQL instance, staging database, real account, deployed build or migration was involved**, and the execution tests this stage's claims rest on are deferred to §12.8.1. Nothing below may be read as a remediation, a live verification, or a pass. **Updated 2026-12-03:** S4-1 … S4-6 were implemented in `db0f565` after this register was written; the rows below now record that implementation, and the no-security-pass rule still applies.

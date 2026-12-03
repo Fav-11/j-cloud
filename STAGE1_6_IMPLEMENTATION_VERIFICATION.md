@@ -126,6 +126,16 @@ Consequences:
 - Committing them is a repository decision, not a verification step, so it is
   reported rather than done.
 
+**Update 2026-12-03 (later).** Ten of those eleven suites are now tracked
+(`07c6740` plus the follow-up test commit): all except
+`test_connection_stability.py`, which is deliberately left out because it is not
+a hermetic test. It probes the live backend and relay
+(`j-cloud-online.fastapicloud.dev`, `13.51.64.177:7700`) and its three
+`test_*` functions return `(bool, message)` tuples, so pytest reports three
+passes regardless of the probe's outcome. The reproducible count is therefore
+**429 hermetic tests across 25 tracked suites**, plus those 3 non-asserting live
+probes; the earlier 432 figure includes them.
+
 ### 3.4 Not fixed here — the built bundle predates `HEAD`
 
 `verify_bundle_vs_head.py` **does run in this environment** (PyInstaller is
