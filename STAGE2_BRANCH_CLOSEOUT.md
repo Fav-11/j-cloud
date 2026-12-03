@@ -13,6 +13,44 @@ in §5. Nothing was deployed, committed, pushed or migrated by this audit.
 
 ---
 
+## 5.1 Owner instruction 2026-12-03 — the second-device verification is discarded
+
+The owner directed: "discard the second device verification test, and complete
+the stages remaining action, whether deployment or implementation etc."
+
+**What that changes, and what it does not.** The interactive two-device check is
+no longer an obligation for 2B-1R and 2BR. It was never a code gap — §2.2 item 2
+and §3.2 item 3 both said "a single laptop cannot produce that evidence" — so
+discarding it removes a blocked item, not a risk that was covered. What the
+discard does **not** do:
+
+1. **It does not strengthen the evidence.** The interlock is still proven only by
+   the three local tests in `test_pairing_identity.py` (`test_24`…`test_26`)
+   against faked connections, plus the one laptop deployment. Two real devices
+   remain unrun. Any statement that the deployed build handles overlapping
+   pairing across devices correctly would be unverified.
+2. **It does not touch the phone-side items** in §3.2 (expiry prompt, Resume
+   timeout, phone-repo fixes). Those are in `my_cloud_app`, which is not in this
+   working copy.
+3. **It does not start a release.** §2.2 item 4 stands: 2B-1R's obligations are
+   release obligations, so the branch closes when a release carrying A/B/C
+   ships — a signing, store-upload and rollout path that is out of reach here.
+4. **It does not change E-3.** The gate stays deliberately unbuilt; enabling it
+   now would refuse every pairing.
+
+So the branch is closed for the reason the owner gave, with the reasoning above
+recorded rather than the item quietly deleted. The register text was updated to
+say the test is discarded instead of outstanding: the two branch-status rows in
+the branch table, the two decision-log rows that stated it as still unrun
+(*Remaining retry-policy and phone error/recovery UX* and *Cross-device/global
+pairing overlap*),and the 2026-12-03 close-out entry's “Blocked, not skipped” list. Row and section names are cited rather than line numbers, because the
+line numbers move whenever this register is edited. Line 5's active-branch
+paragraph carries the discard inline, and the 2026-12-01 audit note in the same
+paragraph records the state as it was then. The deployment itself is recorded
+once, in the roadmap's §12.8.3.
+
+---
+
 ## 1. What "finished" means here
 
 A branch can only be closed on evidence. For Stage 2 the remaining acceptance
@@ -65,9 +103,12 @@ physical location.
    requires two removable volumes and verifies the bytes on the media. A
    `Win32_LogicalDisk` query returned **no DriveType=2 volumes**, so the step
    cannot run. This is the "second-copy confirmation" the roadmap says is owed.
-2. **Second-device overlap test on the deployed build.** The local interlock is
-   proven (three tests above), but the roadmap's criterion is two real devices.
-   A single laptop cannot produce that evidence.
+2. ~~**Second-device overlap test on the deployed build.**~~ **Discarded by owner
+   instruction 2026-12-03** (§5.1). The local interlock is proven by three tests;
+   the roadmap's two-removed-device criterion is withdrawn, not satisfied. Scope
+   left open by the withdrawal: cross-device presentation of `pairing_in_progress`
+   on two real clients, and Package C's interlock against a *deployed* Package B
+   client rather than the installed one.
 3. **E-3 minimum-version gate.** Deliberately **not built**:
    - no released client sends `client_version` (the laptop only forwards an
      optional field, `jcloud_pairing_recovery.py:110-121`);
@@ -105,7 +146,7 @@ physical location.
    needs the phone.
 2. **Phone Resume timeout shorter than the server work** — implemented in the
    installed build; needs an on-device timing observation.
-3. **Two-device verification on the deployed build** — needs a second device.
+3. ~~**Two-device verification on the deployed build**~~ — discarded 2026-12-03 (§5.1).
 4. **Phone-side fixes** — they live in the app repository, which is not in this
    working copy.
 5. **Second-copy media** — the same blocked step as 2B-1R §2.2.1.
@@ -131,9 +172,8 @@ physical location.
    `staging/item_zero/place_second_copy.sh E: F:`
    It re-verifies `CHECKSUMS.sha256` on the media and refuses to report success
    otherwise. Record the output.
-2. **Run the two-device check.** With the installed laptop build and a second
-   device, exercise overlapping pairing and the recovery Resume path; record the
-   status codes/codes returned and the account rows.
+2. ~~**Run the two-device check.**~~ **Discarded by owner instruction 2026-12-03**
+   (§5.1). Nothing in this repository replaced it; see the scope note in §2.2 item 2.
 3. **Observe the phone states.** Expiry prompt and Resume timeout on the
    installed build (`9ae9a93b…`), with screenshots/logs.
 
@@ -150,3 +190,7 @@ fourth, later action tied to the first recovery-capable release.
 - Changed by this audit: this document and the branch-status text in the roadmap.
   No source, test, migration, commit, push or deployment change.
 - Neither branch is claimed complete, released or security-passed.
+- **Post-script, 2026-12-03:** the "no deployment change" bullet describes this
+  audit only. Stages 4–6 were deployed to production later the same day and the
+  record is in the roadmap's §12.8.3; that deployment did not touch this
+  document's source claims, and neither branch became a security pass as a result.

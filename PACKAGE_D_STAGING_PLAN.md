@@ -360,9 +360,25 @@ so only the phone steps in §4 F remain.
 
 ## 9. Teardown and rollback
 
-Teardown (not performed): stop the disposable cluster with
-`staging/pgsql/pgsql/bin/pg_ctl -D staging\pgdata stop`, then delete `staging\`.
-The cluster is still running on `127.0.0.1:5544` as of the 2026-11-27 record.
+Teardown performed 2026-11-30, except for the final deletion of `staging\`:
+
+1. **Laptop staging instance stopped** (PID 28112, `staging/run_laptop_staging.py`,
+   started 2026-11-29 21:57). It was the last process holding the sockets the
+   installed app needs: TCP `10.205.177.210:8443` and UDP `0.0.0.0:8765`
+   (`server.py:12084` `DISCOVERY_PORT`). A graceful `taskkill /PID` was ignored,
+   so `taskkill /F /PID 28112` was used.
+2. **Local online backend** (`127.0.0.1:9123`) was already stopped.
+3. **Disposable cluster stopped** with
+   `staging/pgsql/pgsql/bin/pg_ctl.exe -D staging/pgdata -m fast stop`
+   ("waiting for server to shut down.... done / server stopped"), releasing
+   `127.0.0.1:5544`.
+4. **Verified afterwards:** TCP 8000, 8443, 9123 and 5544 and UDP 8765 are all
+   free, and no `JCloudServer.exe`, `JCloudSmoke.exe`, `cloudflared.exe` or
+   project `python`/`postgres` process remains.
+5. **`staging\` itself was NOT deleted** — that is the destructive, irreversible
+   final step of teardown (it takes `staging\pgdata`, the local pairing/recovery
+   rows and these verification logs with it) and it was left for the owner to
+   authorize.
 The **2026-11-28 throwaway Supabase project "pckg D test"** (ref
 `mszeufsvabxhluouezjn`) must also be deleted — the project, not just the rows:
 Supabase free-tier projects pause after ~7 days idle, so "just leave it" leaves

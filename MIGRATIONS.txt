@@ -47,13 +47,28 @@ that uses them, APPLIED to production on 2026-12-02):
 APPLIED on 2026-12-02 via `.\jcloud_migrate.ps1 upgrade` (0015 -> 0016 -> 0017),
 verified read-only afterwards, so production is at 0017: `devices` has the
 `device_type` column and the `phone-%` rows are backfilled. The scoped-count
-backend change is committed (`d3ff523`) but not pushed or deployed, so the running
-backend keeps the old unscoped count until that deployment.
+backend change is committed (`d3ff523`), fixed for phone re-registration in
+`2825f64`, and deployed to FastAPI Cloud on 2026-12-02 (deployment
+`6b3183ef`, app `fbba649d`), so the running backend now uses the laptop-scoped
+count. The repository is still 17 commits ahead of `origin/main`; the platform
+holds its own copy of the code, and the remote has not been updated.
+
+Deploy note: the CLI's S3 upload uses httpx's default 5s write timeout, which
+killed a 4.82 MB upload at ~3.8 MB. `staging/_deploy_prod.py` reuses the CLI's
+own deploy path with a 900s timeout; the archive is 152 files after
+`.fastapicloudignore` excludes `build/`, `dist/` and the installer.
 
 Verified on 2026-12-02:
 
 - Production, read-only: head 0017; the `phone-%` backfill has run, so pre-existing
   `phone-%` rows are typed 'phone'; RLS on, zero anon/authenticated grants.
+- Production, read-only, against the deployed build (`staging/_prod_readonly_count.ps1`):
+  the four device-holding accounts (user ids 19, 21, 22, 24) each hold one active
+  `laptop-*` row and one active `phone-*` row, so the deployed laptop-scoped predicate
+  returns 1 where the pre-`0016` unscoped count returned 2; no account has more than
+  one active laptop. Every subscription row reads Locked (`basic_owned = 0`,
+  `premium_active = 0`), so no live Basic account exists to trip the guard — that
+  path stays exercised by the disposable replay's 16/16 run below.
 - A disposable PostgreSQL 17 replay of the real 0016 and 0017 (upgrade then
   downgrade back to 0013, with a schema snapshot between): 0016 adds
   `device_type` with its CHECK, backfills a pre-0016 phone row, re-asserts RLS and
@@ -82,3 +97,11 @@ including the two F1-C guards), `test_refresh_locking_contract.py` 19, and
 Read-only at any time: `.\jcloud_migrate.ps1 verify` (security/version report) and
 `.\jcloud_migrate.ps1 current` (prints 0017). Running `upgrade` again is a no-op that
 only spends a backup and the YES prompt.
+
+Stage 4 / account-deletion lifecycle (2026-12-02): NO new migration, head stays
+0017. Every statement the change adds reuses existing columns - `devices.status` and
+`refresh_tokens.revoked`, `relay_sessions.revoked_at`/`status`/`phone_device_id`/
+`laptop_device_id` (startup initializer, RLS-locked by 0015) and
+`revocation_events` from 0013 - and it adds no CREATE/ALTER to startup code. If a
+later stage writes a column that does not exist yet, that is a migration to write
+here, not a DDL line in online_backend.py.

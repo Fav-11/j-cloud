@@ -1,6 +1,6 @@
 ## Stage 3 — Basic-plan device-limit enforcement
 
-**Status: investigation complete, and the E-6 remediation (Option A plus C's notification, decided by the owner 2026-12-01) is APPLIED and verified — see §6.** Migrations `0016`/`0017` ran on production (read-only verified at head `0017` on 2026-12-02) and the backend change set is committed (`d3ff523`); the Flutter client declares `device_type: "phone"` on registration. An end-to-end downgrade run on disposable PostgreSQL 17 (16/16 checks) then found and fixed a remaining false 403 for phone activation under Basic (F1-C, below). The findings below record the state as investigated, before the remediation. F1, F1-C and F2 are remediated and database-verified in §6; F1-B's message correction and F3's labelling correction are in source. The running production backend still needs the committed `d3ff523` deployed, and no real downgraded production account has been exercised.
+**Status: investigation complete, and the E-6 remediation (Option A plus C's notification, decided by the owner 2026-12-01) is APPLIED and verified — see §6.** Migrations `0016`/`0017` ran on production (read-only verified at head `0017` on 2026-12-02) and the backend change set is committed (`d3ff523`); the Flutter client declares `device_type: "phone"` on registration. An end-to-end downgrade run on disposable PostgreSQL 17 (16/16 checks) then found and fixed a remaining false 403 for phone activation under Basic (F1-C, below). The findings below record the state as investigated, before the remediation. F1, F1-C and F2 are remediated and database-verified in §6; F1-B's message correction and F3's labelling correction are in source. The committed backend is deployed to FastAPI Cloud (2026-12-02, deployment `j-cloud-online`, app `fbba649d`, exit 0), so the running production count is now laptop-scoped: read against production rows it returns 1 for every device-holding account where the pre-`0016` unscoped count returned 2. No production account is on Basic today (all 8 subscription rows are `Locked` with `basic_owned = 0`), so the Basic guard itself has not been exercised on a real downgraded account; the exercised Basic evidence remains the disposable PostgreSQL 17 run.
 
 **Owner decision on E-6 (2026-12-01): Option A together with C's notification.** `devices` gains a persisted
 type/role, the Basic count is scoped to laptops, the type is exposed in `list_devices`/`count_devices`, and the
@@ -77,8 +77,11 @@ PostgreSQL replay of the real `0016`/`0017` exercised the CHECK, the backfill, R
 Basic while the laptop-scoped Basic count returns 0, so the laptop still registers. The Flutter register
 POST (`relay_service.dart:585`) sends `device_type: 'phone'`, so new phone rows are typed at registration
 instead of defaulting to `'laptop'`. F1 is remediated and database-verified on that evidence. The
-endpoint-level run then exposed F1-C, now fixed. Not exercised: deploying the committed backend to
-production, and the end-to-end path with a real downgraded production account.
+endpoint-level run then exposed F1-C, now fixed. The deployment gap is closed: the committed backend was
+deployed to production on 2026-12-02 (upload completed, build finished, exit 0, app ready at
+https://j-cloud-online.fastapicloud.dev). Still unexercised: the end-to-end path on a real downgraded
+production account — no production account holds a Basic entitlement (all 8 subscription rows are
+`Locked`, `basic_owned = 0`), so the laptop guard has not been hit under a live Basic plan.
 
 Evidence chain:
 
@@ -144,9 +147,12 @@ what described a phone row as the laptop to remove. The Flutter strings were cor
 (`devices_screen.dart` dialog name, `online_service.dart` revoke failures, `delete_account_dialog.dart`).
 No message in either codebase describes a phone row as "your old laptop" or "the other laptop" any more.
 The schema is live: `0016` ran on production and the client declares its type on registration, so the
-rows carry their class. The count query itself is in the committed backend (`d3ff523`), which is not
-deployed; until it is, the running backend keeps the old unscoped count. A real downgraded production
-account is not exercised.
+rows carry their class. The count query itself is now deployed with `d3ff523` (2026-12-02), so the running backend's count is
+laptop-scoped: on production's real rows each of the four device-holding accounts (user ids 19, 21, 22,
+24) has one active `laptop-*` row and one active `phone-*` row, the deployed predicate returns 1, and
+the pre-`0016` unscoped count returned 2. A real downgraded production account is still not exercised:
+all 8 subscription rows read `Locked` with `basic_owned = 0`, so no account is on Basic and the guard has
+not been triggered by a live Basic plan.
 
 The row is no longer invisible in the UI: `list_devices()` (def `online_backend.py:4843`) now also returns
 `device_type` (line 4858), and the phone app draws the account's own phone with `LucideIcons.smartphone` and
@@ -338,9 +344,90 @@ downgrade and queues exactly one `premium_ended` row; the laptop then registers 
 laptop-scoped count is 0 and the pre-`0016` unscoped count is 1 (the original 403); re-registering the
 phone after the laptop is active succeeds with no duplicate notice; and `device_type='tablet'` is refused
 400. That run is `staging/stage3_downgrade_e2e.py` (Git-ignored), with per-check evidence in
-`staging/evidence/stage3_downgrade_e2e.json`.
-
-F1, F1-C and F2 are remediated and database-verified on that evidence; production behaviour changes when the
-committed backend is deployed, which has not been executed. F3's labelling correction is in the client source
+`staging/evidence/stage3_downgrade_e2e.json`.F1, F1-C and F2 are remediated and database-verified on that evidence, and the production behaviour change
+is deployed: the committed backend went to FastAPI Cloud on 2026-12-02 (exit 0), with live `/api/v1/plans`
+returning Basic `laptop_limit: 1`. As of 2026-12-03 the Basic guard has also run on a real Basic row
+(`staging/evidence/live_basic_guard.json`, 24/24 — see the live-probe section above), so the remaining gaps
+are the payment-driven downgrade itself and F3's real-device label check. What is still not exercised is a
+**payment-driven** downgrade: the live run wrote the Basic row by SQL, so `_apply_paystack_entitlement` /
+`_apply_premium_expiry` and the `premium_ended` outbox row remain unexercised on a real account.
+F3's labelling correction is in the client source
 and pinned by `my_cloud_app/test/device_list_type_test.dart`; what remains for F3 is a real-device screenshot,
 not a code change.
+
+## Live probe, 2026-12-03 — calibrated, then run against production: 24/24
+
+The live Basic-guard probe (`staging/live_basic_guard_probe.py`) closes the one remaining gap — a real Basic
+plan on a real account. It was written, never executed, and never calibrated against the deployed endpoints,
+so before the authorized run it was re-read against the source and four checks were found mis-specified. All
+four were corrected; a fifth was found by the run itself and corrected afterwards. The owner then authorized
+the production write, and the probe ran against user 24 (josseypeter) on the deployed backend.
+
+**Result: 24/24 checks passed.** Evidence `staging/evidence/live_basic_guard.json`, run log
+`staging/evidence/live_basic_guard_run.log`; the probe device log is `staging/evidence/live_basic_probe_devices.txt`.
+All are Git-ignored, under `staging/`.
+
+The Basic state was produced by **one `UPDATE` of one subscription row**, replicating the shape a paid
+downgrade leaves behind (`plan_name='Basic'`, `status='active'`, `basic_owned=1`, `basic_purchased_at=CURRENT_TIMESTAMP`,
+premium columns cleared). The full pre-image of that row was written to `staging/evidence/live_basic_preimage.csv`
+before the update and restored from it afterwards — this is a row shape, **not** a payment event, and the
+limitations section below records what that leaves unexercised.
+
+How the read, write and pre-image were done: `staging/_live_gate_sql.ps1` (`snapshot`, `set-basic`, `readpre`,
+`insert-device`, `delete-device`, `restore`, `restore-from`), one bounded statement per call against one user
+id, reusing the backup's saved login (`config.json` + DPAPI `db.cred`, session-pooler port). Nothing in the
+helper prints a credential or deletes a row outside the probe pattern.
+
+What the run established, per group: identity from the `get_user_profile` envelope; `/api/v1/plans` Basic
+`laptop_limit: 1`; the status payload carries no `laptop_limit`; plan `Basic` and status `active`; the own
+laptop registers 200; a **second laptop is refused 403 on all three paths** — registration, reactivation of
+a `revoked` row, and after the other laptop is revoked — with the corrected F1-B text verbatim; an
+already-active reactivation is the documented 200 no-op; a **phone registers 200 under Basic with an active
+laptop present** (F1-C); the relay session is refused 403 by the premium gate; a third laptop is still 403
+while the own laptop is active; and the own laptop still registers 200 after the other laptop is revoked.
+
+1. **Identity.** `/api/v1/auth/me` answers with the `get_user_profile` envelope — the id and username are under
+   `me["user"]` (`online_backend.py:4325`). The probe read `me.get("id")` and so always saw `None`.
+2. **`laptop_limit`.** It is a `/api/v1/plans` field (Basic `1` at `online_backend.py:2672`, Premium `null` at
+   2683) and `_subscription_status_payload` (2306-2344) has no such key, so both status-payload checks were
+   meaningless: one failed for a missing key, the other "passed" against `None`. The value is now asserted
+   on `/plans`, and the status checks pin the documented payload shape.
+3. **Reactivation.** `reactivate_device` (5163) returns `200 "Device is already active."` *before* the guard,
+   so a 403 was unreachable against an already-active probe row. The corrected probe documents that no-op
+   and then asserts the guard's 403 on a **revoked** row (cap at 5266-5289, same F1-B message).
+4. **The post-revocation count.** The count is account-wide: `user_id = %s AND device_id != %s AND
+   status = 'active' AND device_type = 'laptop'`. This account's own laptop is active, so a new laptop is
+   refused whether or not the second probe laptop was revoked — a `200` there was never achievable. The
+   probe now asserts the 403 while the own laptop is active, plus the own-laptop `200` after the revoke,
+   which is the real per-device statement of the rule.
+5. **Output format, found by the run itself.** The `set-basic` verification grepped `applied` for `'Basic'` in
+   single quotes, while `to_jsonb` prints `"Basic"`. That check **failed on the first run while the row was
+   exactly right** — the only failure in 24 — so the reported defect was a probe bug, not a product one. The
+   check now parses the helper's `AFTER=` JSON and compares values.
+
+Recording that fourth point matters for the finding itself: the limit is one active laptop per account, not
+per registration attempt, and the two are easy to confuse in a test that only ever has one live laptop of
+its own. The same rule is what the disposable-PostgreSQL replay exercised (laptop-scoped count 0 → the
+laptop registers; unscoped count 1 → the original 403); only the row that holds the single active laptop
+differs on a live account.
+
+### The anti-pattern this run demonstrated
+
+Points 1, 2 and 3 are the same failure mode as the withdrawn Stage 4 claims: a check asserted from memory of
+an interface, not from the interface. Each would have returned a clean verdict for a reason unrelated to the
+device limit — point 2's worse variant (expecting `None` from `laptop_limit`) would have been marked PASS.
+Point 5 shows the third direction of the same mistake: asserting an **output format** from memory. The fix in
+every case was to read the produced output and the endpoint source, not to relax the check.
+
+### What the live run does not establish
+
+- **The downgrade path.** The Basic row was written by SQL, not by a payment event. `_apply_paystack_entitlement`,
+  `_apply_premium_expiry` and the `premium_ended` outbox row are still unexercised on a real account:
+  `OUTBOX_ROWS=0` before and after, and all live subscription rows remain inert.
+- **A client.** No Flutter app, no second physical device, no relay server, and no phone-side UI reaction to
+  the relay 403 — the relay refusal was asserted on the backend's response body only.
+- **Stage 3's own status.** The device-limit guard is now live-verified; Stage 3 is **not** fully closed, because
+  F3 still lacks a real-device label check and the downgrade is still unexercised end to end.
+
+No PostgreSQL migration, deployment, commit, push or store upload resulted from this run; the probe and its
+helper are Git-ignored, and the subscription row was restored from the run's own pre-image.

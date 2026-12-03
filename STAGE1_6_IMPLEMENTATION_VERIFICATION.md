@@ -1,5 +1,20 @@
 # Stage 1–6 implementation verification (2026-12-03)
 
+**Addendum — 2026-12-03 (later), re-run against `9361f1f`.** The sweep and the
+source spot-checks below were re-executed against the current working tree
+(one uncommitted 2-line change to `online_backend.py`: the pool auto-reopen in
+`_PooledConnection.__enter__`, added for the staging e2e harness — not a stage
+fix, not committed). Result: **identical to the recorded figure** — 26 suites,
+429 passed, 0 failed, 0 errors, 25 subtests, plus `test_connection_stability`
+3 skipped behind the `JCLOUD_LIVE_PROBE` gate; every suite exited 0.
+`verify_bundle_vs_head.py` re-run: still `RESULT: MISMATCH` — `dist/` predates
+`HEAD`. Line-number drift found and re-confirmed: the S6-1 sentinel is now at
+`server.py:6362` (not :6329); `owned: dict = {}` at `online_backend.py:5079`;
+`_is_device_identity` at `server.py:5752`; the Stage 1 transfer gate at
+`server.py:1864`/`1911`; the Stage 3 laptop-scoped counts at
+`online_backend.py:4786`/`5268`; the ten `/api/v1/recovery` routes at
+`online_backend.py:8508`–9439.
+
 Independent re-check of what Stages 1–6 claim, against the **committed source at
 `db0f565`** and an executed sweep of every `test_*.py` in this working copy.
 Written because the register and the code had drifted apart: `§12.8` still
@@ -74,7 +89,16 @@ test_s6_regression_fixes.py` in one process fails three S6 tests, because both
 modules reconfigure the shared `server` module's credential paths at import; each
 suite passes in its own process (8/8, 9/9 + 12 subtests, re-run after the edits).
 A single `pytest test_*.py` invocation is therefore **not** a valid sweep, and
-any future CI must keep the per-suite process boundary.
+any future CI must keep the per-suite process boundary. A second instance of the
+same class was confirmed on 2026-12-03 after the deployment: `pytest
+test_pairing_identity.py test_s6_regression_fixes.py` in one process fails the
+same three S6 tests (`test_predicate_and_backend_accept_the_same_laptop_ids`,
+`..._reject_the_same_laptop_ids`, `test_unstorable_stored_identity_is_re_minted_not_trusted`)
+with `AssertionError: Refusing to run: '…\Temp\jcloud_identity_test_wyr9j1f2\.device_id' escaped the temp data dir` —
+`test_pairing_identity` leaves `JCLOUD_LOCAL_DATA_DIR` pointed at its own temp
+dir, so the S6 identity predicate sees a path outside the data root. Both
+suites pass alone (35 passed + 4 subtests; 9 passed + 12 subtests), and this is
+cross-suite import state, not a product defect.
 
 Baseline: the first sweep ran before the fixture correction and produced
 `test_system_status`: 2 failed, 6 passed. That failure is the one real defect
