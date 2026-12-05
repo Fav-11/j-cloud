@@ -231,6 +231,7 @@ class PlanResolutionTests(unittest.TestCase):
                 "trial_expires_at",
                 "trial_days_remaining",
                 "trial_eligible",
+                "can_buy_premium",
             },
         )
         self.assertTrue(payload["is_trial"])
@@ -246,6 +247,36 @@ class PlanResolutionTests(unittest.TestCase):
         self.assertIsNone(payload["trial_started_at"])
         self.assertIsNone(payload["trial_expires_at"])
         self.assertIsNone(payload["trial_days_remaining"])
+        # No subscription row means no entitlement history.
+        self.assertFalse(payload["can_buy_premium"])
+
+    def test_a_lapsed_trial_may_upgrade_to_premium(self):
+        # The client cannot infer this from plan/is_trial/trial_eligible:
+        # a lapsed trial and a never-subscribed account both resolve to
+        # Locked. Rule B allows the lapsed trial, so the payload says so.
+        row = subscription_row(
+            trial_started_at=self.now - datetime.timedelta(days=30),
+            trial_expires_at=self.now - datetime.timedelta(days=23),
+        )
+
+        payload = backend._subscription_status_payload(
+            backend._plan_from_row(row),
+            can_buy_premium=backend._premium_history_allowed(row),
+        )
+
+        self.assertEqual(payload["plan"], "Locked")
+        self.assertTrue(payload["can_buy_premium"])
+
+    def test_a_never_subscribed_account_must_buy_basic_first(self):
+        row = subscription_row()
+
+        payload = backend._subscription_status_payload(
+            backend._plan_from_row(row),
+            can_buy_premium=backend._premium_history_allowed(row),
+        )
+
+        self.assertEqual(payload["plan"], "Locked")
+        self.assertFalse(payload["can_buy_premium"])
 
 
 class RelayEntitlementTests(unittest.TestCase):

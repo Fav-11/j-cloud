@@ -498,6 +498,8 @@ class _PooledConnection:
     """
 
     def __enter__(self):
+        if db_pool.closed:
+            db_pool.open()
         self._conn = db_pool.getconn()
         return self._conn
 
@@ -2302,13 +2304,21 @@ def _insert_subscription_row(cursor, user_id: int) -> None:
     )
 
 
-def _subscription_status_payload(plan_result, trial_eligible=False) -> dict:
+def _subscription_status_payload(
+    plan_result,
+    trial_eligible=False,
+    can_buy_premium=False,
+) -> dict:
     """Serialize the resolver result for /api/v1/subscriptions/status.
 
     trial_eligible is read straight from the subscription row by the
     caller and passed through; the resolver itself never interprets
     it. It is TRUE only for accounts created after migration 0011
     that have not yet activated their trial.
+
+    can_buy_premium is Rule B's answer for a NEW Premium purchase,
+    computed by the caller from the same row. The client uses it to
+    disable the upgrade early; the payment endpoint still decides.
     """
 
     if not plan_result:
@@ -2320,6 +2330,7 @@ def _subscription_status_payload(plan_result, trial_eligible=False) -> dict:
             "trial_expires_at": None,
             "trial_days_remaining": None,
             "trial_eligible": bool(trial_eligible),
+            "can_buy_premium": bool(can_buy_premium),
         }
 
     return {
@@ -2330,6 +2341,7 @@ def _subscription_status_payload(plan_result, trial_eligible=False) -> dict:
         "trial_expires_at": _iso_or_none(plan_result.get("trial_expires_at")),
         "trial_days_remaining": plan_result.get("trial_days_remaining"),
         "trial_eligible": bool(trial_eligible),
+        "can_buy_premium": bool(can_buy_premium),
     }
 
 
@@ -2364,6 +2376,7 @@ def get_subscription_status(user_id: int):
                     status,
                     basic_owned,
                     premium_active,
+                    premium_started_at,
                     premium_expires_at,
                     trial_started_at,
                     trial_expires_at,
@@ -2394,6 +2407,7 @@ def get_subscription_status(user_id: int):
     return _subscription_status_payload(
         plan_result,
         trial_eligible=subscription["trial_eligible"],
+        can_buy_premium=_premium_history_allowed(subscription),
     )
 
 
@@ -4703,6 +4717,12 @@ def register_device(
         device_type,
     )
 
+    # Tunnel E2E: the key is derived, not stored. Only the epoch is
+    # persisted; it is bumped once per laptop registration so a phone
+    # holding a stale key learns to re-read the device list.
+    tunnel_e2e_epoch = 0
+    tunnel_e2e_key = None
+
     with get_db() as conn:
         try:
             with conn.cursor() as cursor:
@@ -4874,6 +4894,36 @@ def register_device(
                         ),
                     )
 
+                # ---------------------------------------------
+                # Tunnel E2E epoch.
+                #
+                # Runs inside the same transaction as the upsert, so
+                # the epoch the client is told and the epoch stored
+                # can never disagree. Phone rows get no key: the
+                # traffic key protects the laptop's tunnel only.
+                # ---------------------------------------------
+                if device_type == DEVICE_TYPE_LAPTOP:
+
+                    cursor.execute(
+                        """
+                        UPDATE devices
+                        SET tunnel_e2e_epoch =
+                            COALESCE(tunnel_e2e_epoch, 0) + 1
+                        WHERE device_id = %s
+                        RETURNING tunnel_e2e_epoch
+                        """,
+                        (device.device_id,),
+                    )
+
+                    epoch_row = cursor.fetchone()
+
+                    tunnel_e2e_epoch = int(
+                        epoch_row["tunnel_e2e_epoch"] if epoch_row else 1
+                    )
+                    tunnel_e2e_key = _derive_tunnel_e2e_key(
+                        device.device_id, tunnel_e2e_epoch
+                    )
+
                 # Persist the lazy Premium downgrade, if any, on
                 # this connection inside this transaction.
                 _apply_premium_expiry(cursor, user_id, plan_result)
@@ -4899,6 +4949,10 @@ def register_device(
     return {
         "message": "Device registered successfully",
         "device_id": device.device_id,
+        # Null for phone rows; both fields are additive so an older
+        # laptop build that ignores them keeps working unchanged.
+        "tunnel_e2e_key": tunnel_e2e_key,
+        "tunnel_e2e_epoch": tunnel_e2e_epoch,
     }
 
 
@@ -4986,7 +5040,8 @@ def list_devices(
                     local_ip,
                     tunnel_url,
                     status,
-                    last_seen
+                    last_seen,
+                    tunnel_e2e_epoch
                 FROM devices
                 WHERE user_id = %s
                 ORDER BY last_seen DESC
@@ -4995,6 +5050,19 @@ def list_devices(
             )
 
             devices = cursor.fetchall()
+
+    # The phone reads the tunnel key here, over the account-authenticated
+    # backend channel — never through the tunnel it protects.
+    for row in devices:
+        epoch = int(row.get("tunnel_e2e_epoch") or 0)
+        row["tunnel_e2e_epoch"] = epoch
+
+        if row.get("device_type") == DEVICE_TYPE_LAPTOP and epoch > 0:
+            row["tunnel_e2e_key"] = _derive_tunnel_e2e_key(
+                row["device_id"], epoch
+            )
+        else:
+            row["tunnel_e2e_key"] = None
 
     return {"devices": devices}
 
@@ -5362,6 +5430,59 @@ def reactivate_device(
 # =========================================================
 
 
+def _premium_history_allowed(plan_history_row) -> bool:
+    """
+    Rule B as a boolean: does this account already have an
+    entitlement history?
+
+    TRUE when Basic was bought, a trial ever ran, or a Premium term
+    ever ran. A missing row is FALSE. Pure: no database access, no
+    writes.
+
+    Exposed to the client as `can_buy_premium` so the upgrade can be
+    disabled before the request; the payment gate is still the
+    authority.
+    """
+
+    return bool(plan_history_row) and (
+        plan_history_row.get("basic_owned") == 1
+        or plan_history_row.get("trial_started_at") is not None
+        or plan_history_row.get("premium_started_at") is not None
+    )
+
+
+def _premium_history_gate_error(plan_history_row) -> Optional[HTTPException]:
+    """
+    Pure Rule-B precondition check for a NEW Premium purchase.
+
+    Premium is an upgrade, not an entry point: the account must already
+    have entered the entitlement ladder. Any of these is history enough:
+
+        * Basic was bought      -> basic_owned = 1
+        * a trial ever ran      -> trial_started_at IS NOT NULL
+        * Premium ever ran      -> premium_started_at IS NOT NULL
+
+    `plan_history_row` is the row produced by the payment handlers'
+    users LEFT JOIN subscriptions read. A missing subscription row
+    (None) counts as no history, so the check fails closed.
+
+    Returns the coded HTTPException to raise, or None when the
+    purchase may proceed. The webhook answers 422 rather than raising
+    this exception, so it only tests the result for None.
+
+    Performs no database access and no writes.
+    """
+
+    if _premium_history_allowed(plan_history_row):
+        return None
+
+    return _google_error(
+        403,
+        "basic_plan_required",
+        "Buy the Basic plan before upgrading to Premium.",
+    )
+
+
 @app.post("/api/v1/subscriptions/initialize")
 def initialize_payment(
     payment: PaymentInit,
@@ -5403,11 +5524,23 @@ def initialize_payment(
 
         with conn.cursor() as cursor:
 
+            # -------------------------------------------------
+            # One read answers both gates: the account's
+            # verification state (users) and its entitlement
+            # history (subscriptions, at most one row per user).
+            # -------------------------------------------------
+
             cursor.execute(
                 """
-                SELECT email_verified_at
+                SELECT
+                    users.email_verified_at,
+                    subscriptions.basic_owned,
+                    subscriptions.trial_started_at,
+                    subscriptions.premium_started_at
                 FROM users
-                WHERE id = %s
+                LEFT JOIN subscriptions
+                    ON subscriptions.user_id = users.id
+                WHERE users.id = %s
                 """,
                 (user["user_id"],),
             )
@@ -5436,6 +5569,33 @@ def initialize_payment(
             "Verify your email address before purchasing a "
             "subscription.",
         )
+
+    # -----------------------------------------------------
+    # Plan-history gate (approved Rule B, server-enforced).
+    #
+    # Premium is an upgrade: it requires an existing
+    # entitlement history - Basic owned, a trial that ever
+    # ran, or a Premium term that ever ran. Checked BEFORE
+    # Paystack is contacted, so a free account is never
+    # charged for a purchase the entitlement model cannot
+    # honour (a direct Free->Premium term would lapse to
+    # Locked). Basic is the entry point and is not gated.
+    # -----------------------------------------------------
+
+    if plan_name == "premium":
+
+        history_error = _premium_history_gate_error(gate_row)
+
+        if history_error is not None:
+
+            logger.info(
+                "Payment initialize refused (no entitlement history) "
+                "for user_id=%s plan=%s.",
+                user["user_id"],
+                plan_name,
+            )
+
+            raise history_error
 
     url = "https://api.paystack.co/" "transaction/initialize"
 
@@ -6208,11 +6368,23 @@ async def paystack_webhook(
 
         with email_conn.cursor() as email_cursor:
 
+            # ---------------------------------------------
+            # One read: the owning account (email) and the
+            # entitlement history Rule B needs.
+            # ---------------------------------------------
+
             email_cursor.execute(
                 """
-                SELECT email, email_verified_at
+                SELECT
+                    users.email,
+                    users.email_verified_at,
+                    subscriptions.basic_owned,
+                    subscriptions.trial_started_at,
+                    subscriptions.premium_started_at
                 FROM users
-                WHERE id = %s
+                LEFT JOIN subscriptions
+                    ON subscriptions.user_id = users.id
+                WHERE users.id = %s
                 """,
                 (user_id,),
             )
@@ -6275,6 +6447,42 @@ async def paystack_webhook(
             currency=received_currency,
             paystack_email=paystack_email,
         )
+
+    # -----------------------------------------------------
+    # Plan-history gate (approved Rule B).
+    #
+    # Same preservation as the email gate, for a confirmed
+    # Premium payment from an account with no entitlement
+    # history: record it as basic_required and answer 422,
+    # so Paystack redelivers and the user can reconcile after
+    # buying Basic. Basic purchases are the entry point and
+    # are not gated.
+    # -----------------------------------------------------
+
+    if plan_name == "premium":
+
+        history_error = _premium_history_gate_error(user_row)
+
+        if history_error is not None:
+
+            logger.info(
+                "Webhook withheld Premium reference %s (no entitlement "
+                "history) for user_id=%s; payment preserved for "
+                "reconciliation.",
+                reference,
+                user_id,
+            )
+
+            _refuse_paid_payment(
+                reference,
+                "basic_required",
+                user_id=user_id,
+                plan_name=plan_name,
+                amount_received=received_amount,
+                amount_expected=expected_amount,
+                currency=received_currency,
+                paystack_email=paystack_email,
+            )
 
     # -----------------------------------------------------
     # Process payment atomically
@@ -6482,11 +6690,23 @@ def verify_subscription_payment(
 
         with email_conn.cursor() as email_cursor:
 
+            # ---------------------------------------------
+            # One read: the owning account (email) and the
+            # entitlement history Rule B needs.
+            # ---------------------------------------------
+
             email_cursor.execute(
                 """
-                SELECT email, email_verified_at
+                SELECT
+                    users.email,
+                    users.email_verified_at,
+                    subscriptions.basic_owned,
+                    subscriptions.trial_started_at,
+                    subscriptions.premium_started_at
                 FROM users
-                WHERE id = %s
+                LEFT JOIN subscriptions
+                    ON subscriptions.user_id = users.id
+                WHERE users.id = %s
                 """,
                 (user_id,),
             )
@@ -6557,6 +6777,44 @@ def verify_subscription_payment(
             "Verify your email address to apply this payment. Your "
             "payment is safe and will be applied after verification.",
         )
+
+    # -----------------------------------------------------
+    # Plan-history gate (approved Rule B).
+    #
+    # The payment is confirmed and belongs to this account,
+    # but the account has no entitlement history, so a
+    # Premium term is NOT activated: it is recorded as
+    # basic_required and the coded 403 tells the client to
+    # offer Basic first. The reference stays unapplied, so a
+    # later retry (or reconcile) re-verifies and applies it
+    # normally once Basic is owned.
+    # -----------------------------------------------------
+
+    if plan_name == "premium":
+
+        history_error = _premium_history_gate_error(user_row)
+
+        if history_error is not None:
+
+            logger.info(
+                "Verify reference %s withheld (no entitlement history) "
+                "for user_id=%s; payment preserved for reconciliation.",
+                reference,
+                user_id,
+            )
+
+            _record_refused_payment(
+                reference,
+                "basic_required",
+                user_id=user_id,
+                plan_name=plan_name,
+                amount_received=verified_transaction.get("amount"),
+                amount_expected=expected_amount,
+                currency=verified_transaction.get("currency"),
+                paystack_email=paystack_email,
+            )
+
+            raise history_error
 
     # -----------------------------------------------------
     # Apply, converging on the same path as the webhook.
@@ -6774,9 +7032,16 @@ def reconcile_pending_payment(
 
                 cursor.execute(
                     """
-                    SELECT email, email_verified_at
+                    SELECT
+                        users.email,
+                        users.email_verified_at,
+                        subscriptions.basic_owned,
+                        subscriptions.trial_started_at,
+                        subscriptions.premium_started_at
                     FROM users
-                    WHERE id = %s
+                    LEFT JOIN subscriptions
+                        ON subscriptions.user_id = users.id
+                    WHERE users.id = %s
                     """,
                     (user_id,),
                 )
@@ -6819,6 +7084,33 @@ def reconcile_pending_payment(
                 )
 
             # -------------------------------------------------
+            # Plan-history re-check (approved Rule B), INSIDE
+            # the transaction that applies the entitlement.
+            #
+            # This is the delayed path, so the decision must be
+            # re-derived here rather than trusted from whatever
+            # was true when the payment was first withheld. The
+            # row was read on this connection, inside this
+            # transaction, so a stale decision can never become
+            # the bypass this design closes.
+            # -------------------------------------------------
+
+            if plan_name == "premium":
+
+                history_error = _premium_history_gate_error(user_row)
+
+                if history_error is not None:
+
+                    logger.info(
+                        "Reconcile reference %s still withheld (no "
+                        "entitlement history) for user_id=%s.",
+                        reference,
+                        user_id,
+                    )
+
+                    raise history_error
+
+            # -------------------------------------------------
             # Record the attempt on the pending rejection row,
             # if one exists (best-effort, same transaction).
             # -------------------------------------------------
@@ -6831,7 +7123,10 @@ def reconcile_pending_payment(
                     last_seen_at = CURRENT_TIMESTAMP
                 WHERE
                     reference = %s
-                    AND reason = 'email_unverified'
+                    AND reason IN (
+                        'email_unverified',
+                        'basic_required'
+                    )
                 """,
                 (reference,),
             )
@@ -6861,7 +7156,10 @@ def reconcile_pending_payment(
                 DELETE FROM paystack_rejected_payments
                 WHERE
                     reference = %s
-                    AND reason = 'email_unverified'
+                    AND reason IN (
+                        'email_unverified',
+                        'basic_required'
+                    )
                 """,
                 (reference,),
             )
@@ -7715,6 +8013,36 @@ def _derive_relay_session_key(relay_session_id: str) -> str:
     # HKDF expand: a single 32-byte output block is enough here
     # (SHA-256 covers up to 255 * 32 bytes; we only need one).
     okm = hmac.new(prk, _RELAY_KEY_INFO + b"\x01", hashlib.sha256).digest()
+
+    return base64.b64encode(okm[:32]).decode("ascii")
+
+
+# ---------------------------------------------------------
+# Tunnel E2E traffic key (Cloudflare Quick Tunnel)
+#
+# Same construction as the relay session key above: HKDF-SHA256
+# over the backend's JWT secret, salted with the device id and a
+# monotonic epoch. The key is DERIVED, never stored, so a database
+# copy carries no key material.
+#
+# Distribution: the phone and the laptop each receive this key from
+# THIS backend (laptop at registration, phone from the device list).
+# It must never be served by the laptop's own /api/v1/devices: that
+# response travels through the Cloudflare tunnel the key protects,
+# which would hand it to the operator in plaintext.
+# ---------------------------------------------------------
+
+_TUNNEL_KEY_INFO = b"jcloud-tunnel-e2e-traffic-key-v1"
+
+
+def _derive_tunnel_e2e_key(device_id: str, epoch: int) -> str:
+    """Deterministic 32-byte tunnel traffic key (base64) for one epoch."""
+
+    salt = f"tunnel_{device_id}_{int(epoch)}".encode("ascii")
+
+    prk = hmac.new(salt, SECRET_KEY.encode("utf-8"), hashlib.sha256).digest()
+
+    okm = hmac.new(prk, _TUNNEL_KEY_INFO + b"\x01", hashlib.sha256).digest()
 
     return base64.b64encode(okm[:32]).decode("ascii")
 

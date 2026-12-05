@@ -174,10 +174,45 @@ class _FakeDB:
         return conn
 
 
-def _user_row(verified, email="user@example.com"):
+def _user_row(verified, email="user@example.com", history="basic"):
+    """Row shaped like the handlers' users LEFT JOIN subscriptions read.
+
+    `history` controls the entitlement history the Rule-B gate sees:
+
+        "basic"   - Basic was bought (the default, so tests about the
+                    email gate are not also testing the plan gate)
+        "trial"   - a trial ever ran
+        "premium" - a Premium term ever ran
+        "none"    - a free account that never subscribed
+    """
+
+    history_columns = {
+        "basic": {
+            "basic_owned": 1,
+            "trial_started_at": None,
+            "premium_started_at": None,
+        },
+        "trial": {
+            "basic_owned": 0,
+            "trial_started_at": "2026-01-01 00:00:00",
+            "premium_started_at": None,
+        },
+        "premium": {
+            "basic_owned": 0,
+            "trial_started_at": None,
+            "premium_started_at": "2026-01-01 00:00:00",
+        },
+        "none": {
+            "basic_owned": 0,
+            "trial_started_at": None,
+            "premium_started_at": None,
+        },
+    }[history]
+
     return {
         "email": email,
         "email_verified_at": "2026-01-01 00:00:00" if verified else None,
+        **history_columns,
     }
 
 
@@ -324,6 +359,71 @@ class InitializationGateTests(unittest.TestCase):
 
         self.assertEqual(caught.exception.status_code, 400)
 
+    def test_premium_without_history_is_refused_before_paystack(self):
+        fake_db = _FakeDB(
+            _FakeConnection([("row", _user_row(True, history="none"))])
+        )
+
+        with mock.patch.object(backend, "get_db", new=fake_db):
+            with mock.patch.object(backend, "requests") as requests_mock:
+                with self.assertRaises(Exception) as caught:
+                    backend.initialize_payment(
+                        backend.PaymentInit(plan_name="premium"),
+                        user={"user_id": 7, "email": "user@example.com"},
+                    )
+
+        self.assertEqual(caught.exception.status_code, 403)
+        self.assertEqual(
+            caught.exception.detail["code"], "basic_plan_required"
+        )
+        requests_mock.post.assert_not_called()
+
+    def test_premium_after_a_trial_is_allowed(self):
+        result, requests_mock = self._initialize(
+            "premium", _user_row(True, history="trial")
+        )
+
+        self.assertEqual(result["plan_name"], "premium")
+        requests_mock.post.assert_called_once()
+
+    def test_premium_renewal_is_allowed(self):
+        result, requests_mock = self._initialize(
+            "premium", _user_row(True, history="premium")
+        )
+
+        self.assertEqual(result["plan_name"], "premium")
+        requests_mock.post.assert_called_once()
+
+    def test_basic_without_history_is_allowed(self):
+        result, requests_mock = self._initialize(
+            "basic", _user_row(True, history="none")
+        )
+
+        self.assertEqual(result["plan_name"], "basic")
+        requests_mock.post.assert_called_once()
+
+    def test_initialize_reads_plan_history_in_one_statement(self):
+        fake_db = _FakeDB(_FakeConnection([("row", _user_row(True))]))
+
+        with mock.patch.object(backend, "get_db", new=fake_db):
+            with mock.patch.object(backend, "requests") as requests_mock:
+                requests_mock.post.return_value.json.return_value = {
+                    "status": True,
+                    "data": {
+                        "authorization_url": "https://pay.example/auth",
+                        "access_code": "ac_1",
+                        "reference": "ref_new_1",
+                    },
+                }
+                backend.initialize_payment(
+                    backend.PaymentInit(plan_name="basic"),
+                    user={"user_id": 7, "email": "user@example.com"},
+                )
+
+        statements = fake_db.handed_out[0]._log
+        self.assertEqual(len(statements), 1)
+        self.assertIn("LEFT JOIN subscriptions", statements[0][0])
+
 
 # =========================================================
 # Webhook
@@ -453,6 +553,54 @@ class WebhookVerificationGateTests(unittest.TestCase):
 
         self.assertEqual(caught.exception.status_code, 400)
 
+    def test_premium_without_history_is_withheld_and_recorded(self):
+        fake_db = _FakeDB(
+            _FakeConnection([("row", _user_row(True, history="none"))])
+        )
+
+        with mock.patch.object(backend, "get_db", new=fake_db):
+            with mock.patch.object(
+                backend,
+                "verify_paystack_transaction_async",
+                new=mock.AsyncMock(
+                    return_value=_verified_transaction("premium")
+                ),
+            ):
+                with mock.patch.object(
+                    backend, "_record_refused_payment"
+                ) as refused:
+                    with mock.patch.object(
+                        backend, "_apply_paystack_entitlement"
+                    ) as apply_mock:
+                        with self.assertRaises(Exception) as caught:
+                            _run_webhook(_webhook_payload())
+
+        self.assertEqual(caught.exception.status_code, 422)
+        refused.assert_called_once()
+        self.assertEqual(refused.call_args.args[1], "basic_required")
+        apply_mock.assert_not_called()
+
+    def test_basic_without_history_is_applied(self):
+        fake_db = _FakeDB(
+            _FakeConnection([("row", _user_row(True, history="none"))]),
+            _FakeConnection(),
+        )
+
+        with mock.patch.object(backend, "get_db", new=fake_db):
+            with mock.patch.object(
+                backend,
+                "verify_paystack_transaction_async",
+                new=mock.AsyncMock(
+                    return_value=_verified_transaction("basic")
+                ),
+            ):
+                with mock.patch.object(
+                    backend, "_apply_paystack_entitlement", return_value=True
+                ):
+                    result = _run_webhook(_webhook_payload())
+
+        self.assertTrue(result["applied"])
+
 
 # =========================================================
 # Manual verification endpoint
@@ -547,6 +695,70 @@ class VerifyEndpointGateTests(unittest.TestCase):
                     )
 
         self.assertEqual(caught.exception.status_code, 403)
+
+    def test_premium_without_history_is_withheld_and_recorded(self):
+        fake_db = _FakeDB(
+            _FakeConnection([("row", _user_row(True, history="none"))])
+        )
+
+        with mock.patch.object(backend, "get_db", new=fake_db):
+            with mock.patch.object(
+                backend,
+                "verify_paystack_transaction",
+                return_value=_verified_transaction("premium"),
+            ):
+                with mock.patch.object(
+                    backend, "_record_refused_payment"
+                ) as refused:
+                    with mock.patch.object(
+                        backend, "_apply_paystack_entitlement"
+                    ) as apply_mock:
+                        with self.assertRaises(Exception) as caught:
+                            backend.verify_subscription_payment(
+                                backend.VerifyPaymentRequest(
+                                    reference="ref_paid_1"
+                                ),
+                                user={"user_id": 7},
+                            )
+
+        self.assertEqual(caught.exception.status_code, 403)
+        self.assertEqual(
+            caught.exception.detail["code"], "basic_plan_required"
+        )
+        self.assertEqual(refused.call_args.args[1], "basic_required")
+        apply_mock.assert_not_called()
+
+    def test_premium_renewal_is_applied(self):
+        fake_db = _FakeDB(
+            _FakeConnection([("row", _user_row(True, history="premium"))]),
+            _FakeConnection(),
+        )
+
+        with mock.patch.object(backend, "get_db", new=fake_db):
+            with mock.patch.object(
+                backend,
+                "verify_paystack_transaction",
+                return_value=_verified_transaction("premium"),
+            ):
+                with mock.patch.object(
+                    backend, "_apply_paystack_entitlement", return_value=True
+                ):
+                    with mock.patch.object(
+                        backend,
+                        "get_subscription_status",
+                        return_value={
+                            "plan": "Premium",
+                            "status": "active",
+                        },
+                    ):
+                        result = backend.verify_subscription_payment(
+                            backend.VerifyPaymentRequest(
+                                reference="ref_paid_1"
+                            ),
+                            user={"user_id": 7},
+                        )
+
+        self.assertTrue(result["applied"])
 
 
 # =========================================================
@@ -693,6 +905,98 @@ class ReconcileTests(unittest.TestCase):
             self._reconcile(tx, _user_row(True))
 
         self.assertEqual(caught.exception.status_code, 400)
+
+    def test_premium_is_still_refused_while_the_account_has_no_history(self):
+        fake_db = _FakeDB(
+            _FakeConnection([("row", _user_row(True, history="none"))])
+        )
+
+        with mock.patch.object(backend, "get_db", new=fake_db):
+            with mock.patch.object(
+                backend,
+                "verify_paystack_transaction",
+                return_value=_verified_transaction("premium"),
+            ):
+                with mock.patch.object(
+                    backend, "_apply_paystack_entitlement"
+                ) as apply_mock:
+                    with self.assertRaises(Exception) as caught:
+                        backend.reconcile_pending_payment(
+                            backend.ReconcilePaymentRequest(
+                                reference="ref_paid_1"
+                            ),
+                            user={"user_id": 7},
+                        )
+
+        self.assertEqual(caught.exception.status_code, 403)
+        self.assertEqual(
+            caught.exception.detail["code"], "basic_plan_required"
+        )
+        apply_mock.assert_not_called()
+
+        # The pending row is neither bumped nor cleared on this path.
+        sql = " | ".join(
+            query for query, _ in fake_db.handed_out[0]._log
+        )
+        self.assertNotIn("attempts = attempts + 1", sql)
+        self.assertNotIn("DELETE FROM paystack_rejected_payments", sql)
+        self.assertFalse(fake_db.handed_out[0].committed)
+
+    def test_premium_applies_once_basic_is_owned(self):
+        result, fake_db, apply_mock = self._reconcile(
+            _verified_transaction("premium"), _user_row(True)
+        )
+
+        self.assertTrue(result["applied"])
+        apply_mock.assert_called_once()
+
+        sql = " | ".join(
+            query for query, _ in fake_db.handed_out[0]._log
+        )
+        self.assertIn("'email_unverified'", sql)
+        self.assertIn("'basic_required'", sql)
+
+
+class PremiumHistoryRuleTests(unittest.TestCase):
+    """The pure Rule-B predicate, independent of any endpoint."""
+
+    def _row(self, basic=0, trial=None, premium=None):
+        return {
+            "basic_owned": basic,
+            "trial_started_at": trial,
+            "premium_started_at": premium,
+        }
+
+    def test_missing_subscription_row_fails_closed(self):
+        error = backend._premium_history_gate_error(None)
+
+        self.assertEqual(error.status_code, 403)
+        self.assertEqual(error.detail["code"], "basic_plan_required")
+
+    def test_free_account_with_no_history_is_refused(self):
+        error = backend._premium_history_gate_error(self._row())
+
+        self.assertEqual(error.status_code, 403)
+        self.assertEqual(error.detail["code"], "basic_plan_required")
+
+    def test_basic_owned_allows_premium(self):
+        self.assertIsNone(
+            backend._premium_history_gate_error(self._row(basic=1))
+        )
+
+    def test_a_trial_that_ever_ran_allows_premium(self):
+        self.assertIsNone(
+            backend._premium_history_gate_error(
+                self._row(trial="2026-01-01 00:00:00")
+            )
+        )
+
+    def test_a_premium_term_that_ever_ran_allows_renewal(self):
+        self.assertIsNone(
+            backend._premium_history_gate_error(
+                self._row(premium="2026-01-01 00:00:00")
+            )
+        )
 
 
 class EntitlementArchitectureTests(unittest.TestCase):
