@@ -30,6 +30,9 @@ Migrations
         authenticated and PUBLIC grant, plus the account-wide defaults
   0016  types devices laptop/phone and backfills the `phone-` prefix rows
   0017  widens the notification outbox's kind CHECK to allow 'premium_ended'
+  0018  devices.tunnel_e2e_epoch INTEGER NOT NULL DEFAULT 0, the epoch that
+        feeds the tunnel E2E key derivation; RLS and the grant revocation
+        re-asserted as in 0015/0016
 
 Applied to production on 2026-11-29: 0013 -> 0014 -> 0015, after the automatic
 backup `jcloud_2026-11-29_2109.dump`. Verified afterwards at 0015 with the four
@@ -95,8 +98,20 @@ including the two F1-C guards), `test_refresh_locking_contract.py` 19, and
 `test_recovery_state_machine.py` 21 plus 3 subtests, each in its own process.
 
 Read-only at any time: `.\jcloud_migrate.ps1 verify` (security/version report) and
-`.\jcloud_migrate.ps1 current` (prints 0017). Running `upgrade` again is a no-op that
+`.\jcloud_migrate.ps1 current` (prints 0018). Running `upgrade` again is a no-op that
 only spends a backup and the YES prompt.
+
+APPLIED on 2026-12-05 via `.\jcloud_migrate.ps1 upgrade` (0017 -> 0018) after the
+automatic backup `jcloud_2026-12-05_1948.dump`. Read-only verification afterwards:
+`version: 0018`, `devices rls=true anon_select=false authenticated_select=false`.
+
+Why it was needed after the fact: the backend had already been deployed with the
+tunnel E2E registration path, which runs `UPDATE devices ... RETURNING
+tunnel_e2e_epoch` and selects the column in `list_devices`, so every laptop
+registration and device-list call answered 500 (`psycopg.errors.UndefinedColumn`)
+on production until the column existed. That inverts the rule at the top of this
+file - migrate first, then deploy the code that reads the column - and is recorded
+here so the same inversion is not repeated for the next one.
 
 Stage 4 / account-deletion lifecycle (2026-12-02): NO new migration, head stays
 0017. Every statement the change adds reuses existing columns - `devices.status` and
