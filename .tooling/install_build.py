@@ -22,19 +22,22 @@ DIST_EXE = PROJECT / "dist" / "JCloudServer" / "JCloudServer.exe"
 INSTALL_DIR = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "J-Cloud"
 INSTALLED_EXE = INSTALL_DIR / "JCloudServer.exe"
 
-# Updated 2026-12-05 for the clean --clean rebuild. PyInstaller
-# (JCloudServer.spec) and makensis (installer.nsi) were both rerun from scratch
-# with `--clean`, so the frozen exe and installer changed again and every
-# earlier pin matched no artifact on disk.
+# Updated 2026-12-05 (second rebuild, shipping the streaming E2E routes).
+# build_desktop.ps1 rebuilt the frozen exe against the pinned venv-build
+# (SMOKE TEST PASSED) and makensis repackaged installer.nsi.
 #
-#   installer  JCloudServer-Setup.exe      46a1c62b...62533
-#   frozen exe dist/JCloudServer/JCloudServer.exe  a997e12b...c13d5
+#   installer  JCloudServer-Setup.exe      36f76d92...673d91
+#   frozen exe dist/JCloudServer/JCloudServer.exe  47818e70...e2e773
+#
+# Superseded pins from the earlier 2026-12-05 clean rebuild:
+#   installer  46a1c62bc7c7a933b69e5280a41812b8a255929966df9614e421571bca962533
+#   frozen exe a997e12bce4879272f44a4f4b39ad4ff65928a0263b427b04384da4d55ec13d5
 #
 # The bundled bytecode and data files were compared module-by-module against a
 # fresh compile of HEAD before these pins were set; the installer sha256
 # sidecar on disk records the same installer digest.
-INSTALLER_HASH = "46a1c62bc7c7a933b69e5280a41812b8a255929966df9614e421571bca962533"
-EXE_HASH = "a997e12bce4879272f44a4f4b39ad4ff65928a0263b427b04384da4d55ec13d5"
+INSTALLER_HASH = "36f76d92d97801e4c5ff80246df157c9cdd475d2215ce67b0b0b8e2ff8673d91"
+EXE_HASH = "47818e70133e87f6e27263f570d5ab14baed2770a93aefcadd2b603e2be2e773"
 # Pins from the 2026-12-05 incremental rebuild, kept for reference:
 # INSTALLER_HASH = "7c7d45e98012b8ea9419bb6375958bd033dde602f6b17c25cf1c054c7677c579"
 # EXE_HASH = "941ce581d5ee58964eaba8bd27c928dc607253937b0c9458d7fd1bc6e2b90ff9"
