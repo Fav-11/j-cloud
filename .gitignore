@@ -24,3 +24,43 @@ lan_tls/
 # Package D disposable staging (never committed)
 staging/
 venv-backend/
+
+# ---------------------------------------------------------------
+# Build output. Binaries ship as release assets, never in git.
+# ---------------------------------------------------------------
+/build/
+/dist/
+/JCloudServer-Setup.exe
+/JCloudServer-Setup.exe.sha256
+
+# ---------------------------------------------------------------
+# Logs and run captures
+# ---------------------------------------------------------------
+*.log
+
+# ---------------------------------------------------------------
+# Local screenshots and observation captures (root only; assets/ is
+# tracked and must stay visible)
+# ---------------------------------------------------------------
+/_*.png
+/probe*.png
+/device_*.png
+/emulator_verify*.png
+/ui2.xml
+/_d.xml
+/=6.0,
+/online_backend_diff.txt
+/staging_preview_*.sql
+/staging_preview_*.err
+
+# ---------------------------------------------------------------
+# One-off diagnostics, not part of the product
+# ---------------------------------------------------------------
+/debug_*.py
+/diag_*
+/diagnose_network.py
+/inspect_prod_db.py
+/run_test_20.py
+/check_deployed_token.py
+/install_test.bat
+/install_test.cmd
