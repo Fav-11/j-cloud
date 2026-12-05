@@ -1,0 +1,185 @@
+"""Install the verified J-Cloud build in place, without touching user data.
+
+The NSIS script's .onInit uses MessageBox without /SD, so a /S upgrade can
+show its "Close the J-Cloud server before upgrading" prompt. The server is
+already stopped; this wrapper confirms that and dismisses only that known
+informational prompt (IDOK), then reports the installer exit code.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PROJECT = Path(__file__).resolve().parent.parent
+INSTALLER = PROJECT / "JCloudServer-Setup.exe"
+DIST_EXE = PROJECT / "dist" / "JCloudServer" / "JCloudServer.exe"
+INSTALL_DIR = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "J-Cloud"
+INSTALLED_EXE = INSTALL_DIR / "JCloudServer.exe"
+
+# Updated 2026-12-05 for the clean --clean rebuild. PyInstaller
+# (JCloudServer.spec) and makensis (installer.nsi) were both rerun from scratch
+# with `--clean`, so the frozen exe and installer changed again and every
+# earlier pin matched no artifact on disk.
+#
+#   installer  JCloudServer-Setup.exe      46a1c62b...62533
+#   frozen exe dist/JCloudServer/JCloudServer.exe  a997e12b...c13d5
+#
+# The bundled bytecode and data files were compared module-by-module against a
+# fresh compile of HEAD before these pins were set; the installer sha256
+# sidecar on disk records the same installer digest.
+INSTALLER_HASH = "46a1c62bc7c7a933b69e5280a41812b8a255929966df9614e421571bca962533"
+EXE_HASH = "a997e12bce4879272f44a4f4b39ad4ff65928a0263b427b04384da4d55ec13d5"
+# Pins from the 2026-12-05 incremental rebuild, kept for reference:
+# INSTALLER_HASH = "7c7d45e98012b8ea9419bb6375958bd033dde602f6b17c25cf1c054c7677c579"
+# EXE_HASH = "941ce581d5ee58964eaba8bd27c928dc607253937b0c9458d7fd1bc6e2b90ff9"
+# Older pins, kept for reference:
+# INSTALLER_HASH (2026-12-01 rebuild on disk) = "0cd4d01d512d7da71d0cb4b0464c010192f5426ddc8f5e50a11c3f438bd9c618"
+# INSTALLER_HASH = "aae0e91dd83a3db86de9b4300db8ba430555e09a4dcc1d587d4fde82d56a4c99"
+# EXE_HASH = "f3a011ae5596b305ce6a9f54ada505ac74a543dabe674e9c2e4bb59ded6a31dd"
+# INSTALLER_HASH = "03d63d6236cc13aa0be7236aee81d10199ffcb51f8e2142c5e3b64b29269884b"
+# EXE_HASH = "6da848726f18727341074d3f723b4e3dc8ba415b93e9abc211ff8586c62f433a"
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+user32.EnumWindows.argtypes = (EnumWindowsProc, ctypes.c_void_p)
+user32.EnumWindows.restype = ctypes.c_bool
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def window_text(hwnd) -> str:
+    length = user32.GetWindowTextLengthW(hwnd)
+    buffer = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buffer, length + 1)
+    return buffer.value
+
+
+def child_texts(hwnd) -> list[str]:
+    texts: list[str] = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def collect(child, _lparam):
+        text = window_text(child)
+        if text:
+            texts.append(text)
+        return True
+
+    user32.EnumChildWindows(hwnd, collect, 0)
+    return texts
+
+
+def installer_windows(pid: int) -> list[tuple[int, str, str]]:
+    found: list[tuple[int, str, str]] = []
+
+    @EnumWindowsProc
+    def collect(hwnd, _lparam):
+        window_pid = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(window_pid))
+        if window_pid.value != pid:
+            return True
+        class_buffer = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, class_buffer, 128)
+        if class_buffer.value != "#32770":
+            return True
+        body = " ".join(child_texts(hwnd))
+        found.append((hwnd, window_text(hwnd), body))
+        return True
+
+    user32.EnumWindows(collect, 0)
+    return found
+
+
+def listening_on(port: int) -> bool:
+    try:
+        import psutil
+
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.laddr and conn.laddr.port == port and conn.status == "LISTEN":
+                return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARNING: could not inspect port {port}: {exc}")
+    return False
+
+
+def main() -> int:
+    if sha256(INSTALLER) != INSTALLER_HASH:
+        print("ERROR: installer hash mismatch")
+        return 1
+    if sha256(DIST_EXE) != EXE_HASH:
+        print("ERROR: build executable hash mismatch")
+        return 1
+    print(f"Installer hash OK: {INSTALLER_HASH}")
+    print(f"Build executable hash OK: {EXE_HASH}")
+
+    running = [
+        proc.info["pid"]
+        for proc in __import__("psutil").process_iter(["pid", "name"])
+        if proc.info["name"] in ("JCloudServer.exe", "cloudflared.exe")
+    ]
+    if running:
+        print(f"ERROR: J-Cloud processes still running: {running}")
+        return 1
+    for port in (8000, 8443):
+        if listening_on(port):
+            print(f"ERROR: port {port} is still listening")
+            return 1
+    print("Preconditions confirmed: no J-Cloud/tunnel process; 8000/8443 free")
+
+    print(f"Installing {INSTALLER.name} silently into {INSTALL_DIR}")
+    process = subprocess.Popen(
+        [str(INSTALLER), "/S", f"/D={INSTALL_DIR}"],
+        cwd=str(PROJECT),
+    )
+
+    seen: set[int] = set()
+    deadline = time.monotonic() + 240
+    while process.poll() is None:
+        if time.monotonic() > deadline:
+            print("ERROR: installer did not finish within 240 seconds")
+            print(f"Installer PID {process.pid} is still running")
+            return 1
+
+        for hwnd, title, body in installer_windows(process.pid):
+            if hwnd in seen:
+                continue
+            seen.add(hwnd)
+            print(f"Installer dialog: {title!r} / {body!r}")
+            if "close the j-cloud server" in body.lower():
+                # The server was confirmed stopped above, so OK is safe.
+                user32.PostMessageW(hwnd, 0x0111, 1, 0)  # WM_COMMAND, IDOK
+                print("Dismissed the known 'server is stopped' prompt with OK")
+
+        time.sleep(0.4)
+
+    print(f"Installer exit code: {process.returncode}")
+    if process.returncode != 0:
+        return 1
+
+    if not INSTALLED_EXE.is_file():
+        print(f"ERROR: installed executable missing: {INSTALLED_EXE}")
+        return 1
+
+    installed_hash = sha256(INSTALLED_EXE)
+    print(f"Installed executable hash: {installed_hash}")
+    if installed_hash != EXE_HASH:
+        print("ERROR: installed executable hash mismatch")
+        return 1
+
+    print("INSTALL VERIFIED: installed executable matches the approved build")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

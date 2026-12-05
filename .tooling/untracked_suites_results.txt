@@ -1,0 +1,11 @@
+test_auto_start.py | rc=0 | 18 passed, 16 warnings in 6.75s
+test_connection_stability.py | rc=0 | 3 passed, 3 warnings in 15.42s
+test_firewall_rules.py | rc=0 | 57 passed, 16 warnings in 3.61s
+test_local_renewal.py | rc=0 | 14 passed, 18 warnings in 8.24s
+test_relay_join_policy.py | rc=0 | 27 passed in 0.92s
+test_relay_session_lifecycle.py | rc=0 | 20 passed, 25 warnings in 2.81s
+test_require_auth_failures.py | rc=0 | 9 passed, 18 warnings in 5.25s
+test_s4_verification.py | rc=0 | 8 passed in 0.93s
+test_sandbox_root.py | rc=0 | 20 passed, 18 warnings in 9.09s
+test_startup_notification.py | rc=0 | 3 passed, 16 warnings in 2.95s
+DONE
