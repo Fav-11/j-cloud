@@ -1,5 +1,6 @@
 # server.py
 import atexit
+import base64
 import ctypes
 import hashlib
 import heapq
@@ -65,6 +66,12 @@ else:
     _tray_icon = None
 from jcloud_restart import RestartController, probe_health, run_server_loop
 import jcloud_pairing_recovery as pairing_recovery
+
+# Chunked framing for /api/v1/files/{upload,download,preview}/e2e. The
+# v1 tunnel layer cannot carry file bodies (whole-body GCM buffers the
+# file), so these three routes frame chunks instead. No new key: the
+# session key below is the v1 one.
+import stream_e2e
 from fastapi import (
     Depends,
     FastAPI,
@@ -82,6 +89,7 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
+from starlette.datastructures import Headers
 from starlette.middleware.base import BaseHTTPMiddleware
 from PIL import Image, ImageDraw
 from pydantic import BaseModel
@@ -829,6 +837,283 @@ class UploadSizeLimitMiddleware(BaseHTTPMiddleware):
 
 
 app.add_middleware(UploadSizeLimitMiddleware)
+
+
+# =========================================================
+# Tunnel E2E (Cloudflare Quick Tunnel)
+# =========================================================
+#
+# Cloudflare terminates TLS for the Quick Tunnel, so without this
+# layer it can read every request and response body. The phone and
+# this server share a 32-byte traffic key that the online backend
+# mints (derived, never stored) and hands to each side over its own
+# channel — never through the tunnel being protected. The laptop's
+# own /api/v1/devices must never carry it: that response travels
+# through the tunnel.
+#
+# The wire format is the relay's, unchanged:
+#
+#     u8  version (1) | 12B nonce | AES-256-GCM ct+tag
+#
+# Scope is JSON endpoints only. Upload, download and preview stream
+# file bytes, and whole-body AES-GCM would buffer an entire file in
+# memory — the exhaustion path UploadSizeLimitMiddleware exists to
+# close. They keep TLS-to-Cloudflare.
+#
+# Plain ASGI middleware, not BaseHTTPMiddleware, because it must
+# (a) replay the decrypted bytes as the request body and
+# (b) rebuild the response with a correct Content-Length. The auth
+# dependencies are untouched: this layer sits in front of routing and
+# never replaces require_auth or require_subscription_access.
+
+_TUNNEL_E2E_HEADER = "x-jcloud-e2e"
+_TUNNEL_E2E_MARKER = "v1"
+
+# Paths the phone encrypts. Prefix match; JSON bodies only.
+_TUNNEL_E2E_PREFIXES = (
+    "/api/v1/files/browse",
+    "/api/v1/files/rename",
+    "/api/v1/files/delete",
+    "/api/v1/files/copy",
+    "/api/v1/files/move",
+    "/api/v1/folders/allow",
+    "/api/v1/folders/allowed",
+    "/api/v1/storage",
+    "/api/v1/exports",
+    "/api/v1/system/info",
+    "/api/v1/system/restart",
+)
+
+# Paths that MUST arrive encrypted. Empty until the phone build that
+# sends the marker has rolled out; then paths are added one at a time.
+_TUNNEL_E2E_REQUIRED: set[str] = set()
+
+_tunnel_e2e_key: bytes | None = None
+_tunnel_e2e_epoch: int = 0
+_tunnel_e2e_lock = threading.Lock()
+
+
+def _tunnel_e2e_is_scoped(path: str) -> bool:
+    return path.startswith(_TUNNEL_E2E_PREFIXES)
+
+
+def _tunnel_e2e_is_required(path: str) -> bool:
+    return any(
+        path == required or path.startswith(required + "/")
+        for required in _TUNNEL_E2E_REQUIRED
+    )
+
+
+def set_tunnel_e2e_key(key_b64: str | None, epoch: int = 0) -> bool:
+    """Store the key the online backend returns at registration."""
+    global _tunnel_e2e_key, _tunnel_e2e_epoch
+
+    if not key_b64:
+        return False
+
+    try:
+        key = base64.b64decode(key_b64)
+    except Exception:  # noqa: BLE001 - malformed key must not crash startup
+        logger.warning("Tunnel E2E key was not valid base64; ignoring it.")
+        return False
+
+    if len(key) != 32:
+        logger.warning(
+            "Tunnel E2E key had length %d, expected 32; ignoring it.",
+            len(key),
+        )
+        return False
+
+    with _tunnel_e2e_lock:
+        _tunnel_e2e_key = key
+        _tunnel_e2e_epoch = int(epoch or 0)
+
+    logger.info("Tunnel E2E key stored, epoch=%s", _tunnel_e2e_epoch)
+    return True
+
+
+async def _tunnel_e2e_read_body(receive) -> bytes:
+    """Read the whole request body from the ASGI receive channel."""
+    body = b""
+    more = True
+
+    while more:
+        message = await receive()
+
+        if message["type"] != "http.request":
+            break
+
+        body += message.get("body", b"")
+        more = message.get("more_body", False)
+
+    return body
+
+
+def _tunnel_e2e_encrypting_send(key: bytes, send):
+    """Encrypt application/json response bodies, preserving length."""
+
+    from relay_client import e2e_encrypt
+
+    buffered: list[bytes] = []
+    start_message: dict | None = None
+
+    async def wrapped(message):
+        nonlocal start_message
+
+        if message["type"] == "http.response.start":
+            response_headers = Headers(raw=message.get("headers", []))
+            content_type = response_headers.get("content-type", "")
+
+            if content_type.lower().startswith("application/json"):
+                start_message = message
+                buffered.clear()
+                return
+
+            await send(message)
+            return
+
+        if message["type"] == "http.response.body" and start_message is not None:
+            buffered.append(message.get("body", b""))
+
+            if message.get("more_body", False):
+                return
+
+            body = b"".join(buffered)
+            buffered.clear()
+
+            # The plaintext Content-Length must not survive: Starlette
+            # only writes a length when one is absent, so keeping it
+            # would truncate or hang the encrypted response.
+            kept = [
+                (name, value)
+                for name, value in start_message.get("headers", [])
+                if name.lower()
+                not in (
+                    b"content-length",
+                    b"transfer-encoding",
+                    b"content-encoding",
+                    b"cache-control",
+                )
+            ]
+
+            if body:
+                body_out = e2e_encrypt(key, body)
+                kept.append((b"x-jcloud-e2e", b"v1"))
+                kept.append((b"cache-control", b"no-store"))
+            else:
+                # 204/304 and empty bodies: nothing to encrypt.
+                body_out = b""
+
+            kept.append((b"content-length", str(len(body_out)).encode("ascii")))
+
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": start_message["status"],
+                    "headers": kept,
+                }
+            )
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": body_out,
+                    "more_body": False,
+                }
+            )
+            start_message = None
+            return
+
+        await send(message)
+
+    return wrapped
+
+
+class TunnelE2EMiddleware:
+    """Body-only E2E for the Cloudflare Quick Tunnel path."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        path = scope.get("path", "")
+
+        # Relay traffic is already encrypted end to end at the mux
+        # layer (relay_client._E2E_*). HTTP E2E is neither applied nor
+        # demanded there.
+        if headers.get("x-jcloud-relay") is not None:
+            await self.app(scope, receive, send)
+            return
+
+        scoped = _tunnel_e2e_is_scoped(path)
+        marker = headers.get(_TUNNEL_E2E_HEADER) == _TUNNEL_E2E_MARKER
+
+        if _tunnel_e2e_is_required(path) and not marker:
+            await JSONResponse(
+                status_code=403,
+                content={"detail": "This endpoint requires E2E encryption."},
+                headers={"X-JCloud-Error": "tunnel_e2e_required"},
+            )(scope, receive, send)
+            return
+
+        if not (scoped and marker):
+            await self.app(scope, receive, send)
+            return
+
+        with _tunnel_e2e_lock:
+            key = _tunnel_e2e_key
+
+        if key is None:
+            logger.warning("Tunnel E2E request refused: key not ready yet.")
+            await JSONResponse(
+                status_code=503,
+                content={
+                    "detail": "Tunnel E2E key is not ready. Try again shortly."
+                },
+                headers={"X-JCloud-Error": "tunnel_e2e_not_ready"},
+            )(scope, receive, send)
+            return
+
+        from cryptography.exceptions import InvalidTag
+        from relay_client import e2e_decrypt
+
+        body = await _tunnel_e2e_read_body(receive)
+
+        if body:
+            try:
+                body = e2e_decrypt(key, body)
+            except InvalidTag:
+                logger.warning(
+                    "Tunnel E2E decryption failed for %s (epoch=%s).",
+                    path,
+                    _tunnel_e2e_epoch,
+                )
+                await JSONResponse(
+                    status_code=400,
+                    content={"detail": "E2E decryption failed."},
+                    headers={"X-JCloud-Error": "tunnel_e2e_decrypt_failed"},
+                )(scope, receive, send)
+                return
+
+        delivered = False
+
+        async def replay_receive():
+            nonlocal delivered
+
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            return {"type": "http.disconnect"}
+
+        await self.app(scope, replay_receive, _tunnel_e2e_encrypting_send(key, send))
+
+
+app.add_middleware(TunnelE2EMiddleware)
 
 
 # =========================================================
@@ -6156,6 +6441,26 @@ def register_with_online_backend(user_token: str, tunnel_url: str | None = None)
             # reactivation-required state.
             set_reactivation_required(False)
 
+            # Tunnel E2E: the backend mints the traffic key for this
+            # laptop and returns it here, on the laptop's own direct
+            # connection. It is never fetched through the tunnel.
+            try:
+                registration = res.json()
+            except ValueError:
+                registration = {}
+
+            stored = set_tunnel_e2e_key(
+                registration.get("tunnel_e2e_key"),
+                registration.get("tunnel_e2e_epoch") or 0,
+            )
+
+            if not stored:
+                logger.warning(
+                    "Online backend returned no tunnel E2E key; "
+                    "encrypted tunnel requests will answer 503 until "
+                    "the backend is updated."
+                )
+
             logger.info(
                 "Successfully registered device "
                 "'%s' (%s) at %s with Online "
@@ -9616,6 +9921,510 @@ def upload_file(
         "limit_reached": limit_reached,
         "usage_recorded": usage_recorded,
     }
+
+
+# =========================================================
+# Streaming E2E File Transfer (STREAMING_E2E_DESIGN.md §2)
+# =========================================================
+#
+# Versioned twins of upload / download / preview that carry file bytes as
+# chunked AEAD frames instead of whole bodies. The v1 tunnel layer encrypts
+# an entire JSON message, which is right for the control endpoints and wrong
+# here: GCM needs the whole plaintext at once, so a 2 GB upload would have to
+# be buffered before the first byte could be sealed (the exhaustion path
+# UploadSizeLimitMiddleware exists to close).
+#
+# The frame format, the AAD and the receiver rules live in stream_e2e.py;
+# these routes only wire that to the HTTP surface:
+#
+#   * same dependency as their plaintext twins (require_subscription_access),
+#     so no entitlement check is duplicated or dropped;
+#   * the same allowed-folder, canonical-path, reserved-name and
+#     no-overwrite checks as the plaintext upload, run BEFORE any plaintext
+#     byte is written (the filename arrives in encrypted frame 0);
+#   * the same running MAX_UPLOAD_BYTES counter, because a framed body has no
+#     trustworthy Content-Length;
+#   * fail closed (503) when the session key is absent, exactly as the v1
+#     layer does.
+#
+# These paths are deliberately NOT in _TUNNEL_E2E_PREFIXES: their bodies are
+# frames, not JSON, so the whole-body v1 layer must never touch them. They
+# are not in _TUNNEL_E2E_REQUIRED either, until the phone build that sends
+# frames has rolled out.
+
+_STREAM_E2E_MEDIA_TYPE = "application/x-jcloud-e2e-stream"
+
+
+def _stream_e2e_session_key() -> bytes:
+    """
+    32-byte stream-E2E key, or 503.
+
+    Fail closed. A missing key is the one state in which a frame body would
+    otherwise be answered as if it were malformed plaintext, so 503 is what
+    the v1 layer already returns and is what these routes return too. A
+    caller never receives a shorter or partial key.
+    """
+
+    with _tunnel_e2e_lock:
+        key = _tunnel_e2e_key
+
+    if key is None or len(key) != 32:
+        raise HTTPException(
+            status_code=503,
+            detail="End-to-end encryption is not available for this session.",
+        )
+
+    return key
+
+
+def _stream_e2e_upload_target(
+    metadata: dict, target_directory: str, db: Session
+) -> str:
+    """
+    Validate the metadata filename and return the canonical target path.
+
+    The filename stays encrypted in the transfer (it is as sensitive as the
+    file listing) and can only be read once frame 0 has verified, so the
+    checks the plaintext upload runs before reading the body run here
+    instead -- before a single plaintext byte is written.
+    """
+
+    filename = metadata.get("filename")
+    if isinstance(filename, str):
+        filename = os.path.basename(filename)
+
+    if not filename or filename in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid file name.")
+
+    if _is_reserved_windows_name(filename):
+        logger.warning("Rejected reserved/invalid streaming upload name: %r", filename)
+        raise HTTPException(
+            status_code=400,
+            detail="That file name is not allowed.",
+        )
+
+    target_file_path = _canonical_path(os.path.join(target_directory, filename))
+
+    if not is_path_allowed(target_file_path, db):
+        logger.warning(
+            "Blocked streaming upload attempt outside allowed folders: %s",
+            target_file_path,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=("Access denied: File path is " "outside allowed folders."),
+        )
+
+    if os.path.exists(target_file_path):
+        logger.warning(
+            "Refused streaming upload that would overwrite an existing item: %s",
+            target_file_path,
+        )
+        raise HTTPException(
+            status_code=409,
+            detail="An item with that name already exists.",
+        )
+
+    return target_file_path
+
+
+@app.post(stream_e2e.UPLOAD_PATH)
+async def upload_file_e2e(
+    request: Request,
+    destination_directory: Optional[str] = Query(None),
+    current_user: UserModel = Depends(require_subscription_access),
+    db: Session = Depends(get_db),
+):
+
+    key = _stream_e2e_session_key()
+
+    reader = stream_e2e.FrameReader(
+        key,
+        direction=stream_e2e.DIRECTION_UPLOAD,
+        path=stream_e2e.UPLOAD_PATH,
+    )
+
+    # ------------------------------------------------ destination
+    target_directory = destination_directory or get_default_allowed_path(db)
+
+    if not is_path_allowed(target_directory, db):
+        logger.warning(
+            "Blocked streaming upload attempt outside allowed folders: %s",
+            target_directory,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=("Access denied: Target directory " "is not allowed."),
+        )
+
+    if not os.path.exists(target_directory) or not os.path.isdir(target_directory):
+        raise HTTPException(
+            status_code=400,
+            detail=("Invalid destination " "directory path."),
+        )
+
+    limit = MAX_UPLOAD_BYTES
+
+    # S6: check the daily allowance BEFORE saving anything, mirroring the
+    # plaintext upload. Nothing has been written at this point.
+    check_online_usage_allowance("upload")
+
+    target_file_path = None
+    temp_path = None
+    buffer = None
+    committed = False
+    written = 0
+    validated = False
+
+    try:
+
+        async for piece in request.stream():
+
+            blocks = reader.feed(piece)
+
+            if not validated:
+                # Frame 0 is the metadata frame. Data that arrives before it
+                # is a body that never carried a name to validate against.
+                if reader.metadata is None:
+                    if blocks:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="The encrypted upload did not verify.",
+                        )
+                    continue
+
+                metadata = reader.metadata
+
+                if metadata["size"] > limit:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            "File is too large. The maximum upload size is "
+                            f"{limit // (1024 * 1024)} MB."
+                        ),
+                    )
+
+                target_file_path = _stream_e2e_upload_target(
+                    metadata, target_directory, db
+                )
+
+                temp_path = os.path.join(
+                    os.path.dirname(target_file_path),
+                    f".part-{uuid.uuid4().hex}-{os.path.basename(target_file_path)}",
+                )
+                buffer = open(temp_path, "wb")
+                validated = True
+
+            for block in blocks:
+                written += len(block)
+                if written > limit:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            "File is too large. The maximum upload size is "
+                            f"{limit // (1024 * 1024)} MB."
+                        ),
+                    )
+                buffer.write(block)
+
+        # Raises when the final frame never arrived, so a truncated upload is
+        # refused here rather than committed.
+        reader.close()
+
+        if not validated or buffer is None:
+            raise HTTPException(
+                status_code=400,
+                detail="The encrypted upload did not verify.",
+            )
+
+        if buffer is not None:
+            buffer.close()
+            buffer = None
+
+        free_bytes = shutil.disk_usage(os.path.dirname(target_file_path)).free
+
+        if free_bytes < written:
+            logger.error(
+                "Insufficient disk space for streaming upload: need %s, free %s",
+                written,
+                free_bytes,
+            )
+            raise HTTPException(
+                status_code=507,
+                detail="Not enough free space on the laptop for this file.",
+            )
+
+        os.replace(temp_path, target_file_path)
+        committed = True
+
+    except stream_e2e.FramingError as exc:
+        logger.warning("Refused a malformed streaming E2E upload: %s", exc)
+        raise HTTPException(
+            status_code=400,
+            detail="The encrypted upload did not verify.",
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        logger.error("Streaming E2E upload failed for '%s': %s", target_file_path, exc)
+        raise HTTPException(
+            status_code=500,
+            detail="Upload failed. Please try again.",
+        )
+
+    finally:
+        # Never leave the partial file behind on any failure path.
+        if buffer is not None:
+            try:
+                buffer.close()
+            except OSError:
+                pass
+        if not committed and temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError as cleanup_error:
+                logger.error(
+                    "Could not remove temporary upload '%s': %s",
+                    temp_path,
+                    cleanup_error,
+                )
+
+    # -----------------------------------------------------
+    # Consume quota ONLY after the file is durably in place.
+    # Same lenient behaviour as the plaintext upload: a failure
+    # here keeps the file and reports it as NOT COUNTED.
+    # -----------------------------------------------------
+
+    message = "File uploaded successfully."
+    limit_reached = False
+    usage_recorded = True
+
+    try:
+        consume_online_usage("upload")
+
+    except HTTPException as e:
+        usage_recorded = False
+        if e.status_code == 429:
+            limit_reached = True
+            message = "File uploaded. You've now reached today's upload limit."
+            logger.warning(
+                "UPLOAD NOT COUNTED (limit reached after pre-check): %s",
+                target_file_path,
+            )
+        else:
+            logger.warning(
+                "UPLOAD NOT COUNTED (usage could not be recorded, HTTP %s: %s): %s",
+                e.status_code,
+                e.detail,
+                target_file_path,
+            )
+
+    logger.info("File uploaded (e2e): %s", target_file_path)
+
+    return {
+        "status": "success",
+        "message": message,
+        "path": target_file_path,
+        "limit_reached": limit_reached,
+        "usage_recorded": usage_recorded,
+    }
+
+
+@app.get(stream_e2e.DOWNLOAD_PATH)
+def download_file_e2e(
+    file_path: str = Query(...),
+    start_chunk: int = Query(0, ge=0),
+    current_user: UserModel = Depends(require_subscription_access),
+    db: Session = Depends(get_db),
+):
+
+    key = _stream_e2e_session_key()
+
+    if not is_path_allowed(file_path, db):
+        logger.warning(
+            "Blocked e2e download attempt outside allowed folders: %s", file_path
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=("Access denied: File is " "outside allowed folders."),
+        )
+
+    file_path = _canonical_path(file_path)
+
+    if not os.path.exists(file_path) or os.path.isdir(file_path):
+        raise HTTPException(status_code=404, detail="File not found.")
+
+    consume_online_usage("download")
+
+    size = os.path.getsize(file_path)
+    start = start_chunk * stream_e2e.CHUNK_BYTES
+
+    if start > size:
+        raise HTTPException(
+            status_code=416,
+            detail="Requested range not satisfiable.",
+            headers={"Content-Range": f"bytes */{size}"},
+        )
+
+    logger.info("File downloaded (e2e): %s", file_path)
+
+    def _frames():
+        writer = stream_e2e.FrameWriter(
+            key,
+            direction=stream_e2e.DIRECTION_DOWNLOAD,
+            path=stream_e2e.DOWNLOAD_PATH,
+        )
+        with open(file_path, "rb") as source:
+            source.seek(start)
+            while True:
+                chunk = source.read(stream_e2e.CHUNK_BYTES)
+                if not chunk:
+                    break
+                yield writer.data_bytes(chunk)
+        # Always sent, so the receiver can prove the transfer was not cut short.
+        yield writer.finish_bytes()
+
+    return StreamingResponse(
+        _frames(),
+        media_type=_STREAM_E2E_MEDIA_TYPE,
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@app.api_route(stream_e2e.PREVIEW_PATH, methods=["GET", "HEAD"])
+def preview_file_e2e(
+    request: Request,
+    file_path: str = Query(...),
+    start_chunk: Optional[int] = Query(None, ge=0),
+    current_user: UserModel = Depends(require_subscription_access),
+    db: Session = Depends(get_db),
+):
+
+    key = _stream_e2e_session_key()
+
+    if not is_path_allowed(file_path, db):
+        logger.warning(
+            "Blocked e2e preview attempt outside allowed folders: %s", file_path
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=("Access denied: File is " "outside allowed folders."),
+        )
+
+    file_path = _canonical_path(file_path)
+
+    if not os.path.exists(file_path) or os.path.isdir(file_path):
+        raise HTTPException(status_code=404, detail="File not found.")
+
+    kind, media_type = _preview_kind(file_path)
+
+    if kind is None:
+        raise HTTPException(
+            status_code=415,
+            detail="No preview for this file type. Download it instead.",
+        )
+
+    if kind == "video":
+        subscription = get_online_subscription_status()
+        if subscription["plan"] != "PREMIUM" or subscription["status"] != "active":
+            raise HTTPException(
+                status_code=402,
+                detail="Video preview is part of Premium.",
+            )
+
+    size = os.path.getsize(file_path)
+
+    # ------------------------------------------------ range
+    # ?start_chunk=N is the canonical form (video seeking is chunk-aligned).
+    # A standard Range header is accepted too, mapped down to its chunk and
+    # sliced, matching design §2.5: exact for chunk-aligned reads, and off by
+    # at most one chunk otherwise. Type sniffing happens on the decrypted head
+    # bytes on the client, never on this ciphertext.
+    if start_chunk is not None:
+        start = start_chunk * stream_e2e.CHUNK_BYTES
+        end = size - 1
+    else:
+        byte_range = _parse_byte_range(request.headers.get("range"), size)
+        if byte_range is None:
+            start, end = 0, size - 1
+        else:
+            start, end = byte_range
+
+    if start > size:
+        raise HTTPException(
+            status_code=416,
+            detail="Requested range not satisfiable.",
+            headers={"Content-Range": f"bytes */{size}"},
+        )
+
+    # No Content-Disposition / media type for the plaintext file: the response
+    # is frames, and the client derives the name and type from the path it
+    # asked for and the decrypted head bytes.
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+
+    length = max(end - start + 1, 0)
+
+    status_code = 206 if (start > 0 or end < size - 1) else 200
+
+    # No Content-Length: the body is frames, whose size is not the plaintext
+    # length, and a wrong Content-Length truncates the stream. Content-Range
+    # describes the *plaintext* range the frames carry, which is what the
+    # client seeks on.
+    if status_code == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+
+    if request.method == "HEAD":
+        return Response(
+            status_code=status_code,
+            headers=headers,
+            media_type=_STREAM_E2E_MEDIA_TYPE,
+        )
+
+    if start == 0:
+        logger.info("File preview (e2e): %s (%s)", file_path, kind)
+
+    def _frames():
+        writer = stream_e2e.FrameWriter(
+            key,
+            direction=stream_e2e.DIRECTION_DOWNLOAD,
+            path=stream_e2e.PREVIEW_PATH,
+        )
+        skip = start % stream_e2e.CHUNK_BYTES
+        remaining = length
+        first = True
+
+        with open(file_path, "rb") as source:
+            source.seek(start - skip)
+            while remaining > 0:
+                want = min(
+                    stream_e2e.CHUNK_BYTES,
+                    remaining + (skip if first else 0),
+                )
+                chunk = source.read(want)
+                if not chunk:
+                    break
+                if first:
+                    chunk = chunk[skip : skip + remaining]
+                    first = False
+                if not chunk:
+                    break
+                yield writer.data_bytes(chunk)
+                remaining -= len(chunk)
+
+        yield writer.finish_bytes()
+
+    return StreamingResponse(
+        _frames(),
+        status_code=status_code,
+        media_type=_STREAM_E2E_MEDIA_TYPE,
+        headers=headers,
+    )
 
 
 # =========================================================
