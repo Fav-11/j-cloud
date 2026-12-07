@@ -56,6 +56,13 @@ the report alone.
   deployment, commit, push, tag, build or store upload without explicit
   authorization for that specific action.
 
+## 3b. Companion projects (paths to remember)
+
+- Phone app (Flutter): `C:\Users\FAV-11\Documents\j_cloud_app\my_cloud_app`
+  (Git Bash: `/c/Users/FAV-11/Documents/j_cloud_app/my_cloud_app`). The download
+  resume phone half lives there (`lib/services/api_service.dart`,
+  `downloadFileStreamed`). Outside this repo; only touch it when asked.
+
 ## 4. Repository facts to respect
 
 - Migrations are owner-applied (`alembic` head must match the bundle; see

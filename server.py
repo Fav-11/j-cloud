@@ -4,6 +4,7 @@ import base64
 import ctypes
 import hashlib
 import heapq
+import hmac
 import ipaddress
 import json
 import logging
@@ -840,6 +841,93 @@ app.add_middleware(UploadSizeLimitMiddleware)
 
 
 # =========================================================
+# Download Timing (diagnostic only)
+# =========================================================
+#
+# Where a download spends its time before the phone gets response
+# headers: the path/usage checks run before FileResponse can send
+# anything. This middleware measures that wait and the total body
+# time without touching the response, so a reported "download
+# hangs then the relay reconnects" can be attributed to a stage
+# instead of guessed at.
+#
+# Pure ASGI, not BaseHTTPMiddleware: the body is passed through
+# message by message and never buffered or re-framed. Only the
+# download route is measured; every other request is untouched.
+
+
+class DownloadTimingMiddleware:
+    """Log time-to-headers and total time for one download route."""
+
+    _WATCHED_PATH = "/api/v1/files/download"
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("path") != self._WATCHED_PATH:
+            await self.app(scope, receive, send)
+            return
+
+        started = time.monotonic()
+        headers_at = None
+        status_code = None
+        request_id = uuid.uuid4().hex[:8]
+
+        # Request.state reads this dict; the endpoint logs the same id so
+        # the usage-check line can be matched to the header timing line.
+        scope.setdefault("state", {})["download_timing_id"] = request_id
+
+        async def timed_send(message):
+            nonlocal headers_at, status_code
+
+            if message["type"] == "http.response.start" and headers_at is None:
+                headers_at = time.monotonic()
+                status_code = message.get("status")
+                logger.info(
+                    "Download timing [%s]: response headers after %.1f ms "
+                    "(status=%s)",
+                    request_id,
+                    (headers_at - started) * 1000.0,
+                    status_code,
+                )
+
+            await send(message)
+
+        try:
+            await self.app(scope, receive, timed_send)
+        except Exception:
+            logger.exception(
+                "Download timing [%s]: failed after %.1f ms (headers_sent=%s)",
+                request_id,
+                (time.monotonic() - started) * 1000.0,
+                headers_at is not None,
+            )
+            raise
+        else:
+            finished = time.monotonic()
+
+            if headers_at is None:
+                logger.warning(
+                    "Download timing [%s]: finished after %.1f ms without "
+                    "response headers",
+                    request_id,
+                    (finished - started) * 1000.0,
+                )
+                return
+
+            logger.info(
+                "Download timing [%s]: body finished after %.1f ms "
+                "(headers=%.1f ms, body=%.1f ms, status=%s)",
+                request_id,
+                (finished - started) * 1000.0,
+                (headers_at - started) * 1000.0,
+                (finished - headers_at) * 1000.0,
+                status_code,
+            )
+
+
+# =========================================================
 # Tunnel E2E (Cloudflare Quick Tunnel)
 # =========================================================
 #
@@ -1114,6 +1202,10 @@ class TunnelE2EMiddleware:
 
 
 app.add_middleware(TunnelE2EMiddleware)
+
+# Outermost: measures from the request reaching the app to the first
+# response byte going out, including every middleware and dependency.
+app.add_middleware(DownloadTimingMiddleware)
 
 
 # =========================================================
@@ -3721,10 +3813,60 @@ def stop_cloudflare_tunnel():
 # System Tray
 # =========================================================
 
-# Set once the startup tray notification has been shown, so it is
-# displayed exactly once per process start and never on tray restarts
-# or subsequent health checks / menu refreshes.
+# Set once the startup notification has been shown, so it is
+# displayed exactly once per process start. A healthy tray restart clears
+# it and re-announces, because the servers (and therefore the user's
+# expectation) came back up again.
 _startup_notified: bool = False
+
+# False in environments where the PowerShell toast transport must not be
+# used (headless runs, policy-restricted machines). The startup
+# notification then falls back to the tray balloon. The tray menu
+# toggles this, so it is the user's persisted preference, not a constant.
+# ---------------------------------------------------------
+
+TOAST_PREFERENCE_FILE = os.path.join(
+    USER_DATA_DIR,
+    ".toast_enabled",
+)
+
+DEFAULT_TOAST_ENABLED = True  # Preserves existing behaviour for upgrades
+
+
+def load_toast_enabled() -> bool:
+    """Load the user's Windows toast preference.
+
+    Returns True when the modern toast is wanted, False when the user
+    chose the balloon instead. Defaults to True for backward
+    compatibility with existing installations.
+    """
+    try:
+        if os.path.exists(TOAST_PREFERENCE_FILE):
+            with open(TOAST_PREFERENCE_FILE, "r", encoding="utf-8") as f:
+                return f.read().strip().lower() == "enabled"
+    except Exception as e:
+        logger.warning("Failed to load toast preference: %s", e)
+    return DEFAULT_TOAST_ENABLED
+
+
+def save_toast_enabled(enabled: bool) -> bool:
+    """Save the user's Windows toast preference. True on success."""
+    try:
+        with open(TOAST_PREFERENCE_FILE, "w", encoding="utf-8") as f:
+            f.write("enabled" if enabled else "disabled")
+        logger.info("Toast preference saved: %s", "enabled" if enabled else "disabled")
+        return True
+    except Exception as e:
+        logger.error("Failed to save toast preference: %s", e)
+        return False
+
+
+def get_toast_enabled() -> bool:
+    """Get the current toast preference (True = modern Windows toast)."""
+    return load_toast_enabled()
+
+
+_show_toast_windows: bool = load_toast_enabled()
 
 # =========================================================
 # Controlled restart (system tray)
@@ -3778,6 +3920,126 @@ def _notify_tray(message: str, title: str = "J-Cloud Server") -> None:
         logger.warning("Could not show the tray notification: %s", exc)
 
 
+# The exact title/message of the startup notification. A healthy tray
+# restart re-announces this same text.
+_STARTUP_MESSAGE = "J-Cloud has started running, right click the icon for more settings"
+_STARTUP_TITLE = "J-Cloud"
+
+# Windows groups toasts by an AppUserModelID. The tray icon is registered
+# separately by pystray; this ID only tells the shell which app a toast
+# came from, so the toast renders as a real Windows notification rather
+# than a generic "PowerShell" message.
+_TOAST_APP_ID = "JCloud.Server.Tray"
+
+
+def _toast_powershell_script(message: str, title: str) -> str:
+    """Build the PowerShell script that shows one modern Windows toast.
+
+    The script exits non-zero when a toast could not be shown, so the
+    caller can fall back to the tray balloon.
+    """
+
+    title_literal = _powershell_literal(title)
+    body_literal = _powershell_literal(message)
+
+    # ToastText02: a bold title line above the body.
+    xml_literal = _powershell_literal(
+        "<toast><visual><binding template=\"ToastText02\">"
+        "<text id=\"1\">" + title + "</text>"
+        "<text id=\"2\">" + message + "</text>"
+        "</binding></visual></toast>"
+    )
+
+    app_id_literal = _powershell_literal(_TOAST_APP_ID)
+
+    signature = (
+        "using System;\n"
+        "using System.Runtime.InteropServices;\n"
+        "public class JCloudToastAumid {\n"
+        "    [DllImport(\"shell32.dll\", CharSet = CharSet.Unicode)]\n"
+        "    public static extern int SetCurrentProcessExplicitAppUserModelID(string value);\n"
+        "}\n"
+    )
+
+    return (
+        "$ErrorActionPreference = 'Stop'\n"
+        "$appId = " + app_id_literal + "\n"
+        "try {\n"
+        # A real WinRT toast needs the projection loaded first.
+        "    Add-Type -AssemblyName 'System.Runtime.WindowsRuntime'\n"
+        "    [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null\n"
+        "    [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null\n"
+        "    [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null\n"
+        # Setting the process AUMID makes Windows show the toast under this
+        # app; the default (unset) identity renders as "PowerShell".
+        "    $signature = @'\n" + signature + "'@\n"
+        "    if (-not ('JCloudToastAumid' -as [type])) {\n"
+        "        Add-Type -TypeDefinition $signature | Out-Null\n"
+        "    }\n"
+        "    if ('JCloudToastAumid' -as [type]) {\n"
+        "        [void][JCloudToastAumid]::SetCurrentProcessExplicitAppUserModelID($appId)\n"
+        "    }\n"
+        "    $title = " + title_literal + "\n"
+        "    $body = " + body_literal + "\n"
+        "    $xml = " + xml_literal + "\n"
+        "    $document = New-Object -TypeName 'Windows.Data.Xml.Dom.XmlDocument'\n"
+        # LoadXml throws on malformed XML; $ErrorActionPreference='Stop'
+        # plus the catch below turn that into a non-zero exit.
+        "    [void]$document.LoadXml($xml)\n"
+        "    $toast = New-Object -TypeName 'Windows.UI.Notifications.ToastNotification' -ArgumentList $document\n"
+        "    $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId)\n"
+        "    $notifier.Show($toast)\n"
+        "} catch {\n"
+        "    Write-Error $_\n"
+        "    exit 1\n"
+        "}\n"
+    )
+
+
+def _show_toast(message: str, title: str) -> bool:
+    """Show one modern Windows toast. True only when it really posted.
+
+    ``winsdk``/``winrt`` cannot be installed here: neither publishes a
+    cp314 wheel and their sdist needs a C toolchain this machine does not
+    have (that build failed on CMAKE_CXX_COMPILER), so the supported
+    stdlib route is a short documented WinRT call through PowerShell. It
+    is not screen scraping: the WinRT projection does the work.
+    """
+
+    if sys.platform != "win32" or not _show_toast_windows:
+        return False
+
+    try:
+        result = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                _toast_powershell_script(message, title),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not show the Windows toast: %s", exc)
+        return False
+
+    if result.returncode != 0:
+        logger.warning(
+            "The Windows toast could not be shown (exit %s): %s",
+            result.returncode,
+            (result.stderr or "").strip()[:200],
+        )
+        return False
+
+    return True
+
+
 def _notify_startup_once() -> None:
 
     global _startup_notified
@@ -3787,10 +4049,13 @@ def _notify_startup_once() -> None:
 
     _startup_notified = True
 
-    _notify_tray(
-        "J-Cloud has started running, right click the icon for more settings",
-        "J-Cloud",
-    )
+    # Prefer the modern toast. The balloon is the fallback for machines
+    # where the toast transport is unavailable (a headless run with no
+    # tray icon, or a policy that blocks PowerShell).
+    if _show_toast(_STARTUP_MESSAGE, _STARTUP_TITLE):
+        return
+
+    _notify_tray(_STARTUP_MESSAGE, _STARTUP_TITLE)
 
 
 _restart_controller = RestartController(
@@ -3950,6 +4215,14 @@ def _verify_restart() -> None:
             icon.update_menu()
         except Exception:  # noqa: BLE001
             pass
+
+    if healthy:
+        # The servers came back, so tell the user the same thing a fresh
+        # start tells them. The tray restart never re-runs the startup
+        # event, so the once-only guard is cleared here instead.
+        global _startup_notified
+        _startup_notified = False
+        _notify_startup_once()
 
 
 def _make_tray_image() -> Image.Image:
@@ -4216,6 +4489,34 @@ def _on_tray_disable_auto_start(icon, item):
         _refresh_tray_menu()
     else:
         logger.error("Failed to save auto-start preference")
+
+
+def _on_tray_enable_toasts(icon, item):
+    """Post notifications as modern Windows toasts again."""
+    if not save_toast_enabled(True):
+        logger.error("Failed to save toast preference")
+        return
+
+    logger.info("Windows toast notifications enabled by user")
+
+    global _show_toast_windows
+    _show_toast_windows = True
+
+    _refresh_tray_menu()
+
+
+def _on_tray_disable_toasts(icon, item):
+    """Stop using the Windows toast transport (the tray balloon is used)."""
+    if not save_toast_enabled(False):
+        logger.error("Failed to save toast preference")
+        return
+
+    logger.info("Windows toast notifications disabled by user")
+
+    global _show_toast_windows
+    _show_toast_windows = False
+
+    _refresh_tray_menu()
 
 
 AUTO_START_TASK_NAME = "J-Cloud Server"
@@ -4601,6 +4902,29 @@ def _build_tray_menu() -> "pystray.Menu":
             ),
         )
 
+    # Add notification controls
+    menu_items.append(pystray.Menu.SEPARATOR)
+    if get_toast_enabled():
+        menu_items.append(
+            pystray.MenuItem("Notifications: Windows toast", None, enabled=False),
+        )
+        menu_items.append(
+            pystray.MenuItem(
+                "Use the tray balloon only (no modern toast)",
+                _on_tray_disable_toasts,
+            ),
+        )
+    else:
+        menu_items.append(
+            pystray.MenuItem("Notifications: tray balloon only", None, enabled=False),
+        )
+        menu_items.append(
+            pystray.MenuItem(
+                "Use modern Windows toasts",
+                _on_tray_enable_toasts,
+            ),
+        )
+
     menu_items.extend([
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(
@@ -4750,9 +5074,10 @@ def startup_log_banner():
     start_tray_icon()
 
     # Tell the user the server started successfully. The tray icon now
-    # exists, so the notification can be shown. This runs inside the
+    # exists, so the balloon fallback can be shown. This runs inside the
     # FastAPI startup event, which only runs on the first process start
-    # (tray restarts use lifespan="off"), so the notification fires once.
+    # (tray restarts use lifespan="off"); a successful tray restart
+    # clears the guard in _verify_restart so this text is announced again.
     # It is best-effort and never blocks or delays startup.
     _notify_startup_once()
 
@@ -5277,6 +5602,79 @@ _subscription_cache = {
     "checked_at": 0,
 }
 
+# One deadline covers the whole pre-header download preflight
+# (subscription check + usage call). It stays well inside the phone's
+# 30 s response-head timer, leaving room for the relay leg. A tight
+# deadline can only deny a request, never grant one.
+DOWNLOAD_PREFLIGHT_BUDGET_SECONDS = 12.0
+
+# Guards _subscription_cache reads and writes. The cache warmer and
+# request handlers can refresh concurrently, so a plain assignment is
+# not enough to make the pair (plan, status, checked_at) consistent.
+_subscription_cache_lock = threading.RLock()
+
+# Serialises subscription fetches. Without this, a periodic warm and a
+# request can stampede the backend and both spend the same access token.
+_subscription_fetch_lock = threading.Lock()
+
+# True when the most recent forced fetch reached the backend and got a
+# 200. The cache warmer uses this to back off; it is diagnostic state,
+# never an access decision.
+_subscription_last_fetch_ok = True
+
+# Incremented whenever the cached account changes. A fetch that started
+# under the previous account must not write its verdict after a re-pair.
+_subscription_cache_generation = 0
+
+
+def _remaining_seconds(deadline):
+    """Seconds left before a monotonic deadline (None means unlimited)."""
+
+    if deadline is None:
+        return None
+
+    return deadline - time.monotonic()
+
+
+def _preflight_expired(deadline):
+    remaining = _remaining_seconds(deadline)
+
+    return remaining is not None and remaining <= 0
+
+
+def _bounded_timeout(deadline, limit):
+    """A requests timeout no larger than the budget still available.
+
+    Returns ``limit`` unchanged when there is no deadline, so existing
+    callers keep their exact behavior. Returns None when the budget is
+    already spent, so the caller can stop before opening a socket.
+    """
+
+    remaining = _remaining_seconds(deadline)
+
+    if remaining is None:
+        return limit
+
+    if remaining <= 0:
+        return None
+
+    return max(0.1, min(float(limit), remaining))
+
+
+def _preflight_timeout_error(stage):
+    """The coded reply used when the download preflight budget is spent."""
+
+    logger.warning("Download preflight budget exhausted during %s.", stage)
+
+    return CodedHTTPException(
+        status_code=503,
+        code="download_preflight_timeout",
+        detail=(
+            "My Cloud couldn't finish checking this download in time. "
+            "The laptop's internet connection may be slow; try again."
+        ),
+    )
+
 
 def reset_subscription_cache():
     """Reset the cached subscription to its unloaded state.
@@ -5285,19 +5683,31 @@ def reset_subscription_cache():
     previous account's plan cannot be served to the new account (or
     vice versa) while the cache is still within its 5-minute window.
     """
-    global _subscription_cache
+    global _subscription_cache, _subscription_cache_generation
 
-    _subscription_cache = {
-        "plan": "LOCKED",
-        "status": "inactive",
-        "checked_at": 0,
-    }
+    with _subscription_cache_lock:
+
+        _subscription_cache = {
+            "plan": "LOCKED",
+            "status": "inactive",
+            "checked_at": 0,
+        }
+
+        _subscription_cache_generation += 1
 
     logger.info("Subscription cache reset (account changed).")
 
 
-def get_online_subscription_status(force=False, fail_closed=False):
-    global _subscription_cache
+def get_online_subscription_status(force=False, fail_closed=False, deadline=None):
+    """Return the cached (or freshly fetched) subscription.
+
+    ``deadline`` is an optional ``time.monotonic()`` budget shared with the
+    usage check. When it is spent, the check stops before opening a socket
+    and returns the cached verdict; it never grants access. ``None`` keeps
+    the old unbounded behavior for every non-download caller.
+    """
+
+    global _subscription_cache, _subscription_last_fetch_ok, _subscription_cache_generation
 
     # No online account yet
     if not _online_user_token:
@@ -5307,27 +5717,82 @@ def get_online_subscription_status(force=False, fail_closed=False):
         }
 
     # Use cached result for 5 minutes unless forced
-    import time
-
     now = time.time()
 
-    if not force and now - _subscription_cache["checked_at"] < 300:
-        if fail_closed:
+    def cached_status(require_fresh=False):
+        # fail_closed exists to refuse remote access when the backend
+        # cannot be checked. A fetch that ANOTHER request just completed
+        # is a successful check, so it must not be turned into LOCKED.
+        if fail_closed and not require_fresh:
             return {
                 "plan": "LOCKED",
                 "status": "inactive",
             }
-        return {
-            "plan": _subscription_cache["plan"],
-            "status": _subscription_cache["status"],
-        }
+
+        with _subscription_cache_lock:
+            return {
+                "plan": _subscription_cache["plan"],
+                "status": _subscription_cache["status"],
+            }
+
+    with _subscription_cache_lock:
+        cached_at = _subscription_cache["checked_at"]
+        generation = _subscription_cache_generation
+
+    if not force and now - cached_at < 300:
+        return cached_status()
+
+    if _preflight_expired(deadline):
+        logger.warning(
+            "Download preflight budget exhausted before the subscription "
+            "check; using the cached subscription."
+        )
+        return cached_status()
+
+    requested_at = now
+    wait = _remaining_seconds(deadline)
+
+    if wait is None:
+        acquired = _subscription_fetch_lock.acquire()
+    else:
+        acquired = _subscription_fetch_lock.acquire(timeout=max(0.1, wait))
+
+    if not acquired:
+        logger.warning(
+            "Download preflight budget exhausted waiting for another "
+            "subscription refresh; using the cached subscription."
+        )
+        return cached_status()
 
     try:
+
+        # Another request or the cache warmer may have refreshed while we
+        # waited. Reuse that result instead of presenting a second fetch.
+        with _subscription_cache_lock:
+            refreshed_while_waiting = (
+                _subscription_cache["checked_at"] >= requested_at
+            )
+
+        if refreshed_while_waiting:
+            # The cache write proves a fetch succeeded after we arrived;
+            # use its verdict even for a fail-closed remote caller.
+            return cached_status(require_fresh=True)
+
+        timeout = _bounded_timeout(deadline, 5)
+
+        if timeout is None:
+
+            logger.warning(
+                "Download preflight budget exhausted before the subscription "
+                "request; using the cached subscription."
+            )
+
+            return cached_status()
 
         response = requests.get(
             f"{ONLINE_BACKEND_URL}/api/v1/subscriptions/status",
             headers={"Authorization": f"Bearer {_online_user_token}"},
-            timeout=5,
+            timeout=timeout,
         )
 
         # -------------------------------------------------
@@ -5341,47 +5806,65 @@ def get_online_subscription_status(force=False, fail_closed=False):
                 "checking subscription. Refreshing..."
             )
 
-            if refresh_online_access_token():
+            refresh_timeout = _bounded_timeout(deadline, 10)
+
+            if refresh_timeout is None:
+
+                _subscription_last_fetch_ok = False
+
+                logger.warning(
+                    "Download preflight budget exhausted before the token "
+                    "refresh; using the cached subscription."
+                )
+
+                return cached_status()
+
+            if refresh_online_access_token(timeout=refresh_timeout):
 
                 logger.info(
                     "Online access token refreshed. " "Retrying subscription check..."
                 )
 
+                retry_timeout = _bounded_timeout(deadline, 5)
+
+                if retry_timeout is None:
+
+                    _subscription_last_fetch_ok = False
+
+                    logger.warning(
+                        "Download preflight budget exhausted after the token "
+                        "refresh; using the cached subscription."
+                    )
+
+                    return cached_status()
+
                 response = requests.get(
                     f"{ONLINE_BACKEND_URL}/api/v1/subscriptions/status",
                     headers={"Authorization": f"Bearer {_online_user_token}"},
-                    timeout=5,
+                    timeout=retry_timeout,
                 )
 
             else:
+
+                _subscription_last_fetch_ok = False
 
                 logger.warning(
                     "Unable to refresh online access token "
                     "while checking subscription."
                 )
 
-                if fail_closed:
-                    return {
-                        "plan": "LOCKED",
-                        "status": "inactive",
-                    }
-
-                return {
-                    "plan": _subscription_cache["plan"],
-                    "status": _subscription_cache["status"],
-                }
+                return cached_status()
 
         if response.status_code != 200:
+
+            _subscription_last_fetch_ok = False
 
             logger.warning(
                 "Subscription check failed: HTTP %s",
                 response.status_code,
             )
 
-            return {
-                "plan": _subscription_cache["plan"],
-                "status": _subscription_cache["status"],
-            }
+            return cached_status()
 
         data = response.json()
 
@@ -5389,11 +5872,24 @@ def get_online_subscription_status(force=False, fail_closed=False):
 
         status = str(data.get("status", "inactive")).lower()
 
-        _subscription_cache = {
-            "plan": plan,
-            "status": status,
-            "checked_at": now,
-        }
+        with _subscription_cache_lock:
+
+            if generation != _subscription_cache_generation:
+
+                logger.info(
+                    "Subscription fetch discarded: the paired account "
+                    "changed while the check was in flight."
+                )
+
+                return cached_status()
+
+            _subscription_cache = {
+                "plan": plan,
+                "status": status,
+                "checked_at": time.time(),
+            }
+
+        _subscription_last_fetch_ok = True
 
         logger.info(
             "MY CLOUD SUBSCRIPTION: %s / %s",
@@ -5407,21 +5903,19 @@ def get_online_subscription_status(force=False, fail_closed=False):
         }
 
     except requests.RequestException as e:
+
+        _subscription_last_fetch_ok = False
+
         logger.warning(
             "Subscription check unavailable: %s",
             e,
         )
 
-        if fail_closed:
-            return {
-                "plan": "LOCKED",
-                "status": "inactive",
-            }
+        return cached_status()
 
-        return {
-            "plan": _subscription_cache["plan"],
-            "status": _subscription_cache["status"],
-        }
+    finally:
+
+        _subscription_fetch_lock.release()
 
 
 def refresh_subscription_cache() -> dict:
@@ -5431,16 +5925,155 @@ def refresh_subscription_cache() -> dict:
     a trial activation (or any other entitlement change) made on
     the backend. Returns the same shape as get_online_subscription_status.
     """
-    global _subscription_cache
+    global _subscription_cache, _subscription_cache_generation
 
     if not _online_user_token:
-        _subscription_cache = {"plan": "LOCKED", "status": "inactive", "checked_at": 0}
+        with _subscription_cache_lock:
+            _subscription_cache = {
+                "plan": "LOCKED",
+                "status": "inactive",
+                "checked_at": 0,
+            }
+            _subscription_cache_generation += 1
         return {"plan": "LOCKED", "status": "inactive"}
 
     # Force a fresh fetch by resetting the cache timestamp, then let
-    # get_online_subscription_status do the real work.
-    _subscription_cache["checked_at"] = 0
+    # get_online_subscription_status do the real work. The write is
+    # guarded so a concurrent warm/read never sees a half-built cache;
+    # the generation bump discards a slower fetch that started earlier
+    # and would otherwise overwrite this forced result.
+    with _subscription_cache_lock:
+        _subscription_cache["checked_at"] = 0
+        _subscription_cache_generation += 1
+
     return get_online_subscription_status(force=True)
+
+
+# ---------------------------------------------------------
+# Online cache warmer
+# ---------------------------------------------------------
+#
+# A download waits on the subscription cache and, for Basic, on the usage
+# call before it can send response headers. A cold cache or an access
+# token that expires mid-request can spend 5 s + 10 s + 5 s inside that
+# wait. This daemon keeps both warm in the background so the request path
+# normally finds a fresh cache and a valid token.
+#
+# It is started from the ``__main__`` entrypoint, not at import time, so
+# tests that import ``server.app`` never spawn a network thread. It makes
+# no access decision: every gate still runs on the request path.
+
+ONLINE_CACHE_WARM_SECONDS = 240.0
+ONLINE_CACHE_RETRY_SECONDS = 900.0
+ONLINE_CACHE_MAX_RETRY_SECONDS = 1800.0
+ONLINE_TOKEN_REFRESH_WINDOW_SECONDS = 300.0
+ONLINE_TOKEN_UNKNOWN_REFRESH_SECONDS = 3000.0
+
+
+def _jwt_seconds_remaining(token, now=None):
+    """Seconds until a JWT's ``exp``, without verifying its signature.
+
+    Used only to schedule a refresh. Returns None when the token is not
+    a decodable JWT; no token value is ever logged.
+    """
+
+    if not token:
+        return None
+
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        data = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
+        expiry = float(data["exp"])
+    except Exception:  # noqa: BLE001 - opaque/malformed token is not fatal
+        return None
+
+    return expiry - (time.time() if now is None else now)
+
+
+class OnlineCacheWarmer(threading.Thread):
+    """Keep the access token and the 5-minute subscription cache warm."""
+
+    def __init__(self):
+        super().__init__(name="jcloud-online-cache-warmer", daemon=True)
+        self._stop_event = threading.Event()
+        self._last_unknown_refresh = 0.0
+
+    def stop(self):
+        self._stop_event.set()
+
+    def _refresh_access_token_if_needed(self) -> bool:
+        remaining = _jwt_seconds_remaining(_online_user_token)
+        now = time.time()
+
+        if remaining is None:
+            # Opaque token: no safe expiry to read, so refresh on a fixed
+            # 50-minute cadence instead of guessing.
+            if now - self._last_unknown_refresh < ONLINE_TOKEN_UNKNOWN_REFRESH_SECONDS:
+                return True
+
+            self._last_unknown_refresh = now
+
+        elif remaining > ONLINE_TOKEN_REFRESH_WINDOW_SECONDS:
+            return True
+
+        if not refresh_online_access_token(timeout=10):
+            logger.warning("Online cache warmer: access token refresh failed.")
+            return False
+
+        return True
+
+    def _tick(self) -> bool:
+        """Refresh the token and subscription once. False means back off."""
+
+        # The uvicorn startup event restores these too; loading here makes
+        # the very first tick (which runs before that event) useful.
+        if not _online_user_token:
+            load_online_user_token()
+
+        if not _online_refresh_token:
+            load_online_refresh_token()
+
+        if not _online_user_token:
+            return True
+
+        if _online_refresh_token:
+            if not self._refresh_access_token_if_needed():
+                return False
+
+        subscription = get_online_subscription_status(force=True)
+
+        if not _subscription_last_fetch_ok:
+            logger.warning(
+                "Online cache warmer: subscription refresh failed (cached plan=%s).",
+                subscription.get("plan", "?"),
+            )
+            return False
+
+        return True
+
+    def run(self):
+        failures = 0
+
+        while not self._stop_event.is_set():
+            try:
+                ok = self._tick()
+            except Exception as exc:  # noqa: BLE001 - the thread must survive
+                logger.warning("Online cache warmer tick failed: %s", exc)
+                ok = False
+
+            if ok:
+                failures = 0
+                delay = ONLINE_CACHE_WARM_SECONDS
+            else:
+                failures += 1
+                delay = (
+                    ONLINE_CACHE_RETRY_SECONDS
+                    if failures == 1
+                    else ONLINE_CACHE_MAX_RETRY_SECONDS
+                )
+
+            self._stop_event.wait(delay)
 
 
 @app.post("/api/v1/subscriptions/trial/activate")
@@ -5503,9 +6136,23 @@ def require_subscription_access(
     # like LAN, not force-closed remote checks.
     is_relay_request = bool(request.headers.get("X-JCloud-Relay"))
 
+    # Downloads are the only flow that waits on the online checks after
+    # the phone has already sent the request. Give the subscription check
+    # and the usage check ONE budget, so neither can silently spend the
+    # other's time; the endpoint reuses this value for consume_online_usage.
+    download_deadline = None
+
+    if request.url.path == "/api/v1/files/download":
+
+        download_deadline = (
+            time.monotonic() + DOWNLOAD_PREFLIGHT_BUDGET_SECONDS
+        )
+
+        request.state.download_deadline = download_deadline
+
     # Normal check:
     # Local access can use the existing subscription-cache behavior.
-    subscription = get_online_subscription_status()
+    subscription = get_online_subscription_status(deadline=download_deadline)
 
     # Remote Cloudflare access:
     # Always perform a fresh check and fail closed if the
@@ -5515,6 +6162,7 @@ def require_subscription_access(
         subscription = get_online_subscription_status(
             force=True,
             fail_closed=True,
+            deadline=download_deadline,
         )
 
         if subscription["plan"] != "PREMIUM" or subscription["status"] != "active":
@@ -5573,7 +6221,7 @@ def require_premium_access(
     return current_user
 
 
-def consume_online_usage(operation: str):
+def consume_online_usage(operation: str, deadline=None):
     """
     Ask the Online Backend for permission to perform
     an upload or download.
@@ -5586,6 +6234,12 @@ def consume_online_usage(operation: str):
 
     Locked:
         Blocked.
+
+    ``deadline`` is an optional ``time.monotonic()`` budget shared with
+    the subscription check. When it is spent, a Basic check that still
+    needs the backend fails with ``download_preflight_timeout`` instead
+    of letting the phone time out waiting for headers. ``None`` keeps
+    the old unbounded behavior for uploads and existing callers.
     """
 
     operation = operation.strip().lower()
@@ -5603,8 +6257,8 @@ def consume_online_usage(operation: str):
             detail="Online account authentication required.",
         )
 
-    # Check current subscription
-    subscription = get_online_subscription_status()
+    # Check current subscription (same budget as this usage call).
+    subscription = get_online_subscription_status(deadline=deadline)
 
     plan = subscription["plan"]
     status = subscription["status"]
@@ -5626,6 +6280,11 @@ def consume_online_usage(operation: str):
 
     # Basic must ask the Online Backend
     if plan == "BASIC":
+        timeout = _bounded_timeout(deadline, 5)
+
+        if timeout is None:
+            raise _preflight_timeout_error("usage check")
+
         try:
             response = requests.post(
                 f"{ONLINE_BACKEND_URL}/api/v1/usage/consume",
@@ -5636,7 +6295,7 @@ def consume_online_usage(operation: str):
                 json={
                     "operation": operation,
                 },
-                timeout=5,
+                timeout=timeout,
             )
 
             # -------------------------------------------------
@@ -5650,11 +6309,21 @@ def consume_online_usage(operation: str):
                     "consuming usage. Refreshing..."
                 )
 
-                if refresh_online_access_token():
+                refresh_timeout = _bounded_timeout(deadline, 10)
+
+                if refresh_timeout is None:
+                    raise _preflight_timeout_error("token refresh")
+
+                if refresh_online_access_token(timeout=refresh_timeout):
 
                     logger.info(
                         "Online access token refreshed. " "Retrying usage check..."
                     )
+
+                    retry_timeout = _bounded_timeout(deadline, 5)
+
+                    if retry_timeout is None:
+                        raise _preflight_timeout_error("usage retry")
 
                     response = requests.post(
                         f"{ONLINE_BACKEND_URL}/api/v1/usage/consume",
@@ -5665,7 +6334,7 @@ def consume_online_usage(operation: str):
                         json={
                             "operation": operation,
                         },
-                        timeout=5,
+                        timeout=retry_timeout,
                     )
 
                 else:
@@ -5674,6 +6343,9 @@ def consume_online_usage(operation: str):
                         "Unable to refresh online access token "
                         "while consuming usage."
                     )
+
+                    if _preflight_expired(deadline):
+                        raise _preflight_timeout_error("token refresh")
 
                     raise CodedHTTPException(
                         status_code=503,
@@ -5691,6 +6363,11 @@ def consume_online_usage(operation: str):
                 "Usage check unavailable: %s",
                 e,
             )
+
+            # A request that ran out the shared budget is a timeout, not a
+            # generic outage: report the code the app can act on.
+            if _preflight_expired(deadline):
+                raise _preflight_timeout_error("usage check")
 
             # Fail closed so Basic users cannot bypass
             # the daily limit if the Online Backend is down.
@@ -6580,10 +7257,28 @@ def register_with_online_backend(user_token: str, tunnel_url: str | None = None)
 _online_refresh_lock = threading.Lock()
 
 
-def refresh_online_access_token() -> bool:
-    presented = _online_refresh_token
+def refresh_online_access_token(timeout=None) -> bool:
+    """Refresh the access token, optionally within a bounded budget.
 
-    with _online_refresh_lock:
+    ``timeout`` bounds both the wait for another refresh and the HTTP
+    request, so a download's preflight deadline is not spent queued behind
+    a slow refresh. ``None`` preserves the original unbounded wait and the
+    10 s request timeout for every existing caller.
+    """
+
+    presented = _online_refresh_token
+    deadline = None if timeout is None else time.monotonic() + timeout
+
+    if timeout is None:
+        acquired = _online_refresh_lock.acquire()
+    else:
+        acquired = _online_refresh_lock.acquire(timeout=max(0.1, timeout))
+
+    if not acquired:
+        logger.warning("Timed out waiting for another online token refresh.")
+        return False
+
+    try:
         if (
             presented is not None
             and _online_refresh_token is not None
@@ -6592,10 +7287,25 @@ def refresh_online_access_token() -> bool:
             logger.info("Online access token was already refreshed by another request.")
             return True
 
-        return _refresh_online_access_token_locked()
+        if deadline is not None and time.monotonic() >= deadline:
+            logger.warning(
+                "Download preflight budget exhausted before the token refresh."
+            )
+            return False
+
+        request_timeout = (
+            10
+            if deadline is None
+            else max(0.1, deadline - time.monotonic())
+        )
+
+        return _refresh_online_access_token_locked(timeout=request_timeout)
+
+    finally:
+        _online_refresh_lock.release()
 
 
-def _refresh_online_access_token_locked() -> bool:
+def _refresh_online_access_token_locked(timeout=10) -> bool:
     global _online_user_token, _online_refresh_token, _last_refresh_failure
 
     _last_refresh_failure = None
@@ -6608,7 +7318,7 @@ def _refresh_online_access_token_locked() -> bool:
         response = requests.post(
             f"{ONLINE_BACKEND_URL}/api/v1/auth/refresh",
             json={"refresh_token": _online_refresh_token},
-            timeout=10,
+            timeout=timeout,
         )
 
         if response.status_code != 200:
@@ -9325,8 +10035,228 @@ def recent_files(
 # =========================================================
 
 
+# -----------------------------------------------------
+# Resumable download tokens (Part 2 / B2)
+#
+# A transfer that dies mid-body — a relay session close, a dropped
+# phone connection, a hotspot re-map — used to start again from zero,
+# which for a large file on Basic also spends a second daily
+# allowance. The endpoint already serves Range requests correctly,
+# so the phone could continue from the byte it already holds; what
+# it lacked was proof that a continuation belongs to the transfer
+# that already paid. That proof is this token.
+#
+# The token is an HMAC over the transfer's identity — user, canonical
+# path, size, mtime_ns, expiry and a nonce — under a secret generated
+# at process start and never persisted, so a restart invalidates every
+# token (acceptable: the client restarts the transfer).
+#
+# It grants nothing on its own. Every request still runs
+# is_path_allowed() first, and a token can only turn one paid
+# transfer into a continuation of itself: same user, same bytes,
+# same file, before its expiry. The daily allowance is charged
+# once, on the request that starts the transfer. A missing, forged,
+# expired or spent token on a continuation is refused with 403
+# download_session_invalid, and the client restarts from zero and
+# pays one new allowance.
+# -----------------------------------------------------
+
+DOWNLOAD_RESUME_TTL_SECONDS = 900
+
+DOWNLOAD_RESUME_MAX_ENTRIES = 256
+
+_download_resume_secret = secrets.token_bytes(32)
+
+_download_resume_lock = threading.Lock()
+
+# nonce -> {
+#     "user", "path", "size", "mtime_ns", "expires_at", "revoked"
+# }
+_download_resume_tokens = {}
+
+def _prune_download_resume_tokens_locked():
+
+    """Drop revoked and expired entries, then keep the store bounded.
+
+    Caller must hold ``_download_resume_lock``.
+    """
+
+    now = time.time()
+
+    for nonce in [
+        nonce
+        for nonce, record in _download_resume_tokens.items()
+        if record["revoked"] or record["expires_at"] <= now
+    ]:
+        del _download_resume_tokens[nonce]
+
+    overflow = len(_download_resume_tokens) - DOWNLOAD_RESUME_MAX_ENTRIES
+
+    if overflow > 0:
+        oldest = sorted(
+            _download_resume_tokens,
+            key=lambda nonce: _download_resume_tokens[nonce]["expires_at"],
+        )[:overflow]
+
+        for nonce in oldest:
+            del _download_resume_tokens[nonce]
+
+def _download_resume_fingerprint(username, canonical_path, size, mtime_ns, expiry_text, nonce):
+
+    """HMAC over the transfer identity. The expiry is the token's own
+    text, so the signature covers it exactly as it was issued."""
+
+    message = "|".join(
+        [
+            str(username),
+            str(canonical_path),
+            str(size),
+            str(mtime_ns),
+            str(expiry_text),
+            str(nonce),
+        ]
+    )
+
+    return hmac.new(
+        _download_resume_secret, message.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+def _issue_download_resume_token(username, canonical_path, size, mtime_ns):
+
+    """Mint a token bound to this user, this file and this size."""
+
+    expires_at = time.time() + DOWNLOAD_RESUME_TTL_SECONDS
+    expiry_text = "%.0f" % expires_at
+    nonce = secrets.token_hex(8)
+
+    fingerprint = _download_resume_fingerprint(
+        username, canonical_path, size, mtime_ns, expiry_text, nonce
+    )
+
+    with _download_resume_lock:
+        _download_resume_tokens[nonce] = {
+            "user": username,
+            "path": canonical_path,
+            "size": size,
+            "mtime_ns": mtime_ns,
+            "expires_at": expires_at,
+            "revoked": False,
+        }
+
+        # Prune after the insert, so the newest token is never the one
+        # dropped by the cap.
+        _prune_download_resume_tokens_locked()
+
+    return ".".join([expiry_text, nonce, fingerprint])
+
+def _lookup_download_resume_token(token, username, canonical_path, size, mtime_ns):
+
+    """Return the nonce of a valid continuation token, else None.
+
+    Every mismatch — bad shape, wrong HMAC, expiry, revoked, or a
+    record bound to another user, path, size or mtime — fails closed.
+    """
+
+    if not token:
+        return None
+
+    parts = token.split(".")
+
+    if len(parts) != 3:
+        return None
+
+    expiry_text, nonce, fingerprint = parts
+
+    expected = _download_resume_fingerprint(
+        username, canonical_path, size, mtime_ns, expiry_text, nonce
+    )
+
+    if not hmac.compare_digest(expected, fingerprint):
+        return None
+
+    try:
+        expires_at = float(expiry_text)
+    except ValueError:
+        return None
+
+    if expires_at <= time.time():
+        return None
+
+    with _download_resume_lock:
+        record = _download_resume_tokens.get(nonce)
+
+        if record is None or record["revoked"]:
+            return None
+
+        if (
+            record["user"] != username
+            or record["path"] != canonical_path
+            or record["size"] != size
+            or record["mtime_ns"] != mtime_ns
+        ):
+            return None
+
+        return nonce
+
+def _rotate_download_resume_token(nonce, username, canonical_path, size, mtime_ns):
+
+    """Spend one token and mint the next for the same transfer.
+
+    Rotating keeps a long transfer from reusing a single nonce, while
+    the binding stays identical, so the new token proves exactly what
+    the old one did.
+    """
+
+    _revoke_download_resume_token(nonce)
+
+    return _issue_download_resume_token(username, canonical_path, size, mtime_ns)
+
+def _revoke_download_resume_token(nonce):
+
+    """Mark a token spent; a replay after this gets 403."""
+
+    with _download_resume_lock:
+        record = _download_resume_tokens.get(nonce)
+
+        if record is not None:
+            record["revoked"] = True
+
+
+def _download_continuation_start(range_header):
+
+    """Bytes this request wants to continue from, or None.
+
+    Only an open-ended "bytes=<n>-" with n > 0 counts: that is what a
+    resumption sends. A bounded range (a seek) keeps the ordinary
+    request path, so nothing that uses Range today changes behaviour.
+    """
+
+    if not range_header:
+        return None
+
+    header = range_header.strip()
+
+    if not header.lower().startswith("bytes="):
+        return None
+
+    spec = header[6:].strip()
+
+    if "," in spec or not spec.endswith("-"):
+        return None
+
+    start_text = spec[:-1].strip()
+
+    if not start_text.isdigit():
+        return None
+
+    start = int(start_text)
+
+    return start if start > 0 else None
+
+
 @app.get("/api/v1/files/download")
 def download_file(
+    request: Request,
     file_path: str = Query(...),
     current_user: UserModel = Depends(require_subscription_access),
     db: Session = Depends(get_db),
@@ -9366,19 +10296,110 @@ def download_file(
 
         raise HTTPException(status_code=404, detail="File not found.")
 
+    file_stat = os.stat(file_path)
+
     # -----------------------------------------------------
     # Check download usage
+    #
+    # A continuation proves the allowance was already charged for
+    # this transfer, so it skips the usage call; starting a new
+    # transfer still pays exactly once.
     # -----------------------------------------------------
 
-    consume_online_usage("download")
+    continuation_start = _download_continuation_start(
+        request.headers.get("range")
+    )
 
-    logger.info("File downloaded: %s", file_path)
+    resume_user = getattr(current_user, "username", "") or ""
 
-    return FileResponse(
+    if continuation_start:
+
+        resume_nonce = _lookup_download_resume_token(
+            request.headers.get("x-jcloud-download-token"),
+            resume_user,
+            file_path,
+            file_stat.st_size,
+            file_stat.st_mtime_ns,
+        )
+
+        if resume_nonce is None:
+
+            logger.warning(
+                "Refused download continuation at byte %d for %s: "
+                "no valid resume token",
+                continuation_start,
+                file_path,
+            )
+
+            raise CodedHTTPException(
+                status_code=403,
+                code="download_session_invalid",
+                detail=(
+                    "This download cannot be resumed. "
+                    "Start it again."
+                ),
+            )
+
+        logger.info(
+            "Download resumed at byte %d for %s (usage already charged)",
+            continuation_start,
+            file_path,
+        )
+
+        # Nothing left to send: the transfer already finished, so the
+        # token is spent and a replay must not be honoured again.
+        if continuation_start >= file_stat.st_size:
+
+            _revoke_download_resume_token(resume_nonce)
+
+            raise HTTPException(
+                status_code=416,
+                detail="Range beyond end of file.",
+            )
+
+        resume_token = _rotate_download_resume_token(
+            resume_nonce,
+            resume_user,
+            file_path,
+            file_stat.st_size,
+            file_stat.st_mtime_ns,
+        )
+
+    else:
+
+        usage_started = time.monotonic()
+
+        usage = consume_online_usage(
+            "download",
+            deadline=getattr(request.state, "download_deadline", None),
+        )
+
+        logger.info(
+            "Download usage check [%s] for %s took %.1f ms (plan=%s)",
+            getattr(request.state, "download_timing_id", "-"),
+            os.path.basename(file_path),
+            (time.monotonic() - usage_started) * 1000.0,
+            (usage or {}).get("plan", "?"),
+        )
+
+        logger.info("File downloaded: %s", file_path)
+
+        resume_token = _issue_download_resume_token(
+            resume_user,
+            file_path,
+            file_stat.st_size,
+            file_stat.st_mtime_ns,
+        )
+
+    response = FileResponse(
         path=file_path,
         filename=os.path.basename(file_path),
         media_type="application/octet-stream",
     )
+
+    response.headers["X-JCloud-Download-Token"] = resume_token
+
+    return response
 
 
 # =========================================================
@@ -13339,5 +14360,10 @@ if __name__ == "__main__":
 
     # S9: the laptop's own key and certificate for same-Wi-Fi HTTPS.
     init_lan_certificate()
+
+    # Keep the subscription cache and access token warm off the request
+    # path, so a download does not spend the phone's head-timeout budget
+    # discovering a cold cache. Daemon: process exit does not wait for it.
+    OnlineCacheWarmer().start()
 
     _serve_forever()

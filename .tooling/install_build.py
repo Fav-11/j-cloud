@@ -22,12 +22,20 @@ DIST_EXE = PROJECT / "dist" / "JCloudServer" / "JCloudServer.exe"
 INSTALL_DIR = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "J-Cloud"
 INSTALLED_EXE = INSTALL_DIR / "JCloudServer.exe"
 
-# Updated 2026-12-05 (second rebuild, shipping the streaming E2E routes).
+# Updated 2026-12-07 (instrumentation-only rebuild for the relay download
+# investigation: DownloadTimingMiddleware, usage-check timing and the relay
+# session-close byte/time log). No behaviour change was shipped here; Part 1
+# of RELAY_DOWNLOAD_STABILITY_FIX_DESIGN.md is source-only until this build has
+# captured a failing download.
 # build_desktop.ps1 rebuilt the frozen exe against the pinned venv-build
 # (SMOKE TEST PASSED) and makensis repackaged installer.nsi.
 #
-#   installer  JCloudServer-Setup.exe      36f76d92...673d91
-#   frozen exe dist/JCloudServer/JCloudServer.exe  47818e70...e2e773
+#   installer  JCloudServer-Setup.exe      92c767a0...dd68cd5
+#   frozen exe dist/JCloudServer/JCloudServer.exe  2eb4fa65...1517d1
+#
+# Superseded pins from the 2026-12-05 streaming-E2E rebuild:
+#   installer  36f76d92d97801e4c5ff80246df157c9cdd475d2215ce67b0b0b8e2ff8673d91
+#   frozen exe 47818e70133e87f6e27263f570d5ab14baed2770a93aefcadd2b603e2be2e773
 #
 # Superseded pins from the earlier 2026-12-05 clean rebuild:
 #   installer  46a1c62bc7c7a933b69e5280a41812b8a255929966df9614e421571bca962533
@@ -36,8 +44,11 @@ INSTALLED_EXE = INSTALL_DIR / "JCloudServer.exe"
 # The bundled bytecode and data files were compared module-by-module against a
 # fresh compile of HEAD before these pins were set; the installer sha256
 # sidecar on disk records the same installer digest.
-INSTALLER_HASH = "36f76d92d97801e4c5ff80246df157c9cdd475d2215ce67b0b0b8e2ff8673d91"
-EXE_HASH = "47818e70133e87f6e27263f570d5ab14baed2770a93aefcadd2b603e2be2e773"
+INSTALLER_HASH = "92c767a0a09340203896ef2c83db511aaf1049d8cfd890004d71ce180dd68cd5"
+EXE_HASH = "2eb4fa65c3c4d63df95272dc4c280bbec618c96603c901b6f909bd7cc11517d1"
+# Superseded pin from the 2026-12-06 startup-notification rebuild:
+# INSTALLER_HASH = "d4d1a07ab6091a0a5e68b58890623408f39028840eb404a4f04f2f19685b3166"
+# EXE_HASH = "67d72e693576b69bc147a137963bb7423dfedab900b26a696b5348c9ea7a1c9a"
 # Pins from the 2026-12-05 incremental rebuild, kept for reference:
 # INSTALLER_HASH = "7c7d45e98012b8ea9419bb6375958bd033dde602f6b17c25cf1c054c7677c579"
 # EXE_HASH = "941ce581d5ee58964eaba8bd27c928dc607253937b0c9458d7fd1bc6e2b90ff9"

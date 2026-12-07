@@ -1042,7 +1042,7 @@ class RelayClient:
             # a long-lived paired session cannot starve new pairings.
             self._mark_join_established(session_id)
 
-            await self._bridge_session(reader, writer, session_key)
+            await self._bridge_session(reader, writer, session_key, session_id)
         finally:
             writer.close()
 
@@ -1107,11 +1107,14 @@ class RelayClient:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         session_key: bytes,
+        session_id: str,
     ) -> None:
         """Demux TRANSPORT payloads to local TCP conns; mux replies back."""
         local_conns: dict[int, tuple[asyncio.StreamReader, asyncio.StreamWriter]] = {}
         local_tasks: dict[int, asyncio.Task] = {}
         mux_buf = b""
+        session_started = time.monotonic()
+        bytes_to_phone = 0
         send_lock = asyncio.Lock()
 
         async def send_envelopes(payload: bytes) -> None:
@@ -1156,6 +1159,8 @@ class RelayClient:
             return e2e_decrypt(session_key, payload)
 
         async def pump_local_to_phone(stream_id: int, sock_reader, sock_writer):
+            nonlocal bytes_to_phone
+
             try:
                 total_sent = 0
                 while True:
@@ -1178,6 +1183,7 @@ class RelayClient:
                         )
                         + encrypted
                     )
+                    bytes_to_phone += len(chunk)
                     logger.debug("pump_local_to_phone stream %d: sent chunk %d bytes (total %d)", stream_id, len(chunk), total_sent)
             except (ConnectionError, OSError) as e:
                 logger.warning("pump_local_to_phone stream %d: connection error: %s", stream_id, e)
@@ -1211,7 +1217,14 @@ class RelayClient:
                     reason = json.loads(payload.decode("utf-8")).get("reason")
                 except Exception:  # noqa: BLE001
                     reason = "?"
-                logger.info("Relay closed session (%s)", reason)
+                logger.info(
+                    "Relay closed session %s after %.1f s (%s); "
+                    "bridged %d bytes to phone",
+                    session_id,
+                    time.monotonic() - session_started,
+                    reason,
+                    bytes_to_phone,
+                )
                 return
 
             if msg_type != _MSG_TRANSPORT:
