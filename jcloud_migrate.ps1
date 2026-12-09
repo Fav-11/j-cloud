@@ -94,10 +94,24 @@ try {
                 "union all select 'version: (no alembic_version table)' where to_regclass('public.alembic_version') is null; " +
                 "select c.relname || '  rls=' || c.relrowsecurity || '  anon_select=' || coalesce(has_table_privilege('anon', c.oid, 'SELECT'), false) || '  authenticated_select=' || coalesce(has_table_privilege('authenticated', c.oid, 'SELECT'), false) " +
                 "from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'r' order by c.relname; " +
+                "select n.nspname || '.' || c.relname || '  rls=' || c.relrowsecurity || '  anon_select=' || coalesce(has_table_privilege('anon', c.oid, 'SELECT'), false) || '  authenticated_select=' || coalesce(has_table_privilege('authenticated', c.oid, 'SELECT'), false) " +
+                "from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname like 'jcloud%' and c.relkind = 'r' order by n.nspname, c.relname; " +
                 "commit;"
-            $r = Invoke-Native $psql @('-h', $cfg.host, '-p', "$($cfg.port)", '-U', $cfg.user, '-d', $cfg.database, '-At', '-c', $sql)
-            $r | Where-Object { $_ -notmatch '^(BEGIN|COMMIT)$' } | ForEach-Object { Write-Host $_ }
+            $rows = Invoke-Native $psql @('-h', $cfg.host, '-p', "$($cfg.port)", '-U', $cfg.user, '-d', $cfg.database, '-At', '-c', $sql)
+            $rows | Where-Object { $_ -notmatch '^(BEGIN|COMMIT)$' } | ForEach-Object { Write-Host $_ }
             if ($LASTEXITCODE -ne 0) { throw 'verify query failed' }
+            # A dedicated schema must stay RLS-locked: row level security on and
+            # nothing granted to the Data API roles. `public` is deliberately
+            # excluded - its tables are declared outside this script.
+            $opened = @($rows) | Where-Object { $_ -match '^[^ ]+\.' -and ($_ -match 'rls=False' -or $_ -match 'anon_select=True' -or $_ -match 'authenticated_select=True') }
+            if ($opened.Count -gt 0) {
+                Write-Host ''
+                Write-Host "RLS/GRANT CHECK FAILED - a non-public schema table is reachable by the Data API roles:" -ForegroundColor Red
+                $opened | ForEach-Object { Write-Host ('  ' + $_) }
+                throw "Unlocked table(s) outside public: $($opened -join '; ')"
+            }
+            Write-Host ''
+            Write-Host 'RLS/GRANT CHECK PASSED (non-public schemas: RLS on, no anon/authenticated grants)' -ForegroundColor Green
         }
         'stamp-baseline' {
             $cur = Invoke-Alembic @('current') -Capture

@@ -618,10 +618,11 @@ def _check_and_record(
     opened here - that would reintroduce the two-connection defect
     fixed in Batch B.
 
-    On success (account dimension only) the row is deleted, because
+    On success (an account dimension: "account" for a login, or
+    "reset_account" for a completed reset) the row is deleted, because
     a successful authentication proves ownership. The IP dimension
-    is NEVER reset on success: one user behind a shared address
-    must not erase another user's failure history.
+    ("ip", "reset_ip") is NEVER reset on success: one user behind a
+    shared address must not erase another user's failure history.
 
     Raises HTTPException(429) when the subject is locked, and
     HTTPException(503) when the limiter store is unavailable.
@@ -650,7 +651,7 @@ def _check_and_record(
 
             if success:
 
-                if scope == "account":
+                if scope in ("account", "reset_account"):
 
                     cursor.execute(
                         """
@@ -1481,6 +1482,16 @@ class UserRegister(BaseModel):
 class UserLogin(BaseModel):
     email: EmailStr
     password: str
+
+
+class PasswordResetRequest(BaseModel):
+    email: EmailStr
+
+
+class PasswordResetConfirm(BaseModel):
+    email: EmailStr
+    code: str
+    new_password: str
 
 
 class DeviceRegister(BaseModel):
@@ -2773,6 +2784,13 @@ def health():
         # process, never an authorization decision: /health carries no
         # user identity and grants nothing to anyone.
         "relay": "configured" if RELAY_SERVER_SECRET else "not_configured",
+        # Delivery alerting. The password-reset request endpoint answers
+        # the same generic 202 when the provider refuses the message, so
+        # a stuck key or a dead network path shows up here instead of
+        # nowhere. Counts and the last failure time are facts about this
+        # process only: no address, code or key is involved, and the
+        # severity of /health itself is deliberately untouched.
+        "password_reset_delivery": _reset_delivery_snapshot(),
     }
 
     return JSONResponse(
@@ -3948,6 +3966,510 @@ def set_password(
         conn.commit()
 
     return {"ok": True}
+
+
+# =========================================================
+# Password Reset (emailed numeric code)
+# =========================================================
+#
+# Two unauthenticated endpoints: request issues a code, confirm
+# exchanges it for a new password. The code is stored only as a
+# SHA-256 hash and expires; account existence is never revealed by
+# either response.
+
+RESET_CODE_LENGTH = 5
+RESET_CODE_TTL_S = 900
+RESET_CODE_MAX_ATTEMPTS = 5
+
+# The reset does not add a strength policy that registration does not
+# have: it enforces only a floor on length, nothing compositional.
+NEW_PASSWORD_MIN_LENGTH = 8
+
+# Delivery: one HTTP API provider (Resend). Without the key or the
+# From address, delivery is skipped and logged - the endpoint still
+# answers the same generic 202 so a reachability or configuration
+# problem never becomes an account-existence oracle.
+RESEND_API_URL = "https://api.resend.com/emails"
+RESEND_API_KEY = (os.getenv("RESEND_API_KEY") or "").strip()
+PASSWORD_RESET_FROM = (os.getenv("PASSWORD_RESET_FROM") or "").strip()
+PASSWORD_RESET_DELIVERY_TIMEOUT_S = 5
+
+
+def _generate_reset_code() -> str:
+    """
+    Uniform numeric code.
+
+    `secrets`, not `random`: a predictable code is a forgeable one.
+    """
+
+    return "".join(
+        str(secrets.randbelow(10))
+        for _ in range(RESET_CODE_LENGTH)
+    )
+
+
+def _hash_reset_code(code: str) -> str:
+    """
+    Only this digest is ever stored or compared.
+
+    Same discipline as the password path: equality lookup of a high
+    entropy input, and `hmac.compare_digest` at the comparison site.
+    """
+
+    return hashlib.sha256(
+        code.strip().encode("utf-8")
+    ).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Delivery alerting.
+#
+# The request endpoint answers one generic 202 whether or not the mail
+# provider accepted the message, so a misconfigured key, a dead network
+# path or a provider refusal is invisible to both the client and the
+# user. These counters hold the only record of it.
+#
+# They are process-level facts, exactly like the "relay" field on
+# /api/v1/health: counts since this process started, an address or a
+# device class never involved. Sync endpoints run in a threadpool, so
+# every update and every read takes the lock. A worker process is
+# counted separately, and the counts reset when the process does -
+# /api/v1/health reports them per process, not per cluster.
+# ---------------------------------------------------------------------------
+_reset_delivery_lock = threading.Lock()
+_reset_delivery_stats = {
+    "sent": 0,
+    "failed": 0,
+    "unconfigured": 0,
+    "transport": 0,
+    "provider": 0,
+    "last_failure_at": None,
+}
+
+
+def _reset_delivery_recorded(reason: str) -> None:
+    """
+    Count one delivery failure by reason and stamp the time.
+
+    reason is one of unconfigured, transport, provider. Never accepts
+    an email address, a code or a key: nothing user-identifying enters
+    the counters, and the last_failure_at stamp is a timestamp alone.
+    """
+
+    with _reset_delivery_lock:
+        _reset_delivery_stats["failed"] += 1
+        _reset_delivery_stats[reason] += 1
+        _reset_delivery_stats["last_failure_at"] = (
+            datetime.datetime.utcnow().replace(microsecond=0).isoformat()
+            + "Z"
+        )
+
+
+def _reset_delivery_snapshot() -> dict:
+    """Copy of the counters, safe to read from a request thread."""
+
+    with _reset_delivery_lock:
+        return dict(_reset_delivery_stats)
+
+
+def _send_reset_email(
+    email: str,
+    code: str,
+) -> bool:
+    """
+    Deliver the code through the configured HTTP API provider.
+
+    Never raises, and never logs the code or the API key. A delivery
+    failure is an operational event, not a request failure: the code
+    is already committed, so the caller still answers 202 and the
+    user simply retries.
+
+    Because the failure is invisible to the caller, every failure is
+    logged under the stable RESET_DELIVERY_FAILED tag with its reason
+    and, for a provider refusal, its HTTP status. No email address,
+    code or key is ever part of either line.
+    """
+
+    if not RESEND_API_KEY or not PASSWORD_RESET_FROM:
+        _reset_delivery_recorded("unconfigured")
+        logger.error(
+            "RESET_DELIVERY_FAILED reason=unconfigured "
+            "(RESEND_API_KEY or PASSWORD_RESET_FROM is not set)",
+        )
+        return False
+
+    try:
+        response = requests.post(
+            RESEND_API_URL,
+            headers={
+                "Authorization": "Bearer " + RESEND_API_KEY,
+            },
+            json={
+                "from": PASSWORD_RESET_FROM,
+                "to": [email],
+                "subject": "Your J-Cloud password reset code",
+                "text": (
+                    "Your J-Cloud password reset code is "
+                    + code
+                    + ".\n\nIt expires in "
+                    + str(RESET_CODE_TTL_S // 60)
+                    + " minutes. If you did not request a password "
+                    "reset, you can ignore this email."
+                ),
+            },
+            timeout=PASSWORD_RESET_DELIVERY_TIMEOUT_S,
+        )
+    except requests.RequestException:
+        _reset_delivery_recorded("transport")
+        logger.exception(
+            "RESET_DELIVERY_FAILED reason=transport "
+            "error=%s",
+            type(e).__name__,
+        )
+        return False
+
+    if response.status_code >= 300:
+        _reset_delivery_recorded("provider")
+        logger.error(
+            "RESET_DELIVERY_FAILED reason=provider status=%s",
+            response.status_code,
+        )
+        return False
+
+    with _reset_delivery_lock:
+        _reset_delivery_stats["sent"] += 1
+
+    return True
+
+
+@app.post("/api/v1/auth/password-reset/request")
+def password_reset_request(
+    body: PasswordResetRequest,
+    request: Request,
+):
+    """
+    Issue a reset code for the address, if an account owns it.
+
+    Both limiter dimensions use their own scope strings, never the
+    login `account` scope, so a flood of reset requests cannot lock
+    the address out of ordinary sign-in.
+    """
+
+    email = body.email.strip().lower()
+
+    # Committed in its own block, before any credential or domain
+    # work: raising later must not undo these counts.
+    with get_db() as conn:
+
+        _check_and_record(
+            conn,
+            "reset_ip",
+            _client_ip(request),
+            success=False,
+            request=request,
+        )
+
+        _check_and_record(
+            conn,
+            "reset_account",
+            email,
+            success=False,
+            request=request,
+        )
+
+        conn.commit()
+
+    code = None
+
+    with get_db() as conn:
+
+        with conn.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT id
+                FROM users
+                WHERE LOWER(email) = LOWER(%s)
+                """,
+                (email,),
+            )
+
+            user = cursor.fetchone()
+
+            if user is not None:
+                code = _generate_reset_code()
+
+                # A new request supersedes any unconsumed code, so
+                # only one code is ever live for an address.
+                cursor.execute(
+                    """
+                    DELETE FROM jcloud_password_reset.codes
+                    WHERE user_id = %s AND consumed_at IS NULL
+                    """,
+                    (user["id"],),
+                )
+
+                cursor.execute(
+                    """
+                    INSERT INTO jcloud_password_reset.codes
+                        (user_id, code_hash, expires_at)
+                    VALUES (%s, %s, %s)
+                    """,
+                    (
+                        user["id"],
+                        _hash_reset_code(code),
+                        datetime.datetime.utcnow()
+                        + datetime.timedelta(seconds=RESET_CODE_TTL_S),
+                    ),
+                )
+
+        conn.commit()
+
+    if code is not None:
+        # Failures are counted and logged inside _send_reset_email. The
+        # return value is deliberately discarded: a delivery problem is
+        # an operational event, never a reason to change the answer this
+        # endpoint gives an unauthenticated caller.
+        _send_reset_email(email, code)
+
+    # One answer for a known address and for an unknown one.
+    return {
+        "ok": True,
+        "message": (
+            "If an account exists for that email, "
+            "a reset code has been sent."
+        ),
+    }
+
+
+@app.post("/api/v1/auth/password-reset/confirm")
+def password_reset_confirm(
+    body: PasswordResetConfirm,
+    request: Request,
+):
+    """
+    Exchange a live code for a new password.
+
+    A wrong code is counted per code row, in its own committed block,
+    so the miss survives the 400 rollback. Success writes an Argon2
+    hash, consumes the code and revokes every live session the
+    refresh and phone-session checks consult.
+
+    The parent account row is taken `FOR KEY SHARE` before any child
+    row is read for update or written, which is the same order
+    account deletion and every other token/device writer uses, so a
+    reset cannot cascade a different way through the same children
+    while a deletion is in flight.
+    """
+
+    email = body.email.strip().lower()
+    code = body.code.strip()
+
+    if len(body.new_password) < NEW_PASSWORD_MIN_LENGTH:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Password must be at least "
+                + str(NEW_PASSWORD_MIN_LENGTH)
+                + " characters."
+            ),
+        )
+
+    with get_db() as conn:
+
+        _check_and_record(
+            conn,
+            "reset_ip",
+            _client_ip(request),
+            success=False,
+            request=request,
+        )
+
+        _check_and_record(
+            conn,
+            "reset_account",
+            email,
+            success=False,
+            request=request,
+        )
+
+        conn.commit()
+
+    with get_db() as conn:
+
+        with conn.cursor() as cursor:
+
+            cursor.execute(
+                """
+                SELECT id
+                FROM users
+                WHERE LOWER(email) = LOWER(%s)
+                """,
+                (email,),
+            )
+
+            user = cursor.fetchone()
+
+            if user is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or expired reset code",
+                )
+
+            # Account lock first: this endpoint later revokes the very
+            # child rows (refresh_tokens, phone_sessions) account
+            # deletion cascades through, so it must join the shared
+            # order rather than write them unlocked. A 401 here means
+            # the account went away while the code was still live.
+            _lock_user_key_share(cursor, user["id"])
+
+            cursor.execute(
+                """
+                SELECT id, code_hash, attempts, expires_at
+                FROM jcloud_password_reset.codes
+                WHERE user_id = %s AND consumed_at IS NULL
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (user["id"],),
+            )
+
+            row = cursor.fetchone()
+
+            expires_at = row["expires_at"] if row else None
+
+            if isinstance(expires_at, str):
+                expires_at = datetime.datetime.fromisoformat(expires_at)
+
+            expired = (
+                expires_at is None
+                or expires_at <= datetime.datetime.utcnow()
+            )
+
+            # No row, expired, or already tried the maximum: the same
+            # answer, so none of them can be distinguished from outside.
+            if (
+                row is None
+                or expired
+                or row["attempts"] >= RESET_CODE_MAX_ATTEMPTS
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or expired reset code",
+                )
+
+            if not hmac.compare_digest(
+                row["code_hash"],
+                _hash_reset_code(code),
+            ):
+                cursor.execute(
+                    """
+                    UPDATE jcloud_password_reset.codes
+                    SET attempts = attempts + 1
+                    WHERE id = %s
+                    """,
+                    (row["id"],),
+                )
+
+                # Record the miss before the 400 rolls this block back.
+                conn.commit()
+                logger.warning(
+                    "Wrong password reset code for user_id=%s.",
+                    user["id"],
+                )
+
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid or expired reset code",
+                )
+
+            # -----------------------------------------------------
+            # Code accepted: new password, consumed code, and every
+            # live session revoked in one transaction.
+            # -----------------------------------------------------
+
+            now = datetime.datetime.utcnow()
+
+            cursor.execute(
+                """
+                UPDATE users
+                SET password_hash = %s
+                WHERE id = %s
+                """,
+                (
+                    hash_password_argon2(body.new_password),
+                    user["id"],
+                ),
+            )
+
+            cursor.execute(
+                """
+                UPDATE jcloud_password_reset.codes
+                SET consumed_at = %s
+                WHERE id = %s
+                """,
+                (now, row["id"]),
+            )
+
+            cursor.execute(
+                """
+                DELETE FROM jcloud_password_reset.codes
+                WHERE user_id = %s AND consumed_at IS NULL
+                """,
+                (user["id"],),
+            )
+
+            # Laptop refresh tokens: /auth/refresh only accepts
+            # rows with revoked = FALSE, so this ends every family.
+            cursor.execute(
+                """
+                UPDATE refresh_tokens
+                SET revoked = TRUE
+                WHERE user_id = %s AND revoked = FALSE
+                """,
+                (user["id"],),
+            )
+
+            cursor.execute(
+                """
+                UPDATE phone_sessions
+                SET revoked = TRUE
+                WHERE user_id = %s AND revoked = FALSE
+                """,
+                (user["id"],),
+            )
+
+            # Rows whose token already expired can no longer affect
+            # any decision.
+            cursor.execute(
+                """
+                DELETE FROM revoked_tokens
+                WHERE expires_at < %s
+                """,
+                (now,),
+            )
+
+            # A proven reset clears the reset limiter, the same way a
+            # successful login clears the account limiter.
+            _check_and_record(
+                conn,
+                "reset_account",
+                email,
+                success=True,
+                request=request,
+            )
+
+        conn.commit()
+
+    logger.info(
+        "Password reset completed for user_id=%s; sessions revoked.",
+        user["id"],
+    )
+
+    return {
+        "ok": True,
+        "message": "Password updated. Please sign in with your new password.",
+    }
 
 
 @app.post("/api/v1/auth/verify-email")

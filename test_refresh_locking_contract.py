@@ -2,6 +2,10 @@
 
 These tests do not access PostgreSQL and do not prove real lock contention,
 foreign-key behavior, deadlock detection, or transaction isolation.
+
+The same order covers the `phone_sessions` child table: a writer that touches
+a `users`-FK child row without the parent account lock is reported, not
+silently allowed. See STAGE5_PHONE_SESSIONS_LOCKING_FINDINGS.md.
 """
 import ast
 import datetime
@@ -28,6 +32,10 @@ DEVICE_MUTATION = re.compile(
     r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:public\.)?devices\b",
     re.IGNORECASE,
 )
+PHONE_SESSION_MUTATION = re.compile(
+    r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:public\.)?phone_sessions\b",
+    re.IGNORECASE,
+)
 LOCKED_WRITERS = {
     "refresh_access_token": "_lock_device_for_mutation",
     "create_device_session": "_lock_device_for_mutation",
@@ -37,8 +45,27 @@ LOCKED_WRITERS = {
     "delete_account": "_lock_account_for_deletion",
     "recovery_step_perform": "_lock_device_for_mutation",
     "revoke_devices_batch": "_lock_devices_for_mutation",
+    "password_reset_confirm": "_lock_user_key_share",
+    "phone_refresh": "_lock_user_key_share",
 }
 LOW_LEVEL_HELPERS = {"create_refresh_token", "_issue_rotated_refresh_token", "_revoke_family"}
+
+# `phone_sessions` writers that are NOT registered on `LOCKED_WRITERS`, each
+# with the reason it cannot join the parent-account lock order. Every entry is
+# re-checked against the source by
+# `test_phone_session_exemptions_are_still_structurally_safe`; an entry
+# whose reason no longer holds fails the suite instead of quietly swallowing a
+# writer.
+#
+# One write is invisible to every source check here: `_revoke_family` revokes
+# whatever table it is handed, so its `phone_sessions` UPDATE exists only as
+# the string `UPDATE {table}`. `phone_refresh` is the route that reaches it, so
+# the lock order for that path is asserted directly on `phone_refresh`.
+PHONE_SESSION_EXEMPTIONS = {
+    "create_phone_refresh_token": "one INSERT in its own transaction: it holds no pre-existing child-row lock, and its only users-row lock is the FK trigger's own FOR KEY SHARE, taken inside that INSERT on a row the deletion cannot already be cascading through",
+    "logout": "the UPDATE does not assign user_id, so no FK re-check runs and no users lock is requested, and the follow-on write targets revoked_tokens, which has no users FK",
+    "logout_all": "same as logout: no re-activation and no user_id assignment in the UPDATE",
+}
 
 
 def function_sources(source):
@@ -58,16 +85,23 @@ def unprotected_mutations(source):
     for name, body in function_sources(source).items():
         token = TOKEN_MUTATION.search(body)
         device = DEVICE_MUTATION.search(body)
-        if not token and not device:
+        phone = PHONE_SESSION_MUTATION.search(body)
+        if not token and not device and not phone:
             continue
         if name in LOW_LEVEL_HELPERS or name.startswith("_lock_"):
             continue
+        if phone and name in PHONE_SESSION_EXEMPTIONS:
+            continue
         required = LOCKED_WRITERS.get(name)
         if required is None:
-            failures.append(f"{name}: unregistered token/device writer")
+            failures.append(
+                f"{name}: unregistered token/device/phone_sessions writer"
+            )
             continue
         lock = body.find(required + "(")
-        first_write = min(match.start() for match in (token, device) if match)
+        first_write = min(
+            match.start() for match in (token, device, phone) if match
+        )
         if lock < 0 or lock > first_write:
             failures.append(f"{name}: {required} does not precede mutation")
     return failures
@@ -203,9 +237,105 @@ class LockingContractTests(unittest.TestCase):
     cursor.execute("UPDATE refresh_tokens SET revoked = TRUE")
 '''
         self.assertIn(
-            "future_unsafe_route: unregistered token/device writer",
+            "future_unsafe_route: unregistered token/device/phone_sessions "
+            "writer",
             unprotected_mutations(unsafe),
         )
+
+    def test_guard_detects_a_future_direct_phone_session_writer(self):
+        """STAGE5 phone_sessions §4: a new writer cannot silently skip the lock.
+
+        The `phone_sessions` revocation in `phone_refresh` is the inverse of
+        `_revoke_family`, which account deletion runs through its exclusive
+        account lock. A future route that writes those rows directly, without
+        the parent account lock, must be reported rather than allowed.
+        """
+        unsafe = self.source + '''
+def future_unsafe_phone_route(cursor):
+    cursor.execute("UPDATE phone_sessions SET revoked = TRUE WHERE id = %s")
+'''
+        self.assertIn(
+            "future_unsafe_phone_route: unregistered token/device/phone_sessions "
+            "writer",
+            unprotected_mutations(unsafe),
+        )
+
+    def test_phone_refresh_locks_the_account_before_the_session_revocation(self):
+        """STAGE5 phone_sessions §3: the rotation joins the shared lock order.
+
+        `phone_refresh` revokes a `phone_sessions` row and replaces it -- the
+        same child rows account deletion cascades through -- so its locked
+        re-read (`FOR KEY SHARE` on `users`) must precede that revocation. The
+        discovery read stays a plain SELECT, which only shares the deletion's
+        lock instead of requesting an `UPDATE` lock.
+        """
+        route = self.functions["phone_refresh"]
+        lock = route.index("_lock_user_key_share(")
+        self.assertLess(
+            route.index("WHERE token_hash=%s AND revoked=FALSE"),
+            lock,
+            "the discovery read stays a plain, unguarded SELECT",
+        )
+        self.assertLess(
+            lock,
+            route.index("UPDATE phone_sessions SET revoked=TRUE"),
+            "the session revocation must not precede the account lock",
+        )
+        self.assertLess(
+            lock,
+            route.index("FOR UPDATE"),
+            "the locked re-read follows the account lock",
+        )
+
+    def test_phone_session_exemptions_are_still_structurally_safe(self):
+        """STAGE5 phone_sessions §4: every exemption keeps proving its reason.
+
+        An exemption is a documented claim about the code, not a suppression:
+        if a future edit breaks the fact that keeps a `phone_sessions` writer
+        out of the parent-account lock order, this suite says so instead of
+        quietly widening the hole.
+        """
+        for name, reason in PHONE_SESSION_EXEMPTIONS.items():
+            body = self.functions[name]
+            with self.subTest(handler=name):
+                self.assertTrue(
+                    reason.strip(),
+                    "an exemption must state why it cannot take the lock",
+                )
+                self.assertIsNotNone(
+                    PHONE_SESSION_MUTATION.search(body),
+                    "only phone_sessions writers may be exempt",
+                )
+                # No exempt handler reads the parent account row, so none of
+                # them can be waiting on the deletion's exclusive lock.
+                self.assertNotIn("FROM users", body)
+                # No exempt handler requests a stronger lock of its own.
+                self.assertNotIn("FOR UPDATE", body)
+                self.assertNotIn("FOR KEY SHARE", body)
+        # Deletion is what these all argue against: the exclusive lock holder.
+        deletion = self.functions["_lock_account_for_deletion"]
+        self.assertRegex(deletion, r"FROM users[^\n]*FOR UPDATE")
+
+    def test_phone_session_exemptions_write_no_other_users_child_row(self):
+        """STAGE5 phone_sessions §4: the exemption is not a blanket pardon.
+
+        A handler that also writes `refresh_tokens`, `devices`,
+        `relay_sessions` or `recovery_attempts` cannot stay exempt: deleting
+        the account holds the owner of those rows, and this handler would wait
+        on it.
+        """
+        forbidden = re.compile(
+            r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+"
+            r"(?:public\.)?(?:refresh_tokens|devices|relay_sessions|recovery_attempts)\b",
+            re.IGNORECASE,
+        )
+        for name in PHONE_SESSION_EXEMPTIONS:
+            with self.subTest(handler=name):
+                self.assertIsNone(
+                    forbidden.search(self.functions[name]),
+                    "%s writes another users-FK child row and must join the "
+                    "parent-account lock order" % name,
+                )
 
     def test_device_lock_is_user_first(self):
         body = self.functions["_lock_device_for_mutation"]
@@ -272,6 +402,46 @@ class LockingContractTests(unittest.TestCase):
         locked_session = body.index("FROM phone_sessions")
         locked_session = body.index("FOR UPDATE", locked_session)
         self.assertLess(lock, locked_session)
+
+    def test_password_reset_locks_account_before_child_rows(self):
+        """Stage 5 §11: the reset joins the shared lock order, not a new one.
+
+        The reset writes the account password and expires the very child
+        rows account deletion cascades through (refresh_tokens,
+        phone_sessions, jcloud_password_reset.codes), so its parent
+        lock must precede every one of those reads and writes: a
+        deletion holding those children cannot otherwise interleave
+        with a reset that writes them unlocked.
+
+        A 401 from the lock is the correct answer for an account that
+        went away while the code was still live, which is why the
+        helper raises it rather than returning None.
+        """
+        route = self.functions["password_reset_confirm"]
+        lock = route.index("_lock_user_key_share(")
+
+        # The lock is a shared key lock on the parent account, and it
+        # is taken by the same helper the other writers use - so this
+        # route cannot drift into a second, different order.
+        helper = self.functions["_lock_user_key_share"]
+        self.assertIn("FOR KEY SHARE", helper)
+        self.assertIn("FROM users", helper)
+        self.assertIn("WHERE id = %s", helper)
+        self.assertIn("status_code=401", helper)
+
+        # The e-m ail lookup legitimately precedes the lock (it is what
+        # finds the account); every read and write after it does not.
+        for write in (
+            "SELECT id, code_hash, attempts, expires_at",
+            "FROM jcloud_password_reset.codes",
+            "UPDATE jcloud_password_reset.codes",
+            "DELETE FROM jcloud_password_reset.codes",
+            "UPDATE users",
+            "UPDATE refresh_tokens",
+            "UPDATE phone_sessions",
+            "DELETE FROM revoked_tokens",
+        ):
+            self.assertLess(lock, route.index(write), write)
 
     def test_push_phone_proof_locks_user_before_phone_session(self):
         source = Path("jcloud_push_b1.py").read_text(encoding="utf-8")
