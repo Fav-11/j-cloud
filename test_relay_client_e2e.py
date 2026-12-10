@@ -196,6 +196,18 @@ def _run_local_server(port: int) -> None:
 
         def do_GET(self):
             marker = self.headers.get("X-JCloud-Relay", "MISSING")
+
+            # A multi-frame body: 4 MiB is ~70 mux DATA envelopes, so it
+            # exercises the relay's frame pump far beyond one frame.
+            if self.path == "/api/v1/files/large":
+                body = b"Z" * (4 * 1024 * 1024)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             body = json.dumps(
                 {
                     "ok": True,
@@ -337,6 +349,21 @@ async def fake_phone(relay_port: int, backend_port: int) -> dict:
     await writer.drain()
 
     results["post"] = await _collect_stream(reader, 2, e2e_key)
+
+    # ---- multi-frame download over a third stream ---------------------
+    large_request = (
+        b"GET /api/v1/files/large HTTP/1.1\r\n"
+        b"Host: laptop\r\n"
+        b"Connection: close\r\n"
+        b"\r\n"
+    )
+
+    writer.write(
+        _jcr_frame(0x02, _mux(0x00, 3, e2e_encrypt(e2e_key, large_request)))
+    )
+    await writer.drain()
+
+    results["large"] = await _collect_stream(reader, 3, e2e_key)
 
     writer.close()
     try:
@@ -501,6 +528,14 @@ class TestRelayClientE2E(unittest.IsolatedAsyncioTestCase):
             post_raw = results["post"]
             self.assertIn(b"201 Created", get_raw if False else post_raw)
             self.assertIn(b'"echo": "hello"', post_raw)
+
+            # ---- multi-frame body assertions --------------------------
+            large_head, _, large_body = results["large"].partition(
+                b"\r\n\r\n"
+            )
+            self.assertIn(b"200 OK", large_head)
+            self.assertEqual(len(large_body), 4 * 1024 * 1024)
+            self.assertEqual(large_body, b"Z" * (4 * 1024 * 1024))
 
         finally:
             stop_relay()

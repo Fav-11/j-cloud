@@ -391,6 +391,21 @@ also covers the B1 case, because a resumed `Range` request after a reconnect pay
 no second allowance and finishes the file. The gate is therefore closed as
 *B2 implemented server-side; B1 remains an external follow-up*.
 
+### 5.2 2026-12-10 capture — Part 1 and the TTL are both ruled out
+
+One real failing 50 MB download was captured in the installed app's log. The
+close was mid-body with `Relay closed session ... (relay_shutdown)` after
+bridging 6–10 MB, while `response headers after 49.7 ms` rules out the pre-header
+path and the relay's own limits (8 h duration, 900 s idle, fail-safe entitlement
+and revocation pollers) cannot produce that reason.
+
+The mechanism is a cancelled frame read in the relay pump, not the 600 s session
+record TTL: `asyncio.wait_for` cancels `read_frame()` every check tick, and a
+cancel between the 12-byte header and the payload loses the header. See
+`RELAY_TRANSFER_STABILITY_FINDINGS.md` §2–§3 for the evidence and §5 for the fix.
+B2 (resumable Range) remains correct and is now paired with the root fix; the
+600 s TTL is not implicated.
+
 ---
 
 ## 6. B2 as implemented — server side (this checkout)

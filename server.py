@@ -10643,6 +10643,484 @@ def preview_file(
 
 
 # =========================================================
+# Resumable upload sessions (U1-plain, RELAY_UPLOAD_RESUME_REPORT.md)
+#
+# A relay session that dies mid-body truncates an upload. Instead of
+# restarting from zero, the client opens a session (filename + size),
+# streams raw bytes with the token, and after a drop asks the server
+# how many bytes it durably holds, then continues from that offset.
+# The server — never the client — decides the resume offset, so bytes
+# lost in flight can never be skipped. Usage is still charged exactly
+# once, only after the atomic commit.
+# =========================================================
+
+UPLOAD_RESUME_TTL_SECONDS = 900
+
+UPLOAD_RESUME_MAX_ENTRIES = 256
+
+UPLOAD_RESUME_TOKEN_HEADER = "X-JCloud-Upload-Token"
+
+_upload_resume_secret = secrets.token_bytes(32)
+
+_upload_resume_lock = threading.Lock()
+
+# nonce -> {"user", "path", "size", "temp_path", "expires_at", "revoked"}
+_upload_resume_sessions = {}
+
+
+def _upload_resume_fingerprint(username, canonical_path, size, expiry_text, nonce):
+
+    message = "|".join(
+        [str(username), str(canonical_path), str(size), str(expiry_text), str(nonce)]
+    )
+
+    return hmac.new(
+        _upload_resume_secret, message.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+def _remove_upload_temp_locked(temp_path):
+
+    try:
+        os.remove(temp_path)
+    except OSError:
+        pass
+
+
+def _prune_upload_resume_sessions_locked():
+
+    """Drop expired sessions (deleting their temp files) and cap the store.
+
+    Caller must hold ``_upload_resume_lock``. Rotation never leaves a
+    revoked orphan behind, so every record here owns its temp file.
+    """
+
+    now = time.time()
+
+    for nonce in [
+        nonce
+        for nonce, record in _upload_resume_sessions.items()
+        if record["expires_at"] <= now
+    ]:
+        _remove_upload_temp_locked(_upload_resume_sessions.pop(nonce)["temp_path"])
+
+    overflow = len(_upload_resume_sessions) - UPLOAD_RESUME_MAX_ENTRIES
+
+    if overflow > 0:
+        oldest = sorted(
+            _upload_resume_sessions,
+            key=lambda nonce: _upload_resume_sessions[nonce]["expires_at"],
+        )[:overflow]
+
+        for nonce in oldest:
+            _remove_upload_temp_locked(_upload_resume_sessions.pop(nonce)["temp_path"])
+
+
+def _issue_upload_resume_token(username, canonical_path, size, temp_path):
+
+    expires_at = time.time() + UPLOAD_RESUME_TTL_SECONDS
+    expiry_text = "%.0f" % expires_at
+    nonce = secrets.token_hex(8)
+
+    fingerprint = _upload_resume_fingerprint(
+        username, canonical_path, size, expiry_text, nonce
+    )
+
+    with _upload_resume_lock:
+        _upload_resume_sessions[nonce] = {
+            "user": username,
+            "path": canonical_path,
+            "size": size,
+            "temp_path": temp_path,
+            "expires_at": expires_at,
+            "revoked": False,
+        }
+
+        _prune_upload_resume_sessions_locked()
+
+    return ".".join([expiry_text, nonce, fingerprint])
+
+
+def _lookup_upload_resume_token(token, username):
+
+    """Return the nonce of a valid session token, else None (fail closed)."""
+
+    if not token:
+        return None
+
+    parts = token.split(".")
+
+    if len(parts) != 3:
+        return None
+
+    expiry_text, nonce, fingerprint = parts
+
+    try:
+        expires_at = float(expiry_text)
+    except ValueError:
+        return None
+
+    if expires_at <= time.time():
+        return None
+
+    with _upload_resume_lock:
+        record = _upload_resume_sessions.get(nonce)
+
+        if record is None or record["revoked"] or record["expires_at"] <= time.time():
+            return None
+
+        expected = _upload_resume_fingerprint(
+            username, record["path"], record["size"], expiry_text, nonce
+        )
+
+        if not hmac.compare_digest(expected, fingerprint):
+            return None
+
+        if record["user"] != username:
+            return None
+
+        return nonce
+
+
+def _rotate_upload_resume_token(nonce, username):
+
+    """Spend one token and mint the next for the same temp file."""
+
+    with _upload_resume_lock:
+        record = _upload_resume_sessions.get(nonce)
+
+        if record is None:
+            return None
+
+        path, size, temp_path = record["path"], record["size"], record["temp_path"]
+
+        # Drop the old record without touching the temp file: the new
+        # token continues the same transfer.
+        del _upload_resume_sessions[nonce]
+
+    return _issue_upload_resume_token(username, path, size, temp_path)
+
+
+def _drop_upload_resume_session(nonce, delete_temp):
+
+    """Terminally remove a session; optionally delete its temp file."""
+
+    with _upload_resume_lock:
+        record = _upload_resume_sessions.pop(nonce, None)
+
+    if record is not None and delete_temp:
+        _remove_upload_temp_locked(record["temp_path"])
+
+
+def _upload_session_record(nonce):
+
+    with _upload_resume_lock:
+        return dict(_upload_resume_sessions.get(nonce) or {})
+
+
+class UploadSessionCreate(BaseModel):
+
+    filename: str
+    destination_directory: Optional[str] = None
+    size: int
+
+
+def _upload_session_invalid():
+
+    return CodedHTTPException(
+        status_code=403,
+        code="upload_session_invalid",
+        detail="This upload cannot be resumed. Start it again.",
+    )
+
+
+@app.post("/api/v1/files/upload/session")
+def create_upload_session(
+    payload: UploadSessionCreate,
+    current_user: UserModel = Depends(require_subscription_access),
+    db: Session = Depends(get_db),
+):
+
+    target_directory = payload.destination_directory or get_default_allowed_path(db)
+
+    if not is_path_allowed(target_directory, db):
+        logger.warning(
+            "Blocked upload session outside allowed folders: %s", target_directory
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: Target directory is not allowed.",
+        )
+
+    if not os.path.exists(target_directory) or not os.path.isdir(target_directory):
+        raise HTTPException(
+            status_code=400, detail="Invalid destination directory path."
+        )
+
+    filename = os.path.basename(payload.filename or "")
+
+    if not filename or filename in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid file name.")
+
+    if _is_reserved_windows_name(filename):
+        logger.warning("Rejected reserved/invalid upload name: %r", filename)
+        raise HTTPException(
+            status_code=400, detail="That file name is not allowed."
+        )
+
+    target_file_path = _canonical_path(os.path.join(target_directory, filename))
+
+    if not is_path_allowed(target_file_path, db):
+        logger.warning(
+            "Blocked upload session outside allowed folders: %s", target_file_path
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: File path is outside allowed folders.",
+        )
+
+    if os.path.exists(target_file_path):
+        raise HTTPException(
+            status_code=409, detail="An item with that name already exists."
+        )
+
+    if payload.size < 0 or payload.size > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                "File is too large. The maximum upload size is "
+                f"{MAX_UPLOAD_BYTES // (1024 * 1024)} MB."
+            ),
+        )
+
+    check_online_usage_allowance("upload")
+
+    username = getattr(current_user, "username", "") or ""
+
+    temp_path = os.path.join(
+        os.path.dirname(target_file_path),
+        f".part-{uuid.uuid4().hex}-{filename}",
+    )
+
+    with open(temp_path, "wb"):
+        pass
+
+    token = _issue_upload_resume_token(username, target_file_path, payload.size, temp_path)
+
+    logger.info(
+        "Upload session opened for %s (%d bytes) by %s", target_file_path, payload.size, username
+    )
+
+    return JSONResponse(
+        {
+            "token": token,
+            "offset": 0,
+            "size": payload.size,
+            "path": target_file_path,
+        },
+        headers={UPLOAD_RESUME_TOKEN_HEADER: token},
+    )
+
+
+@app.get("/api/v1/files/upload/session")
+def probe_upload_session(
+    request: Request,
+    current_user: UserModel = Depends(require_subscription_access),
+    db: Session = Depends(get_db),
+):
+
+    username = getattr(current_user, "username", "") or ""
+
+    nonce = _lookup_upload_resume_token(
+        request.headers.get(UPLOAD_RESUME_TOKEN_HEADER.lower()), username
+    )
+
+    if nonce is None:
+        logger.warning("Refused upload session probe for %s: no valid token", username)
+        raise _upload_session_invalid()
+
+    record = _upload_session_record(nonce)
+
+    if not is_path_allowed(record["path"], db):
+        logger.warning("Blocked upload session probe outside allowed folders: %s", record["path"])
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: File path is outside allowed folders.",
+        )
+
+    temp_path = record["temp_path"]
+    offset = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
+
+    if offset > record["size"]:
+        logger.error("Upload session temp larger than declared size: %s", temp_path)
+        _drop_upload_resume_session(nonce, delete_temp=True)
+        raise _upload_session_invalid()
+
+    token = _rotate_upload_resume_token(nonce, username)
+
+    return JSONResponse(
+        {"token": token, "offset": offset, "size": record["size"]},
+        headers={UPLOAD_RESUME_TOKEN_HEADER: token},
+    )
+
+
+@app.put("/api/v1/files/upload/session")
+async def put_upload_session_bytes(
+    request: Request,
+    current_user: UserModel = Depends(require_subscription_access),
+    db: Session = Depends(get_db),
+):
+
+    username = getattr(current_user, "username", "") or ""
+
+    nonce = _lookup_upload_resume_token(
+        request.headers.get(UPLOAD_RESUME_TOKEN_HEADER.lower()), username
+    )
+
+    if nonce is None:
+        logger.warning("Refused upload append for %s: no valid token", username)
+        raise _upload_session_invalid()
+
+    record = _upload_session_record(nonce)
+    target_file_path = record["path"]
+    temp_path = record["temp_path"]
+    size = record["size"]
+
+    if not is_path_allowed(target_file_path, db):
+        logger.warning("Blocked upload append outside allowed folders: %s", target_file_path)
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: File path is outside allowed folders.",
+        )
+
+    if os.path.exists(target_file_path):
+        _drop_upload_resume_session(nonce, delete_temp=True)
+        raise HTTPException(
+            status_code=409, detail="An item with that name already exists."
+        )
+
+    # The server's durable temp size is the only trusted resume offset.
+    offset = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
+
+    if offset > size:
+        _drop_upload_resume_session(nonce, delete_temp=True)
+        raise _upload_session_invalid()
+
+    content_length = request.headers.get("content-length")
+
+    if content_length is not None:
+        try:
+            if offset + int(content_length) > size:
+                _drop_upload_resume_session(nonce, delete_temp=True)
+                raise HTTPException(
+                    status_code=413,
+                    detail="Upload body exceeds the declared file size.",
+                )
+        except ValueError:
+            pass
+
+    written = offset
+    interrupted = False
+
+    try:
+        with open(temp_path, "ab") as buffer:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                written += len(chunk)
+                if written > size:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Upload body exceeds the declared file size.",
+                    )
+                buffer.write(chunk)
+    except HTTPException:
+        _drop_upload_resume_session(nonce, delete_temp=True)
+        raise
+    except OSError as exc:
+        if getattr(exc, "errno", None) == 28:
+            _drop_upload_resume_session(nonce, delete_temp=True)
+            raise HTTPException(
+                status_code=507,
+                detail="Not enough free space on the laptop for this file.",
+            )
+        interrupted = True
+    except Exception:
+        # Client vanished mid-append: keep the temp so the next probe
+        # can resume from the durable offset.
+        interrupted = True
+
+    if interrupted:
+        logger.warning("Upload interrupted at byte %d for %s; resumable", written, target_file_path)
+        token = _rotate_upload_resume_token(nonce, username)
+        return JSONResponse(
+            {"token": token, "offset": written, "size": size, "complete": False},
+            headers={UPLOAD_RESUME_TOKEN_HEADER: token},
+        )
+
+    if written < size:
+        token = _rotate_upload_resume_token(nonce, username)
+        return JSONResponse(
+            {"token": token, "offset": written, "size": size, "complete": False},
+            headers={UPLOAD_RESUME_TOKEN_HEADER: token},
+        )
+
+    # Complete: commit atomically, then charge usage exactly once.
+    free_bytes = shutil.disk_usage(os.path.dirname(target_file_path)).free
+
+    if free_bytes < written:
+        _drop_upload_resume_session(nonce, delete_temp=True)
+        raise HTTPException(
+            status_code=507,
+            detail="Not enough free space on the laptop for this file.",
+        )
+
+    if os.path.exists(target_file_path):
+        _drop_upload_resume_session(nonce, delete_temp=True)
+        raise HTTPException(
+            status_code=409, detail="An item with that name already exists."
+        )
+
+    os.replace(temp_path, target_file_path)
+    _drop_upload_resume_session(nonce, delete_temp=False)
+
+    logger.info("Upload resumed/committed: %s (%d bytes)", target_file_path, written)
+
+    message = "File uploaded successfully."
+    limit_reached = False
+    usage_recorded = True
+
+    try:
+        consume_online_usage("upload")
+    except HTTPException as e:
+        usage_recorded = False
+        if e.status_code == 429:
+            limit_reached = True
+            message = "File uploaded. You've now reached today's upload limit."
+            logger.warning(
+                "UPLOAD NOT COUNTED (limit reached after pre-check): %s",
+                target_file_path,
+            )
+        else:
+            logger.warning(
+                "UPLOAD NOT COUNTED (usage could not be recorded, HTTP %s: %s): %s",
+                e.status_code,
+                e.detail,
+                target_file_path,
+            )
+
+    logger.info("File uploaded: %s", target_file_path)
+
+    return {
+        "status": "success",
+        "message": message,
+        "path": target_file_path,
+        "limit_reached": limit_reached,
+        "usage_recorded": usage_recorded,
+    }
+
+
+# =========================================================
 # Upload File
 # =========================================================
 
