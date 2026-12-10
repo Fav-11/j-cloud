@@ -33,8 +33,18 @@ INSTALLED_EXE = INSTALL_DIR / "JCloudServer.exe"
 #   installer  JCloudServer-Setup.exe      e8d7deb7...0249bb
 #   frozen exe dist/JCloudServer/JCloudServer.exe  f6f26882...684759
 #
-# Updated 2026-12-09 (rebuild after the Stage 6 change-password work; first
-# attempt hit transient pypi.org read timeouts, retry with longer pip
+# Updated 2026-12-11 (rebuild shipping the relay upload-resume half — server.py
+# B2-style /api/v1/files/upload/session, resume offset decided by the server, plus
+# the Option A' phone-half support the hosted online_backend.py needs; fresh pinned
+# venv-build, PyInstaller freeze SMOKE TEST PASSED, makensis repackaged
+# installer.nsi). verify_bundle_vs_head.py ran against this venv-build's
+# PyInstaller and returned MATCH (frozen server/relay_client/
+# jcloud_pairing_recovery/jcloud_restart == HEAD):
+#   installer  JCloudServer-Setup.exe      4dea8068...2d747
+#   frozen exe dist/JCloudServer/JCloudServer.exe  868e9587...8adff
+#
+# Superseded pin from the 2026-12-09 rebuild after the Stage 6 change-password
+# work (first attempt hit transient pypi.org read timeouts, retry with longer pip
 # timeout succeeded, SMOKE TEST PASSED, makensis repackaged installer.nsi):
 #   installer  JCloudServer-Setup.exe      b0003190...38b290
 #   frozen exe dist/JCloudServer/JCloudServer.exe  9518a2ab...32da83
@@ -56,8 +66,8 @@ INSTALLED_EXE = INSTALL_DIR / "JCloudServer.exe"
 # The bundled bytecode and data files were compared module-by-module against a
 # fresh compile of HEAD before these pins were set; the installer sha256
 # sidecar on disk records the same installer digest.
-INSTALLER_HASH = "b0003190a915e139a0205475165607cd13ad2264c239d61a883fca9c1e38b290"
-EXE_HASH = "9518a2ab162fa0829e8469a872b3b333d2a131f37c7c9de131454fbd5832da83"
+INSTALLER_HASH = "4dea80688eb6c784d18fa31e51f446f50590ffe85d0da687fb8785dcd1e2d747"
+EXE_HASH = "868e9587105910d385013c151fb5491e61ce74facea4d1118361f6bdb058adff"
 # Superseded pin from the 2026-12-08 resumable-download rebuild:
 # INSTALLER_HASH = "e8d7deb7e9f0103f285260891befba58ef4cf615c6ebe72f656caaa7750249bb"
 # EXE_HASH = "f6f268828f9e65f4904141c3e0714211c615d7509e0d3060bd5a716280684759"
