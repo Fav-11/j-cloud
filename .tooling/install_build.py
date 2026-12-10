@@ -33,6 +33,12 @@ INSTALLED_EXE = INSTALL_DIR / "JCloudServer.exe"
 #   installer  JCloudServer-Setup.exe      e8d7deb7...0249bb
 #   frozen exe dist/JCloudServer/JCloudServer.exe  f6f26882...684759
 #
+# Updated 2026-12-09 (rebuild after the Stage 6 change-password work; first
+# attempt hit transient pypi.org read timeouts, retry with longer pip
+# timeout succeeded, SMOKE TEST PASSED, makensis repackaged installer.nsi):
+#   installer  JCloudServer-Setup.exe      b0003190...38b290
+#   frozen exe dist/JCloudServer/JCloudServer.exe  9518a2ab...32da83
+#
 # Superseded pin from the 2026-12-07 instrumentation-only rebuild
 # (DownloadTimingMiddleware, usage-check timing, relay session-close byte/time
 # log; no behaviour change):
@@ -50,8 +56,11 @@ INSTALLED_EXE = INSTALL_DIR / "JCloudServer.exe"
 # The bundled bytecode and data files were compared module-by-module against a
 # fresh compile of HEAD before these pins were set; the installer sha256
 # sidecar on disk records the same installer digest.
-INSTALLER_HASH = "e8d7deb7e9f0103f285260891befba58ef4cf615c6ebe72f656caaa7750249bb"
-EXE_HASH = "f6f268828f9e65f4904141c3e0714211c615d7509e0d3060bd5a716280684759"
+INSTALLER_HASH = "b0003190a915e139a0205475165607cd13ad2264c239d61a883fca9c1e38b290"
+EXE_HASH = "9518a2ab162fa0829e8469a872b3b333d2a131f37c7c9de131454fbd5832da83"
+# Superseded pin from the 2026-12-08 resumable-download rebuild:
+# INSTALLER_HASH = "e8d7deb7e9f0103f285260891befba58ef4cf615c6ebe72f656caaa7750249bb"
+# EXE_HASH = "f6f268828f9e65f4904141c3e0714211c615d7509e0d3060bd5a716280684759"
 # Superseded pin from the 2026-12-06 startup-notification rebuild:
 # INSTALLER_HASH = "d4d1a07ab6091a0a5e68b58890623408f39028840eb404a4f04f2f19685b3166"
 # EXE_HASH = "67d72e693576b69bc147a137963bb7423dfedab900b26a696b5348c9ea7a1c9a"
