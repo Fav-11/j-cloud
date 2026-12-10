@@ -35,7 +35,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.middleware.base import BaseHTTPMiddleware
 from psycopg.rows import dict_row
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, SecretStr
 
 # =========================================================
 # Configuration
@@ -1486,12 +1486,32 @@ class UserLogin(BaseModel):
 
 class PasswordResetRequest(BaseModel):
     email: EmailStr
+    # Optional in-app proof (Option A', STAGE6 design §1). All three are
+    # empty when the caller is a plain unauthenticated client, and the
+    # answer is then exactly the generic one. When the phone attaches the
+    # proof it already persists, a caller that proves possession of this
+    # account's live phone session receives the code in this response.
+    # SecretStr keeps the two secret halves out of repr and logs.
+    phone_refresh_token: Optional[SecretStr] = None
+    registration_id: Optional[str] = None
+    guard: Optional[SecretStr] = None
 
 
 class PasswordResetConfirm(BaseModel):
     email: EmailStr
     code: str
     new_password: str
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: SecretStr
+    new_password: str
+    # Optional proof of the caller's own live session (Option D, STAGE6
+    # §2): when present, the refresh/phone session whose token hashes to
+    # this value is the one left alive on success. SecretStr keeps it out
+    # of repr and logs. Absent means revoke everything - the fail-safe
+    # default, since a caller that cannot prove a session keeps none.
+    keep_refresh_token: Optional[SecretStr] = None
 
 
 class DeviceRegister(BaseModel):
@@ -1519,6 +1539,9 @@ class UsageConsume(BaseModel):
 # =========================================================
 
 security_scheme = HTTPBearer()
+# auto_error=False: the reset request route is unauthenticated on purpose,
+# so a missing header must not 403 before the handler can answer.
+optional_security_scheme = HTTPBearer(auto_error=False)
 password_hasher = PasswordHasher()
 
 # Stored in password_hash for accounts created with Google that have
@@ -2008,6 +2031,31 @@ def get_current_user(
             )
 
     return payload
+
+
+def get_optional_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(
+        optional_security_scheme
+    ),
+) -> Optional[dict]:
+    """
+    get_current_user, but a missing or invalid token yields None.
+
+    Only for endpoints whose behaviour must be identical whether or
+    not a caller attaches proof. The same fail-closed validation runs
+    inside get_current_user: a presented token that is expired, jti-less,
+    revoked, or whose revocation store cannot be read is simply "no
+    proof" here - the endpoint then gives its unauthenticated answer -
+    never a weaker one. There is deliberately no way to make this
+    dependency raise a different error for a bad token: a bad token is
+    indistinguishable from an absent one.
+    """
+    if credentials is None:
+        return None
+    try:
+        return get_current_user(credentials)
+    except HTTPException:
+        return None
 
 
 # =========================================================
@@ -4021,6 +4069,90 @@ def _hash_reset_code(code: str) -> str:
     ).hexdigest()
 
 
+def _reset_phone_proof_confirms(cursor, body, uid) -> bool:
+    """
+    True only when the attached phone proof belongs to account `uid`.
+
+    Mirrors the B1 proof sequence in jcloud_push_b1 (phone() then
+    registration()/owns_registration) and is deliberately read-only
+    and never raising: staleness, absence, malformed input and a
+    missing push module are all simply False, which keeps the
+    unauthenticated answer constant. Lock order is the shared one -
+    parent user row FOR KEY SHARE before phone_sessions FOR UPDATE -
+    so this cannot interleave with account deletion a new way.
+
+    No family_id is created here (B1 creates one on enrollment): a
+    session without a family simply has no proven registration.
+    """
+    try:
+        from jcloud_push_b1 import digest, opaque, owns_registration
+    except ModuleNotFoundError as exc:
+        if exc.name != "jcloud_push_b1":
+            raise
+        return False
+
+    if type(uid) is not int or uid < 1:
+        return False
+
+    if (
+        body.phone_refresh_token is None
+        or body.guard is None
+        or not body.registration_id
+    ):
+        return False
+
+    refresh_token = body.phone_refresh_token.get_secret_value().strip()
+    guard = body.guard.get_secret_value()
+
+    if (
+        not opaque(body.registration_id)
+        or not opaque(guard)
+        or not (32 <= len(refresh_token) <= 512)
+    ):
+        return False
+
+    # Parent account first - the same order phone_refresh and every B1
+    # route use, so a deletion holding these child rows cannot deadlock
+    # against a reset that writes codes unlocked.
+    cursor.execute(
+        """
+        SELECT id
+        FROM users
+        WHERE id = %s
+        FOR KEY SHARE
+        """,
+        (uid,),
+    )
+    if cursor.fetchone() is None:
+        return False
+
+    cursor.execute(
+        """
+        SELECT user_id, family_id FROM public.phone_sessions
+        WHERE token_hash=%s AND user_id=%s AND NOT revoked
+        AND expires_at > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') FOR UPDATE
+        """,
+        (digest(refresh_token), uid),
+    )
+    session = cursor.fetchone()
+    if session is None or not session["family_id"]:
+        return False
+
+    # Account-wide serialization, same advisory lock as B1.
+    cursor.execute("SELECT pg_advisory_xact_lock(%s)", (uid,))
+
+    cursor.execute(
+        """
+        SELECT * FROM public.jcloud_push_registrations WHERE id=%s FOR UPDATE
+        """,
+        (body.registration_id,),
+    )
+    row = cursor.fetchone()
+    return owns_registration(
+        row, uid, session["family_id"], guard, state="active"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Delivery alerting.
 #
@@ -4146,6 +4278,7 @@ def _send_reset_email(
 def password_reset_request(
     body: PasswordResetRequest,
     request: Request,
+    user: Optional[dict] = Depends(get_optional_current_user),
 ):
     """
     Issue a reset code for the address, if an account owns it.
@@ -4153,6 +4286,17 @@ def password_reset_request(
     Both limiter dimensions use their own scope strings, never the
     login `account` scope, so a flood of reset requests cannot lock
     the address out of ordinary sign-in.
+
+    Option A' (STAGE6 design §1): the body may also carry the phone's
+    existing proof - a live access token plus the registration id,
+    guard and phone refresh token the B1 push routes already
+    authenticate with. Nothing else changes: the code is issued and
+    hashed exactly as before, and the answer is the single generic
+    one UNLESS the proof validates against the very account the
+    addressed email resolved to. A caller who can produce that proof
+    already controls the account's phone session, so returning the
+    code to it adds no trust and no enumeration - every other caller,
+    proved or not, cannot tell a known address from an unknown one.
     """
 
     email = body.email.strip().lower()
@@ -4180,6 +4324,7 @@ def password_reset_request(
         conn.commit()
 
     code = None
+    delivered_in_app = False
 
     with get_db() as conn:
 
@@ -4194,10 +4339,18 @@ def password_reset_request(
                 (email,),
             )
 
-            user = cursor.fetchone()
+            account = cursor.fetchone()
 
-            if user is not None:
+            if account is not None:
                 code = _generate_reset_code()
+
+                # Only a proof that resolves to THIS account earns the
+                # code in the response; a proof for any other account
+                # is ignored here and the generic answer stands.
+                if user is not None and user.get("user_id") == account["id"]:
+                    delivered_in_app = _reset_phone_proof_confirms(
+                        cursor, body, user["user_id"]
+                    )
 
                 # A new request supersedes any unconsumed code, so
                 # only one code is ever live for an address.
@@ -4206,7 +4359,7 @@ def password_reset_request(
                     DELETE FROM jcloud_password_reset.codes
                     WHERE user_id = %s AND consumed_at IS NULL
                     """,
-                    (user["id"],),
+                    (account["id"],),
                 )
 
                 cursor.execute(
@@ -4216,7 +4369,7 @@ def password_reset_request(
                     VALUES (%s, %s, %s)
                     """,
                     (
-                        user["id"],
+                        account["id"],
                         _hash_reset_code(code),
                         datetime.datetime.utcnow()
                         + datetime.timedelta(seconds=RESET_CODE_TTL_S),
@@ -4232,14 +4385,21 @@ def password_reset_request(
         # endpoint gives an unauthenticated caller.
         _send_reset_email(email, code)
 
-    # One answer for a known address and for an unknown one.
-    return {
+    # One answer for a known address and for an unknown one. The code
+    # is added only when the caller just proved possession of that same
+    # account's live phone session, so its presence carries no
+    # information an attacker did not already have.
+    answer = {
         "ok": True,
         "message": (
             "If an account exists for that email, "
             "a reset code has been sent."
         ),
     }
+    if delivered_in_app:
+        answer["reset_code"] = code
+        answer["expires_in"] = RESET_CODE_TTL_S
+    return answer
 
 
 @app.post("/api/v1/auth/password-reset/confirm")
@@ -4469,6 +4629,202 @@ def password_reset_confirm(
     return {
         "ok": True,
         "message": "Password updated. Please sign in with your new password.",
+    }
+
+
+@app.post("/api/v1/auth/change-password")
+def change_password(
+    body: ChangePasswordRequest,
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    """
+    Change the password of the signed-in account (Option D, STAGE6 §2).
+
+    Authenticated with the existing get_current_user - the client domain,
+    the same one verify-email and set-password use. The current password
+    is verified with the same verifier login uses, and a wrong one (or a
+    Google-only account, which has no password) answers exactly like a
+    login failure, so the two cannot be told apart from outside.
+
+    The parent account row is locked FOR KEY SHARE before the hash is
+    re-read, and the write is conditional on that re-read value, so a
+    parallel change cannot be overwritten. On success every OTHER live
+    refresh/phone session is revoked; the session named by
+    keep_refresh_token (when the caller proves it) stays alive. Without
+    a keep token everything is revoked.
+
+    The account limiter is checked before the password is even read, a
+    wrong current password is counted against it, and a successful
+    change clears it exactly like a successful login.
+    """
+
+    new_password = body.new_password
+
+    if len(new_password) < NEW_PASSWORD_MIN_LENGTH:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Password must be at least "
+                + str(NEW_PASSWORD_MIN_LENGTH)
+                + " characters."
+            ),
+        )
+
+    if len(new_password) > MAX_PASSWORD_LENGTH:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Password must be at most "
+                + str(MAX_PASSWORD_LENGTH)
+                + " characters."
+            ),
+        )
+
+    # Stable limiter subject for this endpoint: the account id from the
+    # verified token, never a client-supplied string.
+    subject = "user:%s" % user["user_id"]
+
+    with get_db() as conn:
+
+        # Check and record in one statement, on this connection. A locked
+        # account is refused before the password is even read.
+        _check_and_record(
+            conn,
+            "account",
+            subject,
+            success=False,
+            request=request,
+        )
+
+        conn.commit()
+
+    with get_db() as conn:
+
+        with conn.cursor() as cursor:
+
+            # Parent account lock first: this endpoint writes the very
+            # child rows (refresh_tokens, phone_sessions) account
+            # deletion cascades through, so it joins the shared order.
+            _lock_user_key_share(cursor, user["user_id"])
+
+            cursor.execute(
+                """
+                SELECT password_hash
+                FROM users
+                WHERE id = %s
+                """,
+                (user["user_id"],),
+            )
+
+            row = cursor.fetchone()
+
+            # Wrong current password, Google-only account, vanished row:
+            # the login failure's generic answer, no write.
+            if row is None or not verify_password(
+                body.current_password.get_secret_value(),
+                row["password_hash"],
+            ):
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid email or password",
+                )
+
+            # Conditional on the re-read value: a parallel request cannot
+            # overwrite a password that was changed a moment ago.
+            cursor.execute(
+                """
+                UPDATE users
+                SET password_hash = %s
+                WHERE id = %s AND password_hash = %s
+                """,
+                (
+                    hash_password_argon2(new_password),
+                    user["user_id"],
+                    row["password_hash"],
+                ),
+            )
+
+            if cursor.rowcount != 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "password_changed_in_parallel",
+                        "message": (
+                            "The password was changed in another session. "
+                            "Sign in with the new password."
+                        ),
+                    },
+                )
+
+            # Revoke every OTHER live session. The statements are written
+            # out (not looped over a table name) so the locking-contract
+            # suite sees them and pins the lock order above.
+            keep_hash = None
+            if body.keep_refresh_token is not None:
+                keep_hash = hash_refresh_token(
+                    body.keep_refresh_token.get_secret_value()
+                )
+
+            if keep_hash is not None:
+                cursor.execute(
+                    """
+                    UPDATE refresh_tokens
+                    SET revoked = TRUE
+                    WHERE user_id = %s
+                      AND revoked = FALSE
+                      AND token_hash <> %s
+                    """,
+                    (user["user_id"], keep_hash),
+                )
+                cursor.execute(
+                    """
+                    UPDATE phone_sessions
+                    SET revoked = TRUE
+                    WHERE user_id = %s
+                      AND revoked = FALSE
+                      AND token_hash <> %s
+                    """,
+                    (user["user_id"], keep_hash),
+                )
+            else:
+                cursor.execute(
+                    """
+                    UPDATE refresh_tokens
+                    SET revoked = TRUE
+                    WHERE user_id = %s AND revoked = FALSE
+                    """,
+                    (user["user_id"],),
+                )
+                cursor.execute(
+                    """
+                    UPDATE phone_sessions
+                    SET revoked = TRUE
+                    WHERE user_id = %s AND revoked = FALSE
+                    """,
+                    (user["user_id"],),
+                )
+
+            # A proven change clears the account limiter, the same way a
+            # successful login clears it.
+            _check_and_record(
+                conn,
+                "account",
+                subject,
+                success=True,
+                request=request,
+            )
+
+        conn.commit()
+
+    logger.info(
+        "Password changed for user_id=%s; other sessions revoked.",
+        user["user_id"],
+    )
+
+    return {
+        "ok": True,
+        "message": "Password updated. Other sessions have been signed out.",
     }
 
 

@@ -13,6 +13,13 @@ Cases:
 * request for a known address stores only the SHA-256 hash, deletes the
   previous code first, and delivers the code once,
 * delivery failure still answers 202 - reachability is not an oracle,
+* an attached phone proof that belongs to the SAME account delivers the
+  code in the response (Option A', STAGE6): the code is still hashed at
+  rest and superseded exactly as before, and is returned once,
+* every other caller - no proof fields, a proof for a different account,
+  a dead session, a guard mismatch, a malformed proof - gets the
+  byte-identical generic answer with no code, and the reset limiter
+  still fires on the proof path,
 * confirm rejects a short new password before touching the database,
 * a wrong code increments `attempts` and commits that increment before
   the 400 (the miss must survive the rollback),
@@ -30,6 +37,7 @@ Run with:
 """
 
 import datetime
+import hashlib
 import os
 import pathlib
 import re
@@ -207,7 +215,7 @@ def _find(conn, fragment):
 
 
 class PasswordResetRequestTests(unittest.TestCase):
-    def _run(self, user_row, delivery=None):
+    def _run(self, user_row, delivery=None, user=None):
         limiter = _FakeConnection(_limiter_rows())
         main = _FakeConnection([user_row])
         fake_db = _FakeDB(limiter, main)
@@ -221,6 +229,7 @@ class PasswordResetRequestTests(unittest.TestCase):
                         email="User@Example.com"
                     ),
                     request=_fake_request(),
+                    user=user,
                 )
 
         return result, fake_db, send
@@ -279,6 +288,196 @@ class PasswordResetRequestTests(unittest.TestCase):
             code = backend._generate_reset_code()
             self.assertEqual(len(code), backend.RESET_CODE_LENGTH)
             self.assertTrue(code.isdigit())
+
+
+class PasswordResetInAppDeliveryTests(unittest.TestCase):
+    """Option A' (STAGE6): the code rides the phone proof back in-app.
+
+    The proof is the B1 triple (registration id, guard, phone refresh
+    token) plus a live access token; the endpoint must return the code
+    only when all of them resolve to the account the email matched.
+    """
+
+    # OPAQUE in jcloud_push_b1 is exactly 43 chars of [A-Za-z0-9_-].
+    REG_ID = "r" + "a" * 42
+    GUARD = "g" + "b" * 42
+    REFRESH = "t" * 64
+
+    def _body(self, with_proof=True):
+        kwargs = {"email": "user@example.com"}
+        if with_proof:
+            kwargs.update(
+                phone_refresh_token=backend.SecretStr(self.REFRESH),
+                registration_id=self.REG_ID,
+                guard=backend.SecretStr(self.GUARD),
+            )
+        return backend.PasswordResetRequest(**kwargs)
+
+    def _valid_proof_rows(self, uid=7, family="fam-1"):
+        """Queued fetchone results for _reset_phone_proof_confirms."""
+        return [
+            {"id": uid},                            # users FOR KEY SHARE
+            {"user_id": uid, "family_id": family},  # phone_sessions FOR UPDATE
+            None,                                   # advisory lock
+            {                                       # registration FOR UPDATE
+                "user_id": uid,
+                "family_id": family,
+                "state": "active",
+                "guard_hash": hashlib.sha256(
+                    self.GUARD.encode("utf-8")
+                ).hexdigest(),
+            },
+        ]
+
+    def _run(self, account_row, user, proof_results, body=None):
+        limiter = _FakeConnection(_limiter_rows())
+        main = _FakeConnection([account_row, *proof_results])
+        fake_db = _FakeDB(limiter, main)
+
+        with mock.patch.object(
+            backend, "_send_reset_email", return_value=True
+        ) as send:
+            with mock.patch.object(backend, "get_db", new=fake_db):
+                try:
+                    result = backend.password_reset_request(
+                        body or self._body(),
+                        request=_fake_request(),
+                        user=user,
+                    )
+                except backend.HTTPException as exc:
+                    return exc, fake_db, send
+
+        return result, fake_db, send
+
+    def test_valid_proof_for_the_same_account_gets_the_code_in_app(self):
+        result, fake_db, _ = self._run(
+            {"id": 7}, {"user_id": 7}, self._valid_proof_rows()
+        )
+        main = fake_db.handed_out[1]
+
+        code = result.get("reset_code")
+        self.assertIsNotNone(code, "the proved caller receives the code")
+        self.assertEqual(len(code), backend.RESET_CODE_LENGTH)
+        self.assertTrue(code.isdigit())
+        self.assertEqual(result["expires_in"], backend.RESET_CODE_TTL_S)
+        self.assertEqual(result["ok"], True)
+        self.assertEqual(result["message"], RESET_GENERIC)
+
+        # Still exactly one live code: supersede first, then insert, and
+        # only the hash of the returned code is stored - never plaintext.
+        delete_sql, delete_params = _find(
+            main, "DELETE FROM jcloud_password_reset"
+        )
+        insert_sql, insert_params = _find(
+            main, "INSERT INTO jcloud_password_reset"
+        )
+        self.assertIsNotNone(delete_sql)
+        self.assertIsNotNone(insert_sql)
+        self.assertLess(
+            _sql_of(main).index(delete_sql), _sql_of(main).index(insert_sql)
+        )
+        self.assertEqual(delete_params, (7,))
+        self.assertEqual(insert_params[0], 7)
+        self.assertEqual(insert_params[1], backend._hash_reset_code(code))
+        self.assertNotIn(code, str(insert_params))
+
+    def test_proof_for_a_different_account_gets_the_generic_answer(self):
+        result, fake_db, _ = self._run(
+            {"id": 7}, {"user_id": 99}, self._valid_proof_rows(uid=99)
+        )
+        main = fake_db.handed_out[1]
+
+        self.assertNotIn("reset_code", result)
+        self.assertEqual(set(result.keys()), {"ok", "message"})
+        self.assertEqual(result["message"], RESET_GENERIC)
+        # The proof is never even consulted for a foreign account...
+        self.assertIsNone(_find(main, "phone_sessions")[0])
+        # ...but the code is still issued and hashed exactly as before.
+        self.assertIsNotNone(
+            _find(main, "INSERT INTO jcloud_password_reset")[0]
+        )
+
+    def test_dead_phone_session_gets_the_generic_answer(self):
+        rows = self._valid_proof_rows()
+        rows[1] = None  # no live session for this refresh token
+
+        result, fake_db, _ = self._run({"id": 7}, {"user_id": 7}, rows)
+        main = fake_db.handed_out[1]
+
+        self.assertNotIn("reset_code", result)
+        self.assertEqual(result["message"], RESET_GENERIC)
+        self.assertIsNotNone(
+            _find(main, "INSERT INTO jcloud_password_reset")[0]
+        )
+
+    def test_guard_mismatch_gets_the_generic_answer(self):
+        rows = self._valid_proof_rows()
+        rows[3]["guard_hash"] = hashlib.sha256(b"other-guard").hexdigest()
+
+        result, _, _ = self._run({"id": 7}, {"user_id": 7}, rows)
+
+        self.assertNotIn("reset_code", result)
+        self.assertEqual(result["message"], RESET_GENERIC)
+
+    def test_malformed_proof_never_reaches_the_phone_tables(self):
+        body = self._body()
+        body.registration_id = "not-opaque"
+
+        result, fake_db, _ = self._run(
+            {"id": 7}, {"user_id": 7}, [], body=body
+        )
+        main = fake_db.handed_out[1]
+
+        self.assertNotIn("reset_code", result)
+        self.assertEqual(result["message"], RESET_GENERIC)
+        self.assertIsNone(_find(main, "phone_sessions")[0])
+        self.assertIsNone(_find(main, "jcloud_push_registrations")[0])
+
+    def test_no_proof_fields_answers_exactly_like_before(self):
+        result, fake_db, _ = self._run(
+            {"id": 7}, {"user_id": 7}, [], body=self._body(with_proof=False)
+        )
+        main = fake_db.handed_out[1]
+
+        self.assertEqual(set(result.keys()), {"ok", "message"})
+        self.assertEqual(result["message"], RESET_GENERIC)
+        self.assertIsNone(_find(main, "phone_sessions")[0])
+
+    def test_no_access_token_still_gets_the_generic_answer(self):
+        result, _, _ = self._run(
+            {"id": 7}, None, self._valid_proof_rows()
+        )
+        self.assertEqual(set(result.keys()), {"ok", "message"})
+        self.assertEqual(result["message"], RESET_GENERIC)
+
+    def test_limiter_still_fires_on_the_proof_path(self):
+        locked_until = datetime.datetime.utcnow() + datetime.timedelta(
+            minutes=5
+        )
+        locked = _FakeConnection(
+            [
+                {"failure_count": 9, "locked_until": locked_until}
+                for _ in range(2)
+            ]
+        )
+        main = _FakeConnection([{"id": 7}, *self._valid_proof_rows()])
+        fake_db = _FakeDB(locked, main)
+
+        with mock.patch.object(
+            backend, "_send_reset_email", return_value=True
+        ):
+            with mock.patch.object(backend, "get_db", new=fake_db):
+                with self.assertRaises(backend.HTTPException) as caught:
+                    backend.password_reset_request(
+                        self._body(),
+                        request=_fake_request(),
+                        user={"user_id": 7},
+                    )
+
+        self.assertEqual(caught.exception.status_code, 429)
+        self.assertEqual(
+            len(fake_db.handed_out), 1, "the main connection is never opened"
+        )
 
 
 class PasswordResetConfirmTests(unittest.TestCase):

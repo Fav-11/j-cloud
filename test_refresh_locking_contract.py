@@ -47,6 +47,7 @@ LOCKED_WRITERS = {
     "revoke_devices_batch": "_lock_devices_for_mutation",
     "password_reset_confirm": "_lock_user_key_share",
     "phone_refresh": "_lock_user_key_share",
+    "change_password": "_lock_user_key_share",
 }
 LOW_LEVEL_HELPERS = {"create_refresh_token", "_issue_rotated_refresh_token", "_revoke_family"}
 
@@ -442,6 +443,40 @@ def future_unsafe_phone_route(cursor):
             "DELETE FROM revoked_tokens",
         ):
             self.assertLess(lock, route.index(write), write)
+
+    def test_reset_in_app_proof_locks_account_before_phone_child_rows(self):
+        """STAGE6 A': the optional proof joins the shared lock order.
+
+        The reset request may now read the phone proof B1 authenticates
+        with, so it takes the same parent lock before the same child
+        lock - a proof-checking reset cannot interleave with account
+        deletion a new way - and the proof check stays before any
+        jcloud_password_reset.codes write, exactly the way
+        password_reset_confirm's lock does.
+        """
+        proof = self.functions["_reset_phone_proof_confirms"]
+        self.assertIn("FOR KEY SHARE", proof)
+        self.assertLess(
+            proof.index("FOR KEY SHARE"),
+            proof.index("FOR UPDATE"),
+            "the parent lock must precede the phone_sessions lock",
+        )
+        self.assertLess(
+            proof.index("FROM users"),
+            proof.index("FROM public.phone_sessions"),
+            "the parent account is locked before the child session",
+        )
+        route = self.functions["password_reset_request"]
+        self.assertLess(
+            route.index("_reset_phone_proof_confirms("),
+            route.index("INSERT INTO jcloud_password_reset.codes"),
+            "the proof check must not follow the code insert",
+        )
+        self.assertLess(
+            route.index("_reset_phone_proof_confirms("),
+            route.index("DELETE FROM jcloud_password_reset.codes"),
+            "the proof check must not follow the code supersede",
+        )
 
     def test_push_phone_proof_locks_user_before_phone_session(self):
         source = Path("jcloud_push_b1.py").read_text(encoding="utf-8")
