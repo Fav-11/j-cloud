@@ -2375,9 +2375,10 @@ def _subscription_status_payload(
     it. It is TRUE only for accounts created after migration 0011
     that have not yet activated their trial.
 
-    can_buy_premium is Rule B's answer for a NEW Premium purchase,
-    computed by the caller from the same row. The client uses it to
-    disable the upgrade early; the payment endpoint still decides.
+    can_buy_premium is the approved rule's answer for a NEW Premium
+    purchase (TRUE once Basic is owned), computed by the caller from
+    the same row. The client uses it to disable the upgrade early;
+    the payment endpoint still decides.
     """
 
     if not plan_result:
@@ -4251,12 +4252,12 @@ def _send_reset_email(
             },
             timeout=PASSWORD_RESET_DELIVERY_TIMEOUT_S,
         )
-    except requests.RequestException:
+    except requests.RequestException as exc:
         _reset_delivery_recorded("transport")
         logger.exception(
             "RESET_DELIVERY_FAILED reason=transport "
             "error=%s",
-            type(e).__name__,
+            type(exc).__name__,
         )
         return False
 
@@ -6310,11 +6311,13 @@ def reactivate_device(
 
 def _premium_history_allowed(plan_history_row) -> bool:
     """
-    Rule B as a boolean: does this account already have an
-    entitlement history?
+    Rule A as a boolean: does this account own the Basic plan?
 
-    TRUE when Basic was bought, a trial ever ran, or a Premium term
-    ever ran. A missing row is FALSE. Pure: no database access, no
+    TRUE only when Basic was bought (`basic_owned = 1`). A trial, a
+    lapsed trial or a Premium term on its own is NOT enough: every
+    account - including a trial or a locked one - must buy Basic
+    first, and that Basic purchase is what unlocks the Premium
+    upgrade. A missing row is FALSE. Pure: no database access, no
     writes.
 
     Exposed to the client as `can_buy_premium` so the upgrade can be
@@ -6324,25 +6327,25 @@ def _premium_history_allowed(plan_history_row) -> bool:
 
     return bool(plan_history_row) and (
         plan_history_row.get("basic_owned") == 1
-        or plan_history_row.get("trial_started_at") is not None
-        or plan_history_row.get("premium_started_at") is not None
     )
 
 
 def _premium_history_gate_error(plan_history_row) -> Optional[HTTPException]:
     """
-    Pure Rule-B precondition check for a NEW Premium purchase.
+    Pure Rule-A precondition check for a NEW Premium purchase.
 
-    Premium is an upgrade, not an entry point: the account must already
-    have entered the entitlement ladder. Any of these is history enough:
-
-        * Basic was bought      -> basic_owned = 1
-        * a trial ever ran      -> trial_started_at IS NOT NULL
-        * Premium ever ran      -> premium_started_at IS NOT NULL
+    Premium is an upgrade, not an entry point, and Basic is its
+    prerequisite: the account must already own the Basic plan
+    (`basic_owned = 1`). Nothing else counts - not an active trial,
+    not a lapsed trial, not a Premium term bought before the rule
+    changed - because the trial must convert to a paid Basic plan,
+    and a locked account must buy Basic to unlock, before Premium is
+    offered at all.
 
     `plan_history_row` is the row produced by the payment handlers'
     users LEFT JOIN subscriptions read. A missing subscription row
-    (None) counts as no history, so the check fails closed.
+    (None) means the account never bought Basic, so the check fails
+    closed.
 
     Returns the coded HTTPException to raise, or None when the
     purchase may proceed. The webhook answers 422 rather than raising
@@ -6449,15 +6452,15 @@ def initialize_payment(
         )
 
     # -----------------------------------------------------
-    # Plan-history gate (approved Rule B, server-enforced).
+    # Plan-history gate (approved Rule A, server-enforced).
     #
-    # Premium is an upgrade: it requires an existing
-    # entitlement history - Basic owned, a trial that ever
-    # ran, or a Premium term that ever ran. Checked BEFORE
-    # Paystack is contacted, so a free account is never
-    # charged for a purchase the entitlement model cannot
-    # honour (a direct Free->Premium term would lapse to
-    # Locked). Basic is the entry point and is not gated.
+    # Premium is an upgrade over a paid Basic plan: it requires
+    # `basic_owned = 1`. A trial account, a lapsed trial and a
+    # never-subscribed account all get `basic_plan_required`.
+    # Checked BEFORE Paystack is contacted, so a trial account is
+    # never charged for a Premium purchase the entitlement model
+    # cannot honour (a Premium-only term would lapse to Locked).
+    # Basic is the entry point and is not gated.
     # -----------------------------------------------------
 
     if plan_name == "premium":
@@ -7248,7 +7251,7 @@ async def paystack_webhook(
 
             # ---------------------------------------------
             # One read: the owning account (email) and the
-            # entitlement history Rule B needs.
+            # entitlement ladder Rule A reads (basic_owned).
             # ---------------------------------------------
 
             email_cursor.execute(
@@ -7327,14 +7330,14 @@ async def paystack_webhook(
         )
 
     # -----------------------------------------------------
-    # Plan-history gate (approved Rule B).
+    # Plan-history gate (approved Rule A).
     #
     # Same preservation as the email gate, for a confirmed
-    # Premium payment from an account with no entitlement
-    # history: record it as basic_required and answer 422,
-    # so Paystack redelivers and the user can reconcile after
-    # buying Basic. Basic purchases are the entry point and
-    # are not gated.
+    # Premium payment from an account that does not own Basic:
+    # record it as basic_required and answer 422, so Paystack
+    # redelivers and the user can reconcile after buying Basic
+    # (which their trial must convert to first). Basic purchases
+    # are the entry point and are not gated.
     # -----------------------------------------------------
 
     if plan_name == "premium":
@@ -7570,7 +7573,7 @@ def verify_subscription_payment(
 
             # ---------------------------------------------
             # One read: the owning account (email) and the
-            # entitlement history Rule B needs.
+            # entitlement ladder Rule A reads (basic_owned).
             # ---------------------------------------------
 
             email_cursor.execute(
@@ -7657,15 +7660,14 @@ def verify_subscription_payment(
         )
 
     # -----------------------------------------------------
-    # Plan-history gate (approved Rule B).
+    # Plan-history gate (approved Rule A).
     #
     # The payment is confirmed and belongs to this account,
-    # but the account has no entitlement history, so a
-    # Premium term is NOT activated: it is recorded as
-    # basic_required and the coded 403 tells the client to
-    # offer Basic first. The reference stays unapplied, so a
-    # later retry (or reconcile) re-verifies and applies it
-    # normally once Basic is owned.
+    # but the account does not own Basic, so a Premium term is
+    # NOT activated: it is recorded as basic_required and the
+    # coded 403 tells the client to offer Basic first. The
+    # reference stays unapplied, so a later retry (or reconcile)
+    # re-verifies and applies it normally once Basic is owned.
     # -----------------------------------------------------
 
     if plan_name == "premium":
@@ -7962,7 +7964,7 @@ def reconcile_pending_payment(
                 )
 
             # -------------------------------------------------
-            # Plan-history re-check (approved Rule B), INSIDE
+            # Plan-history re-check (approved Rule A), INSIDE
             # the transaction that applies the entitlement.
             #
             # This is the delayed path, so the decision must be
