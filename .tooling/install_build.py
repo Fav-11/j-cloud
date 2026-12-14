@@ -66,8 +66,25 @@ INSTALLED_EXE = INSTALL_DIR / "JCloudServer.exe"
 # The bundled bytecode and data files were compared module-by-module against a
 # fresh compile of HEAD before these pins were set; the installer sha256
 # sidecar on disk records the same installer digest.
-INSTALLER_HASH = "4dea80688eb6c784d18fa31e51f446f50590ffe85d0da687fb8785dcd1e2d747"
-EXE_HASH = "868e9587105910d385013c151fb5491e61ce74facea4d1118361f6bdb058adff"
+# Updated 2026-12-12 (P0-1 rebuild: relay_client.py no longer aborts a session
+# after consecutive bounded drain timeouts, and keeps draining when the queue is
+# empty but the transport still holds bytes — RELAY_LARGE_TRANSFER_
+# DISCONNECT_DIAGNOSIS.md §12. Fresh pinned venv-build, PyInstaller freeze,
+# SMOKE TEST PASSED, bundle verified against the WORKING TREE (relay_client,
+# server, jcloud_pairing_recovery, jcloud_restart and _internal/relay_client.py
+# all MATCH — P0-1 is uncommitted, so the HEAD-based verify_bundle_vs_head.py
+# cannot be used for this build), makensis repackaged installer.nsi):
+#   installer  JCloudServer-Setup.exe      254a7d83...df0f8
+#   frozen exe dist/JCloudServer/JCloudServer.exe  29cfcbbd...c6705
+#
+# NOTE: this bundle also carries the pre-existing uncommitted server.py work
+# from earlier sessions in this checkout (STAGE6).
+#
+# Superseded pin from the 2026-12-11 rebuild (relay upload-resume half):
+#   installer  4dea8068...2d747
+#   frozen exe 868e9587...8adff
+INSTALLER_HASH = "254a7d83fcb24724487b7a9cd622f3c41b65f8dad61d24a3915a9af6b01df0f8"
+EXE_HASH = "29cfcbbdb82e8718b6306188099192c1e07570ee549ec5db70070fdc936c6705"
 # Superseded pin from the 2026-12-08 resumable-download rebuild:
 # INSTALLER_HASH = "e8d7deb7e9f0103f285260891befba58ef4cf615c6ebe72f656caaa7750249bb"
 # EXE_HASH = "f6f268828f9e65f4904141c3e0714211c615d7509e0d3060bd5a716280684759"

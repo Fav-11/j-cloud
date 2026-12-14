@@ -85,3 +85,38 @@ Agreed seams (TDD skill: confirm before writing tests):
 `flutter test test/auth_screens_probe_test.dart` in the phone app (needs no
 network, no device) plus `flutter analyze lib test` there. Server suites
 (`test_password_reset.py` etc.) are unchanged by this phone-side change.
+
+## 9. Hosted deployment record (online_backend.py half)
+
+Deployed 2026-12-10/11 via the repo's real deploy path, not the manual CLI.
+
+- **Mechanism**: a push to `main` triggers FastAPI Cloud through the GitHub
+  app installed on this repository (check run "FastAPI Cloud -
+  j-cloud-online"). There is no in-repo `.github/workflows`.
+- **Deployed sha**: `b2168b6` (contains the hosted-half commit `95784db`,
+  which includes Option A′: `delivered_in_app = False`, the
+  `answer["reset_code"] = code` in-app branch and the phone-proof check).
+- **Platform evidence**: deployment `a4ca7b60` for sha `b2168b6` created
+  2026-12-10T23:18:26Z, check run `foreman-clone-github-app-run-149596941999`
+  finished 2026-12-10T23:18:44Z with conclusion **success** (deployment
+  details URL is the FastAPI Cloud build for `j-cloud-online`).
+- **Live evidence**: `GET /api/v1/health` on
+  `https://j-cloud-online.fastapicloud.dev` answers 200 `status: ok`,
+  `database: ok`, `relay: configured` from that build.
+- **Marker caveat**: the health block `password_reset_delivery` predates
+  Option A′ (introduced by `dedfa68`), so live `/health` alone does not prove
+  the in-app `reset_code` branch is deployed; the proof is the GitHub
+  deployment for sha `b2168b6` plus the markers verified inside that sha's
+  tree (`git show b2168b6:online_backend.py` shows both markers).
+- **What could not be verified here**: the positive end-to-end proof — a real
+  phone with a live B1 registration calling
+  `/api/v1/auth/password-reset/request` with a valid `phone_refresh_token`
+  and receiving `reset_code` in-app. No changing probe exists that
+  distinguishes the pre-A′ build from this one (the generic answer for an
+  unknown email is identical on both, and the code is reachable only with a
+  proven phone session), so that remains an on-device check.
+- **Closed path**: a manual `fastapi cloud` deploy (`staging/_deploy_prod.py`)
+  **failed closed** — "x The specified token is not valid. Run fastapi cloud
+  login" — before uploading anything. Production was untouched at that point,
+  and no retry was needed because the authorized push had already triggered
+  the deployment itself.

@@ -1208,6 +1208,59 @@ app.add_middleware(TunnelE2EMiddleware)
 app.add_middleware(DownloadTimingMiddleware)
 
 
+class SlowRequestMiddleware:
+    """Log any /api/v1 request that takes longer than a second.
+
+    Added 2026-12-11: an 11.7 s request appeared in the relay log with no
+    way to name the endpoint (RELAY_MUX_FAIRNESS_DESIGN.md §1). Logs the
+    method, path and duration only - never headers, tokens or bodies.
+    """
+
+    _THRESHOLD_SECONDS = 1.0
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+
+        if not path.startswith("/api/v1"):
+            await self.app(scope, receive, send)
+            return
+
+        started = time.monotonic()
+        status_code = None
+
+        async def timed_send(message):
+            nonlocal status_code
+
+            if message["type"] == "http.response.start":
+                status_code = message.get("status")
+
+            await send(message)
+
+        try:
+            await self.app(scope, receive, timed_send)
+        finally:
+            elapsed = time.monotonic() - started
+
+            if elapsed >= self._THRESHOLD_SECONDS:
+                logger.info(
+                    "Slow request: %s %s took %.0f ms (status=%s)",
+                    scope.get("method", "?"),
+                    path,
+                    elapsed * 1000.0,
+                    status_code,
+                )
+
+
+app.add_middleware(SlowRequestMiddleware)
+
+
 # =========================================================
 # Local IP
 # =========================================================
@@ -9870,54 +9923,23 @@ def _recent_is_link(entry) -> bool:
     return False
 
 
-@app.get("/api/v1/files/recent", response_model=RecentFiles)
-def recent_files(
-    limit: int = Query(20, ge=1, le=50),
-    current_user: UserModel = Depends(require_subscription_access),
-    db: Session = Depends(get_db),
-):
+# The Home screen calls /files/recent every time it is shown. Each call
+# used to walk up to 20,000 entries - disk the download path is reading
+# from - for a list that changes at most once a second. Cache the walk
+# briefly; the per-request sandbox and allowed-folder checks still run.
+RECENT_CACHE_TTL_SECONDS = 60.0
 
-    # Refuse cleanly when the server has no root configured.
-    require_sandbox_root()
+RECENT_CACHE_MAX_KEYS = 8
 
-    allowed_folders = (
-        db.query(AllowedFolderModel).filter(AllowedFolderModel.is_active == True).all()
-    )
+_recent_cache_lock = threading.Lock()
 
-    # -----------------------------------------------------
-    # Roots: allowed, existing, and not inside another root.
-    # Walk from the stored path (same form browse returns);
-    # compare using the canonical form.
-    # -----------------------------------------------------
+_recent_cache: dict = {}
 
-    candidates = []
+_recent_key_locks: dict = {}
 
-    for folder in allowed_folders:
 
-        stored = folder.absolute_path
-
-        if not stored or not is_path_allowed(stored, db):
-            continue
-
-        if not os.path.isdir(stored):
-            continue
-
-        candidates.append((_canonical_path(stored), stored))
-
-    candidates.sort(key=lambda pair: len(pair[0]))
-
-    roots = []
-
-    for canon, stored in candidates:
-
-        if any(canon == c or canon.startswith(c + os.sep) for c, _ in roots):
-            continue
-
-        roots.append((canon, stored))
-
-    # -----------------------------------------------------
-    # Walk, keeping only the newest `limit` files.
-    # -----------------------------------------------------
+def _scan_recent_files(roots, limit):
+    """Walk the roots once and return (newest, truncated, scanned)."""
 
     newest = []
 
@@ -10007,6 +10029,123 @@ def recent_files(
         if truncated:
             break
 
+    if truncated:
+
+        logger.info(
+            "Recent files: a scan limit was reached (%s entries scanned)",
+            scanned,
+        )
+
+    return newest, truncated, scanned
+
+
+def _recent_files_cached(roots, limit):
+    """Return (newest, truncated, scanned), reusing a scan for 60 s.
+
+    Single-flight: concurrent misses for one key scan once. The key
+    includes the canonical root set, so removing an allowed folder can
+    never serve that folder's old entries.
+    """
+
+    key = (limit, tuple(canon for canon, _ in roots))
+
+    with _recent_cache_lock:
+
+        entry = _recent_cache.get(key)
+
+        if entry is not None and (
+            time.monotonic() - entry[0] < RECENT_CACHE_TTL_SECONDS
+        ):
+            return entry[1]
+
+        key_lock = _recent_key_locks.get(key)
+
+        if key_lock is None:
+            key_lock = _recent_key_locks[key] = threading.Lock()
+
+    with key_lock:
+
+        with _recent_cache_lock:
+
+            entry = _recent_cache.get(key)
+
+            if entry is not None and (
+                time.monotonic() - entry[0] < RECENT_CACHE_TTL_SECONDS
+            ):
+                return entry[1]
+
+        value = _scan_recent_files(roots, limit)
+
+        with _recent_cache_lock:
+
+            _recent_cache[key] = (time.monotonic(), value)
+
+            overflow = len(_recent_cache) - RECENT_CACHE_MAX_KEYS
+
+            if overflow > 0:
+
+                oldest = sorted(
+                    _recent_cache.items(), key=lambda item: item[1][0]
+                )
+
+                for stale_key, _ in oldest[:overflow]:
+                    _recent_cache.pop(stale_key, None)
+                    _recent_key_locks.pop(stale_key, None)
+
+        return value
+
+
+@app.get("/api/v1/files/recent", response_model=RecentFiles)
+def recent_files(
+    limit: int = Query(20, ge=1, le=50),
+    current_user: UserModel = Depends(require_subscription_access),
+    db: Session = Depends(get_db),
+):
+
+    # Refuse cleanly when the server has no root configured.
+    require_sandbox_root()
+
+    allowed_folders = (
+        db.query(AllowedFolderModel).filter(AllowedFolderModel.is_active == True).all()
+    )
+
+    # -----------------------------------------------------
+    # Roots: allowed, existing, and not inside another root.
+    # Walk from the stored path (same form browse returns);
+    # compare using the canonical form.
+    # -----------------------------------------------------
+
+    candidates = []
+
+    for folder in allowed_folders:
+
+        stored = folder.absolute_path
+
+        if not stored or not is_path_allowed(stored, db):
+            continue
+
+        if not os.path.isdir(stored):
+            continue
+
+        candidates.append((_canonical_path(stored), stored))
+
+    candidates.sort(key=lambda pair: len(pair[0]))
+
+    roots = []
+
+    for canon, stored in candidates:
+
+        if any(canon == c or canon.startswith(c + os.sep) for c, _ in roots):
+            continue
+
+        roots.append((canon, stored))
+
+    # -----------------------------------------------------
+    # Walk, keeping only the newest `limit` files.
+    # -----------------------------------------------------
+
+    newest, truncated, scanned = _recent_files_cached(roots, limit)
+
     newest.sort(key=lambda r: (r[0], r[1]), reverse=True)
 
     items = [
@@ -10019,13 +10158,6 @@ def recent_files(
         )
         for mtime, _, name, path, size in newest
     ]
-
-    if truncated:
-
-        logger.info(
-            "Recent files: a scan limit was reached (%s entries scanned)",
-            scanned,
-        )
 
     return RecentFiles(items=items, truncated=truncated, scanned=scanned)
 
@@ -13251,6 +13383,16 @@ def _check_revocation_events(timeout: float = 10) -> bool:
 
     response = get()
     if response.status_code == 401:
+        if not _online_refresh_token:
+            # Startup restores only the access token
+            # (load_online_user_token), so a refresh token that is on
+            # disk can be absent from memory when this check runs - the
+            # exact state that revoked a valid pairing on 2026-12-11.
+            # Load it before deciding the laptop holds no credential:
+            # the difference is signing the user out and stranding the
+            # relay client.
+            load_online_refresh_token()
+
         if refresh_online_access_token():
             response = get()
         else:
@@ -13259,10 +13401,12 @@ def _check_revocation_events(timeout: float = 10) -> bool:
             # the only remaining question is WHY - and only two of the
             # answers mean the laptop is no longer entitled.
             #
-            # A 401/403 from the refresh endpoint (or having no refresh
-            # token to present at all) is a refusal that can never
-            # succeed: that laptop's grant is gone and waiting 5 more
-            # minutes to re-learn it only leaves it online meanwhile.
+            # A 401/403 from the refresh endpoint is a refusal that can
+            # never succeed: that laptop's grant is gone and waiting 5
+            # more minutes to re-learn it only leaves it online
+            # meanwhile. Holding no refresh token at all is a different
+            # state and is NOT treated as a refusal - see the S6-1 note
+            # below.
             #
             # Anything else - 429 lockout, or a transport failure with
             # the backend unreachable (_last_refresh_failure[0] == 0) -
@@ -13273,17 +13417,14 @@ def _check_revocation_events(timeout: float = 10) -> bool:
             # presented a refresh token, so this can never succeed" and
             # "the refresh ran and the backend answered something that
             # was not a refusal" (a malformed 200 - sentinel (-1, 0)).
-            # Only the first is permanent. A backend contract failure,
-            # a 429 lockout or an unreachable backend leaves the laptop
-            # paired and retries on the next tick, which is what S4-2
-            # intended.
+            # A backend contract failure, a 429 lockout or an unreachable
+            # backend leaves the laptop paired and retries on the next
+            # tick, which is what S4-2 intended.
             refresh_status = None
             if _last_refresh_failure is not None:
                 refresh_status = _last_refresh_failure[0]
 
-            if refresh_status in (401, 403) or (
-                refresh_status is None and not _online_refresh_token
-            ):
+            if refresh_status in (401, 403):
                 logger.warning(
                     "Revocation check: access token refused and the refresh "
                     "cannot succeed (status=%s) for device_id=%s",
@@ -13299,6 +13440,31 @@ def _check_revocation_events(timeout: float = 10) -> bool:
                     ),
                 )
                 return True
+
+            if refresh_status is None and not _online_refresh_token:
+                # S6-1 is revised here (2026-12-11). The old rule read
+                # "no refresh token" as "the grant is gone" and revoked.
+                # Runtime evidence shows that state is not permanent and
+                # not even reliably the laptop's real state: at 09:42:37
+                # the startup check ran with the access token restored
+                # but no refresh token, revoked, wiped both tokens,
+                # disabled the device, deleted every phone session and
+                # stopped the relay client; a concurrent path saved a
+                # refresh token 10 ms later and the user had to pair by
+                # code before the relay worked again.
+                #
+                # A laptop in this state is already inert - every backend
+                # call needs a valid access token - so revoking it grants
+                # nothing while destroying a pairing that is still valid.
+                # Genuine refusals still revoke: an actual 401/403 from
+                # the refresh endpoint, a 404 device-not-found and an
+                # explicit revoked:true answer.
+                logger.warning(
+                    "Revocation check: no refresh token to present for "
+                    "device_id=%s; not treating it as revocation.",
+                    device_id,
+                )
+                return False
 
             logger.warning(
                 "Unable to refresh online access token while checking "

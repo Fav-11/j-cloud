@@ -390,3 +390,86 @@ agree the next time someone reads them.
    tree to say exactly that, and nothing else.
 
 No code has been changed for S6-1 … S6-3. No finding is closed by this document.
+
+> **Superseded for S6-1 by §9 (2026-12-11).**
+
+## 9. S6-1 revision (2026-12-11) — "no refresh token" is not a revocation
+
+S6-1 originally kept one inference: a 401 from the revocation check plus no refresh
+token at all means the grant is gone, so revoke. Runtime evidence shows that state is
+not proof of revocation, and acting on it destroys a valid pairing.
+
+**Evidence.** Laptop log (local time, UTC+1) against the relay journal (UTC):
+
+```
+09:42:36.996  Online user token restored successfully.
+09:42:37.605  Revocation check: access token refused and the refresh cannot
+              succeed (status=None) for device_id=laptop-afa2e6ff
+09:42:37.610  Online user token saved successfully.
+09:42:37.615  Online refresh token saved successfully.
+09:42:37.650  Disabled local device and cleared sessions for device_id=laptop-afa2e6ff
+09:42:37.658  Revocation detected on startup, presence heartbeat not started
+09:42:37.673  Relay client stopped.
+09:43:52      Check-code pairing started (device registered 09:44:08, reactivated 09:44:38)
+```
+
+The refresh token was written **ten milliseconds** after the decision. `_handle_revocation`
+(`server.py:13379`) had already wiped both tokens, set `is_active = False`, deleted every
+`SessionModel` row for the device and stopped the relay client. The relay then stayed
+stopped for the rest of the session: the phone authenticated eleven times between 08:47
+and 08:58 UTC and every attempt ended `reject reason=pairing_timeout`, because no
+`AUDIT auth role=laptop` line exists after 2026-12-10 21:17:34 UTC.
+
+**Mechanism, with file:line.**
+
+- `server.py:13285` (pre-change) revoked when
+  `refresh_status in (401, 403) or (refresh_status is None and not _online_refresh_token)`.
+- `refresh_status` was `None` rather than a status because
+  `_refresh_online_access_token_locked` resets `_last_refresh_failure = None`
+  (`server.py:7311`) and the no-token early return (`server.py:7313`) records nothing.
+  So `None` meant "we never presented a credential", which the code read as permanent.
+- Nothing loaded the refresh token at startup: `load_online_refresh_token`
+  (`server.py:3613`) is called only at `server.py:6035` and `server.py:8246`, while
+  startup calls only `load_online_user_token` (`server.py:3582`).
+
+**Fix as implemented.**
+
+1. `_check_revocation_events` loads the stored refresh token before judging it, so a
+   token on disk is presented instead of counted as missing.
+2. Revocation now requires a real refusal: `refresh_status in (401, 403)`, a 404
+   device-not-found, or `revoked: true`. Holding no renewable credential logs and
+   returns `False`.
+3. The stale comments that described "no token" as a permanent refusal were corrected.
+
+**Why this does not weaken the revocation domain.** `_check_revocation_events` is
+laptop-local. The relay enforces independently on every frame
+(`relay/connection.py:178`, `:192`, `relay/transport.py:97-99`, `:220`), so a laptop
+that under-revokes gains no relay access; and a laptop holding no valid access token
+cannot poll for sessions, mint a relay token or join one. Genuine signals are unchanged.
+
+**Verification, run in this environment.**
+
+- `test_s6_regression_fixes.py`: **12 passed** — the rewritten
+  `test_no_renewable_credential_does_not_revoke`, the new
+  `test_refresh_token_on_disk_is_used_before_deciding`, and the characterization guards
+  `test_device_not_found_still_revokes` and `test_revoked_answer_still_revokes`.
+- Token/revocation suites (`test_s4_verification`, `test_local_renewal`,
+  `test_pairing_recovery`, `test_refresh_locking_contract`,
+  `test_require_auth_failures`): **67 passed**.
+- All 36 `test_*.py` files run **individually**: no failures. Running the tree in one
+  pytest process fails collection with `psycopg_c.pq` attribute errors before any test
+  executes — a pre-existing cross-file import interaction, not this change, and the
+  reason the per-file run is the meaningful one.
+
+**Not verified here.** No live 401 against the deployed backend (needs a genuinely
+expired token), no relaunch of the running `JCloudServer.exe`, no real phone pairing.
+The startup race is reproduced only with mocks.
+
+**Still open, deliberately not fixed here.** A *genuine* revocation followed by a
+legitimate re-pair leaves the relay client stopped until the app restarts:
+`start_relay_client` needs a running loop (`asyncio.ensure_future`,
+`relay_client.py:1359`) and its only call site is the async runner (`server.py:14674`),
+while the reactivation path (`server.py:2257`) is a sync threadpool function with no
+loop. A correct restart needs loop capture plus an idempotent
+`ensure_relay_client_started()` — a separate lifecycle change, proposed `relay_client.py`
+work and not implemented.

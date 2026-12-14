@@ -42,6 +42,7 @@ import socket
 import ssl
 import struct
 import time
+from collections import deque
 from datetime import datetime, timezone
 
 import requests
@@ -267,6 +268,9 @@ MUX_HALF_CLOSE = 0x01
 MUX_ABORT = 0x02
 
 _MUX_HEADER = struct.Struct(">BIH")          # type, stream_id, length
+# Largest plaintext the PHONE accepts in one DATA envelope. The laptop
+# now sends _MUX_BULK_FRAME-sized frames (16 KB) so a control response
+# never waits behind a 60 KB chunk; the phone parses by length.
 _MAX_MUX_PAYLOAD = 60000                     # fits inside MSG_TRANSPORT
 
 # JCR1 frame constants (spec §9) — kept in sync with relay/frame.py
@@ -325,6 +329,496 @@ def e2e_decrypt(session_key: bytes, payload: bytes) -> bytes:
     nonce = payload[1:_E2E_HEADER_BYTES]
 
     return AESGCM(session_key).decrypt(nonce, payload[_E2E_HEADER_BYTES:], None)
+
+
+# ---------------------------------------------------------------------
+# Fair multi-stream sender (RELAY_MUX_FAIRNESS_DESIGN.md)
+#
+# One writer task owns the relay socket. Streams queue their envelopes and
+# a small control class (poll responses, request heads, ABORT) is served
+# ahead of bulk DATA, so a 50 MB download cannot turn a 260-byte response
+# into a 1.7 s wait. This replaces the previous design, which held one
+# session-wide lock across writer.drain() and took it once per 60 KB
+# chunk: every small response then queued behind the bulk stream.
+# ---------------------------------------------------------------------
+
+_MUX_CONTROL_MAX = 4096          # envelope bytes treated as latency-sensitive
+_MUX_BULK_FRAME = 16384          # plaintext bytes per bulk DATA envelope
+_SESSION_WRITE_HIGH_WATER = 64 * 1024
+_SESSION_MAX_QUEUED = 1024 * 1024
+_STREAM_MAX_QUEUED = 256 * 1024
+_STREAM_INGEST_MAX = 1024 * 1024
+_CONTROL_BURST_FRAMES = 4
+_WRITER_YIELD_EVERY = 32
+# F2 (RELAY_CONTROL_STARVATION_RESIDUAL_FINDINGS.md): a bulk-induced
+# drain() is bounded, so the writer (and every control frame behind it) can
+# never park indefinitely.
+#
+# FIXED 2026-12-12 (RELAY_LARGE_TRANSFER_DISCONNECT_DIAGNOSIS.md §3.1):
+# bounding the drain is right; closing the session on a *count* of timeouts
+# was not. The old rule was "3 consecutive drain timeouts of 2.0 s close the
+# session", which quietly requires 48 KiB to be acknowledged in 2 s - i.e.
+# 24.5 KiB/s. The owner's mobile path measured 22 KiB/s on 2026-12-12, so
+# the guard fired on a working transfer: sessions e9d25ff6, 9ee03315,
+# 4d5cda50 and f5f4872f were all closed by the laptop mid-download, each
+# restarting from byte 0 / 131,072, and the phone reported "laptop offline".
+#
+# A drain timeout is therefore now BACKPRESSURE ONLY: it is counted and
+# logged, and the writer carries on. The scheduler never tears a session
+# down, because it cannot tell "slow" from "dead" without guessing, and
+# guessing wrong is what broke 54 MB transfers. A link that is actually gone
+# is detected by the read side (TCP keep-alive: 30 s idle / 10 s interval /
+# 3 probes, _enable_tcp_keepalive) and by the phone, which re-pairs on its
+# own recovery path. F1 already ensures a parked drain can never hold a
+# control frame hostage, which was the real harm F2 was guarding against.
+_SESSION_MIN_ACCEPT_BPS = 32 * 1024      # slowest link we still call alive
+_SESSION_DRAIN_TIMEOUT_MIN = 2.0         # seconds; also the floor for the
+                                         # derived default below
+_SESSION_CONTROL_HEADROOM = 4           # bulk may run past high_water this
+                                         # many times before it drains anyway
+
+
+class _QueuedEnvelope:
+    __slots__ = ("data", "stream_id", "control", "enqueued_at", "written_before")
+
+    def __init__(self, data: bytes, stream_id: int, control: bool,
+                 written_before: int) -> None:
+        self.data = data
+        self.stream_id = stream_id
+        self.control = control
+        self.enqueued_at = time.monotonic()
+        self.written_before = written_before
+
+
+class MuxSendMetrics:
+    """Bounded observability for one session's send side.
+
+    ``control_samples`` holds (wait_seconds, bytes_written_before_it)
+    for the most recent control frames. ``bytes ahead`` is the number of
+    envelope bytes the writer put on the wire between the control frame
+    being queued and being sent - the link-speed-independent measure of
+    head-of-line blocking.
+    """
+
+    __slots__ = (
+        "control_frames", "bulk_frames", "control_wait_max",
+        "control_bytes_ahead_max", "max_queued_bytes",
+        "max_stream_queued_bytes", "drain_calls",
+        "drain_timeouts", "drain_stalls_max", "_control_samples",
+    )
+
+    def __init__(self, sample_limit: int = 512) -> None:
+        self.control_frames = 0
+        self.bulk_frames = 0
+        self.control_wait_max = 0.0
+        self.control_bytes_ahead_max = 0
+        self.max_queued_bytes = 0
+        self.max_stream_queued_bytes = 0
+        self.drain_calls = 0
+        self.drain_timeouts = 0
+        self.drain_stalls_max = 0
+        self._control_samples: deque = deque(maxlen=sample_limit)
+
+    def record(self, item: _QueuedEnvelope, written_now: int) -> None:
+        if not item.control:
+            self.bulk_frames += 1
+            return
+
+        wait = time.monotonic() - item.enqueued_at
+        ahead = written_now - item.written_before
+
+        self.control_frames += 1
+        self.control_wait_max = max(self.control_wait_max, wait)
+        self.control_bytes_ahead_max = max(self.control_bytes_ahead_max, ahead)
+        self._control_samples.append((wait, ahead))
+
+    @property
+    def control_samples(self) -> list[tuple[float, int]]:
+        return list(self._control_samples)
+
+    def control_p95(self) -> float:
+        if not self._control_samples:
+            return 0.0
+
+        waits = sorted(wait for wait, _ in self._control_samples)
+        index = min(len(waits) - 1, int(round(0.95 * (len(waits) - 1))))
+
+        return waits[index]
+
+
+class MuxSendScheduler:
+    """Serialise one relay session's writes with a control fast lane.
+
+    Contract:
+      * exactly one task calls ``write``/``drain``;
+      * a control envelope (<= ``control_max`` bytes) is written before
+        the next bulk frame, so at most one bulk frame plus the write
+        buffer sits ahead of it;
+      * per-stream FIFO order is preserved, including HALF_CLOSE;
+      * queued bytes are bounded per stream and per session, and a full
+        queue blocks the caller (which stops the local socket read and
+        propagates backpressure).
+    """
+
+    def __init__(
+        self,
+        *,
+        write,
+        drain,
+        buffered=None,
+        frame=None,
+        high_water: int = _SESSION_WRITE_HIGH_WATER,
+        max_session_bytes: int = _SESSION_MAX_QUEUED,
+        max_stream_bytes: int = _STREAM_MAX_QUEUED,
+        bulk_frame_bytes: int = _MUX_BULK_FRAME,
+        control_max: int = _MUX_CONTROL_MAX,
+        control_burst: int = _CONTROL_BURST_FRAMES,
+        drain_timeout: float | None = None,
+    ) -> None:
+        self.high_water = high_water
+        self.bulk_frame_bytes = bulk_frame_bytes
+        self.max_session_bytes = max_session_bytes
+        self.max_stream_bytes = max_stream_bytes
+        self.control_max = control_max
+
+        # F2: how long one bulk-induced drain may block the single writer.
+        # ``None`` derives a default from high_water and the slowest link
+        # we still treat as alive, so a 64 KiB buffer at 32 KB/s (2 s) is
+        # the floor. F1 means a control frame is never behind this wait;
+        # only bulk yields to it.
+        if drain_timeout is None:
+            drain_timeout = max(
+                _SESSION_DRAIN_TIMEOUT_MIN,
+                self.high_water / _SESSION_MIN_ACCEPT_BPS,
+            )
+
+        self.drain_timeout = drain_timeout
+        # F1 safety: while control traffic keeps the fast lane busy, a
+        # bulk frame never waits for a drain - so the transport buffer
+        # needs its own hard ceiling. Beyond it we drain regardless,
+        # which is still bounded by ``drain_timeout`` (F2).
+        self.no_drain_limit = self.high_water * _SESSION_CONTROL_HEADROOM
+
+        self._write = write
+        self._drain = drain
+        self._buffered = buffered if buffered is not None else (lambda: 0)
+        # Wraps one mux envelope in its JCR1 frame. Injected so this
+        # class stays transport-framing agnostic (and testable without
+        # the JCR1 contract).
+        self._frame = frame
+
+        self._control: deque[_QueuedEnvelope] = deque()
+        self._streams: dict[int, deque[_QueuedEnvelope]] = {}
+        # A stream that has ever carried a bulk frame stays bulk. Without
+        # this, a small tail chunk would take the control lane and could
+        # overtake earlier DATA of the SAME stream - a wire-order bug.
+        self._bulk_streams: set[int] = set()
+        self._queued_total = 0
+        self._queued_by_stream: dict[int, int] = {}
+
+        self._written = 0
+        self._control_streak = 0
+        self._frames_since_yield = 0
+        self._closed = False
+        self._drain_stalls = 0
+
+        self._wake = asyncio.Event()
+        self._space = asyncio.Event()
+        self._space.set()
+
+        self._writer: asyncio.Task | None = None
+        self.metrics = MuxSendMetrics()
+
+    # ------------------------- lifecycle ---------------------------
+
+    @property
+    def closed(self) -> bool:
+        """True once the writer has stopped (stop() or a stalled link)."""
+
+        return self._closed
+
+    @property
+    def pending_control(self) -> int:
+        """Control envelopes still queued (observability seam for F1)."""
+
+        return len(self._control)
+
+    async def start(self) -> "MuxSendScheduler":
+        if self._writer is None or self._writer.done():
+            self._writer = asyncio.ensure_future(self._writer_loop())
+
+        return self
+
+    async def stop(self) -> None:
+        self._closed = True
+        self._wake.set()
+        self._space.set()
+
+        task = self._writer
+        self._writer = None
+
+        if task is not None and not task.done():
+            task.cancel()
+
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+
+    # --------------------------- send ------------------------------
+
+    def _has_room(self, stream_id: int, size: int) -> bool:
+        # ``size`` is included so the cap is a hard bound, not a
+        # pre-check that the next envelope can overshoot.
+        return (
+            self._queued_by_stream.get(stream_id, 0) + size
+            <= self.max_stream_bytes
+            and self._queued_total + size <= self.max_session_bytes
+        )
+
+    async def _wait_for_room(self, stream_id: int, size: int) -> None:
+        # Clear before re-checking: a set() that lands between the check
+        # and the wait must not be lost (that would deadlock the sender).
+        while not self._has_room(stream_id, size):
+            if self._closed:
+                raise ConnectionError("Relay send scheduler is closed")
+
+            self._space.clear()
+
+            if self._has_room(stream_id, size):
+                break
+
+            await self._space.wait()
+
+        if self._closed:
+            raise ConnectionError("Relay send scheduler is closed")
+
+    def _enqueue(self, stream_id: int, envelope: bytes, *, control: bool) -> None:
+        data = self._frame(envelope) if self._frame is not None else envelope
+        item = _QueuedEnvelope(data, stream_id, control, self._written)
+
+        if control:
+            self._control.append(item)
+        else:
+            queue = self._streams.get(stream_id)
+
+            if queue is None:
+                queue = self._streams[stream_id] = deque()
+
+            queue.append(item)
+
+        length = len(data)
+
+        self._queued_total += length
+        self._queued_by_stream[stream_id] = (
+            self._queued_by_stream.get(stream_id, 0) + length
+        )
+
+        self.metrics.max_queued_bytes = max(
+            self.metrics.max_queued_bytes, self._queued_total
+        )
+        self.metrics.max_stream_queued_bytes = max(
+            self.metrics.max_stream_queued_bytes,
+            self._queued_by_stream[stream_id],
+        )
+
+        self._wake.set()
+
+    async def send_data(self, stream_id: int, plaintext: bytes,
+                        encrypt=None) -> None:
+        """Queue one DATA payload, split into bulk-sized frames."""
+
+        if not plaintext:
+            return
+
+        step = self.bulk_frame_bytes
+
+        for offset in range(0, len(plaintext), step):
+            piece = plaintext[offset:offset + step]
+            payload = encrypt(piece) if encrypt is not None else piece
+            envelope = _MUX_HEADER.pack(MUX_DATA, stream_id, len(payload)) + payload
+
+            if len(envelope) > self.control_max:
+                self._bulk_streams.add(stream_id)
+
+            control = stream_id not in self._bulk_streams
+
+            await self._wait_for_room(stream_id, len(envelope))
+
+            self._enqueue(stream_id, envelope, control=control)
+
+    async def send_half_close(self, stream_id: int) -> None:
+        """Queue HALF_CLOSE in the stream's FIFO, after its DATA."""
+
+        envelope = _MUX_HEADER.pack(MUX_HALF_CLOSE, stream_id, 0)
+
+        await self._wait_for_room(stream_id, len(envelope))
+
+        self._enqueue(stream_id, envelope, control=False)
+
+    def send_abort(self, stream_id: int) -> None:
+        """Drop a stream's backlog and send ABORT ahead of bulk DATA."""
+
+        if self._closed:
+            return
+
+        self._drop_stream_backlog(stream_id)
+        self._enqueue(
+            stream_id,
+            _MUX_HEADER.pack(MUX_ABORT, stream_id, 0),
+            control=True,
+        )
+
+    def _drop_stream_backlog(self, stream_id: int) -> None:
+        queue = self._streams.pop(stream_id, None)
+
+        if not queue:
+            return
+
+        dropped = sum(len(item.data) for item in queue)
+
+        self._queued_total = max(0, self._queued_total - dropped)
+        self._queued_by_stream[stream_id] = 0
+        self._space.set()
+
+    # --------------------------- writer ----------------------------
+
+    def _pop(self) -> _QueuedEnvelope | None:
+        # Control first, but bounded: sustained control traffic must not
+        # starve a bulk stream completely.
+        if self._control and (
+            self._control_streak < _CONTROL_BURST_FRAMES or not self._streams
+        ):
+            self._control_streak += 1
+            return self._control.popleft()
+
+        if self._streams:
+            stream_id = next(iter(self._streams))
+            item = self._streams[stream_id].popleft()
+
+            if self._streams[stream_id]:
+                # Rotate to the back: the next pop starts with another
+                # stream, so equal shares are approximated without a
+                # scheduler data structure.
+                self._streams[stream_id] = self._streams.pop(stream_id)
+            else:
+                del self._streams[stream_id]
+
+            self._control_streak = 0
+            return item
+
+        if self._control:
+            self._control_streak += 1
+            return self._control.popleft()
+
+        return None
+
+    async def _bounded_drain(self) -> None:
+        """Drain, but never let a stalled socket park the writer.
+
+        ``writer.drain()`` only returns once the kernel/SSL write buffer
+        falls below the transport low-water mark, so on a path that stops
+        accepting bytes it blocks for as long as the path is down (measured:
+        35.7 s). A timeout is not fatal - asyncio keeps the bytes and keeps
+        trying - and it is NOT evidence that the session is dead: a slow link
+        misses every deadline while still delivering data. So a timeout is
+        counted and logged, and the writer carries on. Ending the session is
+        left to the read side's TCP keep-alive and to the phone's reconnect
+        path, both of which can tell "gone" from "slow".
+        """
+
+        self.metrics.drain_calls += 1
+
+        try:
+            await asyncio.wait_for(self._drain(), timeout=self.drain_timeout)
+        except asyncio.TimeoutError:
+            self.metrics.drain_timeouts += 1
+            self._drain_stalls += 1
+            self.metrics.drain_stalls_max = max(
+                self.metrics.drain_stalls_max, self._drain_stalls
+            )
+
+            # No teardown. Counting and saying so is the whole response to
+            # backpressure now: at 22 KiB/s every drain misses this
+            # deadline, and the transfer is still working.
+            return
+
+        self._drain_stalls = 0
+
+    async def _writer_loop(self) -> None:
+        try:
+            while not self._closed:
+                item = self._pop()
+
+                if item is None:
+                    # Nothing queued but the transport is over its high-water
+                    # mark: keep pushing it out. Without this, the tail of a
+                    # response could sit in the buffer with no writer turn
+                    # ever draining it.
+                    #
+                    # Gated on high_water, never on ``> 0``: asyncio's
+                    # drain() returns without suspending while the buffer is
+                    # below the limit, so an unconditional call here would
+                    # spin the event loop instead of waiting for work.
+                    if self._buffered() >= self.high_water:
+                        await self._bounded_drain()
+                        continue
+
+                    self._wake.clear()
+
+                    try:
+                        await asyncio.wait_for(self._wake.wait(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        pass
+
+                    continue
+
+                self._write(item.data)
+                self._written += len(item.data)
+                self.metrics.record(item, written_now=self._written)
+
+                self._queued_total = max(
+                    0, self._queued_total - len(item.data)
+                )
+                self._queued_by_stream[item.stream_id] = max(
+                    0,
+                    self._queued_by_stream.get(item.stream_id, 0)
+                    - len(item.data),
+                )
+                self._space.set()
+
+                self._frames_since_yield += 1
+
+                if self._frames_since_yield >= _WRITER_YIELD_EVERY:
+                    self._frames_since_yield = 0
+                    await asyncio.sleep(0)
+
+                if (
+                    self._buffered() >= self.high_water
+                    and self._buffered() < self.no_drain_limit
+                    and self._control
+                ):
+                    # F1: never enter a drain a waiting control envelope
+                    # would have to sit behind. Go around the loop and
+                    # write the control frame first. Beyond
+                    # ``no_drain_limit`` the buffer, not fairness, is the
+                    # problem - and that drain is bounded anyway (F2).
+                    continue
+
+                if self._buffered() >= self.high_water:
+                    await self._bounded_drain()
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionError, OSError) as exc:
+            logger.warning("Relay send scheduler write failed: %s", exc)
+            self._closed = True
+            self._wake.set()
+            self._space.set()
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Relay send scheduler failed: %s", exc)
+            self._closed = True
+            self._wake.set()
+            self._space.set()
 
 
 # Custom User-Agent: default Python client signatures are blocked by
@@ -1115,27 +1609,86 @@ class RelayClient:
         mux_buf = b""
         session_started = time.monotonic()
         bytes_to_phone = 0
-        send_lock = asyncio.Lock()
 
-        async def send_envelopes(payload: bytes) -> None:
-            """Wrap raw envelopes in MSG_TRANSPORT frames, chunked."""
-            if not payload:
-                return
+        ingest_queues: dict[int, asyncio.Queue] = {}
+        ingest_tasks: dict[int, asyncio.Task] = {}
+        ingest_pending: dict[int, int] = {}
 
-            async with send_lock:
-                for i in range(0, len(payload), _MAX_TRANSPORT_PAYLOAD):
-                    writer.write(
-                        self._jcr_frame(
-                            _MSG_TRANSPORT, payload[i:i + _MAX_TRANSPORT_PAYLOAD]
-                        )
-                    )
-                await writer.drain()
+        def write_buffer_size() -> int:
+            transport = getattr(writer, "transport", None)
+
+            if transport is None:
+                return 0
+
+            try:
+                return transport.get_write_buffer_size()
+            except Exception:  # noqa: BLE001
+                return 0
+
+        # One writer owns the socket from here on (RELAY_MUX_FAIRNESS_DESIGN.md).
+
+        # A send-side stall is reported by the scheduler's own metrics and
+        # warning line; it no longer closes this session. See the note above
+        # _SESSION_MIN_ACCEPT_BPS for why a drain timeout cannot be used to
+        # decide that a link is dead (RELAY_LARGE_TRANSFER_DISCONNECT_DIAGNOSIS
+        # .md §3.1). Recovery belongs to the read side's TCP keep-alive and
+        # to the phone's own reconnect path.
+        scheduler = MuxSendScheduler(
+            write=writer.write,
+            drain=writer.drain,
+            buffered=write_buffer_size,
+            frame=lambda envelope: self._jcr_frame(_MSG_TRANSPORT, envelope),
+        )
+
+        transport = getattr(writer, "transport", None)
+
+        if transport is not None and hasattr(transport, "set_write_buffer_limits"):
+            try:
+                # Bound how many unsent bytes can sit in front of a
+                # control frame; 64 KiB at the measured 287 KB/s is the
+                # difference between a 1.7 s wait and a ~0.2 s one.
+                transport.set_write_buffer_limits(
+                    high=_SESSION_WRITE_HIGH_WATER,
+                    low=_SESSION_WRITE_HIGH_WATER // 4,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        await scheduler.start()
+
+        async def metrics_loop() -> None:
+            while True:
+                await asyncio.sleep(60.0)
+
+                metrics = scheduler.metrics
+                logger.info(
+                    "Relay session %s send metrics: control=%d p95=%.0f ms "
+                    "max=%.0f ms bytes_ahead_max=%d bulk=%d max_queued=%d "
+                    "drains=%d stalls=%d",
+                    session_id,
+                    metrics.control_frames,
+                    metrics.control_p95() * 1000.0,
+                    metrics.control_wait_max * 1000.0,
+                    metrics.control_bytes_ahead_max,
+                    metrics.bulk_frames,
+                    metrics.max_queued_bytes,
+                    metrics.drain_calls,
+                    metrics.drain_timeouts,
+                )
+
+        metrics_task = asyncio.ensure_future(metrics_loop())
 
         def close_stream(stream_id: int) -> None:
-            task = local_tasks.pop(stream_id, None)
+            current = asyncio.current_task()
 
-            if task is not None:
-                task.cancel()
+            for tasks in (local_tasks, ingest_tasks):
+                task = tasks.pop(stream_id, None)
+
+                if task is not None and task is not current:
+                    task.cancel()
+
+            ingest_pending.pop(stream_id, None)
+            ingest_queues.pop(stream_id, None)
 
             conn = local_conns.pop(stream_id, None)
 
@@ -1164,147 +1717,201 @@ class RelayClient:
             try:
                 total_sent = 0
                 while True:
-                    chunk = await sock_reader.read(_MAX_MUX_PAYLOAD)
+                    chunk = await sock_reader.read(_MUX_BULK_FRAME)
 
                     if not chunk:
                         # Local response complete → phone ends its read.
                         logger.info("pump_local_to_phone stream %d: EOF, sent %d bytes, sending HALF_CLOSE", stream_id, total_sent)
-                        await send_envelopes(
-                            _MUX_HEADER.pack(MUX_HALF_CLOSE, stream_id, 0)
-                        )
+                        await scheduler.send_half_close(stream_id)
                         return
 
-                    encrypted = encrypt_data(chunk)
+                    await scheduler.send_data(stream_id, chunk, encrypt_data)
                     total_sent += len(chunk)
-
-                    await send_envelopes(
-                        _MUX_HEADER.pack(
-                            MUX_DATA, stream_id, len(encrypted)
-                        )
-                        + encrypted
-                    )
                     bytes_to_phone += len(chunk)
                     logger.debug("pump_local_to_phone stream %d: sent chunk %d bytes (total %d)", stream_id, len(chunk), total_sent)
+            except asyncio.CancelledError:
+                raise
             except (ConnectionError, OSError) as e:
                 logger.warning("pump_local_to_phone stream %d: connection error: %s", stream_id, e)
-                try:
-                    await send_envelopes(
-                        _MUX_HEADER.pack(MUX_ABORT, stream_id, 0)
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+                scheduler.send_abort(stream_id)
             finally:
                 sock_writer.close()
                 close_stream(stream_id)
 
-        while True:
-            header = await reader.readexactly(12)
+        async def ingest_local(stream_id: int, queue: asyncio.Queue,
+                               sock_writer) -> None:
+            """Write the phone's request bytes to its local connection.
 
-            magic, version, msg_type, _reserved, length = _JCR_HEADER.unpack(
-                header
-            )
+            Runs separately from the relay reader so one slow local
+            endpoint cannot stop the laptop reading the other streams.
+            """
 
-            if magic != _JCR_MAGIC or version != _JCR_VERSION:
-                raise RuntimeError("Malformed relay frame header.")
+            try:
+                while True:
+                    data = await queue.get()
 
-            payload = (
-                await reader.readexactly(length) if length else b""
-            )
-
-            if msg_type in (_MSG_CLOSE, _MSG_REJECT):
-                # Session closed/revoked/expired at the relay.
-                try:
-                    reason = json.loads(payload.decode("utf-8")).get("reason")
-                except Exception:  # noqa: BLE001
-                    reason = "?"
-                logger.info(
-                    "Relay closed session %s after %.1f s (%s); "
-                    "bridged %d bytes to phone",
-                    session_id,
-                    time.monotonic() - session_started,
-                    reason,
-                    bytes_to_phone,
-                )
-                return
-
-            if msg_type != _MSG_TRANSPORT:
-                continue
-
-            mux_buf += payload
-
-            while len(mux_buf) >= 7:
-                etype, stream_id, elen = _MUX_HEADER.unpack_from(mux_buf, 0)
-
-                if len(mux_buf) < 7 + elen:
-                    break
-
-                data = mux_buf[7:7 + elen]
-                mux_buf = mux_buf[7 + elen:]
-
-                if etype == MUX_DATA:
-                    # Unwrap the phone's E2E payload first: everything
-                    # below (marker injection, local conn) sees only
-                    # plaintext. A bad payload aborts just this stream.
                     try:
-                        decrypted = decrypt_data(data)
-                    except Exception:  # noqa: BLE001  (incl. InvalidTag)
-                        logger.warning(
-                            "Relay stream %d: E2E decrypt failed; aborting "
-                            "stream", stream_id
-                        )
-                        close_stream(stream_id)
-                        await send_envelopes(
-                            _MUX_HEADER.pack(MUX_ABORT, stream_id, 0)
-                        )
-                        continue
+                        sock_writer.write(data)
+                        await sock_writer.drain()
+                    finally:
+                        # close_stream() may already have dropped the
+                        # counter; never resurrect a zero entry.
+                        if stream_id in ingest_pending:
+                            ingest_pending[stream_id] = max(
+                                0, ingest_pending[stream_id] - len(data)
+                            )
+            except asyncio.CancelledError:
+                raise
+            except (ConnectionError, OSError) as exc:
+                logger.warning(
+                    "Relay stream %d: local write failed: %s", stream_id, exc
+                )
+                scheduler.send_abort(stream_id)
+                close_stream(stream_id)
 
-                    logger.debug("Relay stream %d: received DATA %d bytes (decrypted %d)", stream_id, len(data), len(decrypted))
+        try:
+            while True:
+                header = await reader.readexactly(12)
 
-                    conn = local_conns.get(stream_id)
+                magic, version, msg_type, _reserved, length = _JCR_HEADER.unpack(
+                    header
+                )
 
-                    if conn is None:
+                if magic != _JCR_MAGIC or version != _JCR_VERSION:
+                    raise RuntimeError("Malformed relay frame header.")
+
+                payload = (
+                    await reader.readexactly(length) if length else b""
+                )
+
+                if msg_type in (_MSG_CLOSE, _MSG_REJECT):
+                    # Session closed/revoked/expired at the relay.
+                    try:
+                        reason = json.loads(payload.decode("utf-8")).get("reason")
+                    except Exception:  # noqa: BLE001
+                        reason = "?"
+                    logger.info(
+                        "Relay closed session %s after %.1f s (%s); "
+                        "bridged %d bytes to phone",
+                        session_id,
+                        time.monotonic() - session_started,
+                        reason,
+                        bytes_to_phone,
+                    )
+                    return
+
+                if msg_type != _MSG_TRANSPORT:
+                    continue
+
+                mux_buf += payload
+
+                while len(mux_buf) >= 7:
+                    etype, stream_id, elen = _MUX_HEADER.unpack_from(mux_buf, 0)
+
+                    if len(mux_buf) < 7 + elen:
+                        break
+
+                    data = mux_buf[7:7 + elen]
+                    mux_buf = mux_buf[7 + elen:]
+
+                    if etype == MUX_DATA:
+                        # Unwrap the phone's E2E payload first: everything
+                        # below (marker injection, local conn) sees only
+                        # plaintext. A bad payload aborts just this stream.
                         try:
-                            conn = await asyncio.open_connection(
-                                "127.0.0.1", self._local_port
+                            decrypted = decrypt_data(data)
+                        except Exception:  # noqa: BLE001  (incl. InvalidTag)
+                            logger.warning(
+                                "Relay stream %d: E2E decrypt failed; aborting "
+                                "stream", stream_id
                             )
-                        except OSError:
-                            await send_envelopes(
-                                _MUX_HEADER.pack(MUX_ABORT, stream_id, 0)
-                            )
+                            scheduler.send_abort(stream_id)
+                            close_stream(stream_id)
                             continue
 
-                        local_conns[stream_id] = conn
-                        local_tasks[stream_id] = asyncio.ensure_future(
-                            pump_local_to_phone(stream_id, conn[0], conn[1])
-                        )
-                        logger.info("Relay stream %d: new local connection to 127.0.0.1:%d", stream_id, self._local_port)
+                        logger.debug("Relay stream %d: received DATA %d bytes (decrypted %d)", stream_id, len(data), len(decrypted))
 
-                        # Tag the bridged request as remote access
-                        # (same classification as cloudflared traffic).
-                        # Unconditional per stream (relay fix #3): a long
-                        # request line must still get the marker, otherwise
-                        # the loopback API misclassifies it as local and
-                        # bypasses Premium/export gates.
-                        if decrypted[:1]:
-                            head, rest = decrypted.split(b"\r\n", 1)
-                            decrypted = (
-                                head
-                                + b"\r\nX-JCloud-Relay: 1\r\n"
-                                + rest
+                        conn = local_conns.get(stream_id)
+
+                        if conn is None:
+                            try:
+                                conn = await asyncio.open_connection(
+                                    "127.0.0.1", self._local_port
+                                )
+                            except OSError:
+                                scheduler.send_abort(stream_id)
+                                continue
+
+                            local_conns[stream_id] = conn
+                            local_tasks[stream_id] = asyncio.ensure_future(
+                                pump_local_to_phone(stream_id, conn[0], conn[1])
                             )
+                            queue: asyncio.Queue = asyncio.Queue()
+                            ingest_queues[stream_id] = queue
+                            ingest_tasks[stream_id] = asyncio.ensure_future(
+                                ingest_local(stream_id, queue, conn[1])
+                            )
+                            logger.info("Relay stream %d: new local connection to 127.0.0.1:%d", stream_id, self._local_port)
 
-                    conn[1].write(decrypted)
-                    await conn[1].drain()
+                            # Tag the bridged request as remote access
+                            # (same classification as cloudflared traffic).
+                            # Unconditional per stream (relay fix #3): a long
+                            # request line must still get the marker, otherwise
+                            # the loopback API misclassifies it as local and
+                            # bypasses Premium/export gates.
+                            if decrypted[:1]:
+                                head, rest = decrypted.split(b"\r\n", 1)
+                                decrypted = (
+                                    head
+                                    + b"\r\nX-JCloud-Relay: 1\r\n"
+                                    + rest
+                                )
 
-                elif etype == MUX_HALF_CLOSE:
-                    # Phone finished sending request. Do NOT close the local
-                    # connection yet - let pump_local_to_phone read the full
-                    # response from the server first. It will send HALF_CLOSE
-                    # to the phone when the server closes its end.
-                    pass
+                        pending = ingest_pending.get(stream_id, 0)
 
-                elif etype == MUX_ABORT:
-                    close_stream(stream_id)
+                        if pending + len(decrypted) > _STREAM_INGEST_MAX:
+                            # A consumer that far behind is not going to
+                            # catch up; abort this stream rather than let
+                            # its backlog stall every other stream.
+                            logger.warning(
+                                "Relay stream %d: request backlog exceeded "
+                                "%d bytes; aborting stream",
+                                stream_id,
+                                _STREAM_INGEST_MAX,
+                            )
+                            scheduler.send_abort(stream_id)
+                            close_stream(stream_id)
+                            continue
+
+                        ingest_pending[stream_id] = pending + len(decrypted)
+                        await ingest_queues[stream_id].put(decrypted)
+
+                    elif etype == MUX_HALF_CLOSE:
+                        # Phone finished sending request. Do NOT close the local
+                        # connection yet - let pump_local_to_phone read the full
+                        # response from the server first. It will send HALF_CLOSE
+                        # to the phone when the server closes its end.
+                        pass
+
+                    elif etype == MUX_ABORT:
+                        close_stream(stream_id)
+        finally:
+            for task in list(local_tasks.values()) + list(ingest_tasks.values()):
+                if not task.done() and task is not asyncio.current_task():
+                    task.cancel()
+
+            local_tasks.clear()
+            ingest_tasks.clear()
+
+            for conn in local_conns.values():
+                conn[1].close()
+
+            local_conns.clear()
+
+            if not metrics_task.done():
+                metrics_task.cancel()
+
+            await scheduler.stop()
 
 
 _ACTIVE_CLIENT: RelayClient | None = None

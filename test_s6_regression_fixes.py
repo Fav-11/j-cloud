@@ -30,8 +30,15 @@ os.environ.setdefault(
 )
 
 # server.py derives its sqlite path from this directory; keep every file this
-# suite writes out of the user's real profile.
-TEST_DATA_DIR = tempfile.mkdtemp(prefix="jcloud_s6_test_")
+# suite writes out of the user's real profile. Share JCLOUD_TEST_DATA_DIR with
+# the other suites (first importer wins) so importing several test files in one
+# pytest process cannot point server.DEVICE_ID_FILE at another suite's temp dir.
+TEST_DATA_DIR = os.environ.get("JCLOUD_TEST_DATA_DIR")
+
+if not TEST_DATA_DIR:
+    TEST_DATA_DIR = tempfile.mkdtemp(prefix="jcloud_s6_test_")
+    os.environ["JCLOUD_TEST_DATA_DIR"] = TEST_DATA_DIR
+
 os.environ["MY_CLOUD_USER_DATA_DIR"] = TEST_DATA_DIR
 os.environ["USER_DATA_DIR"] = TEST_DATA_DIR
 
@@ -157,18 +164,62 @@ class S61RefreshContractTests(unittest.TestCase):
         self.assertEqual(server._online_refresh_token, "refresh-token-1")
         self.assertEqual(server._last_refresh_failure, (-1, 0))
 
-    def test_no_stored_refresh_token_still_revokes(self):
+    def test_no_renewable_credential_does_not_revoke(self):
+        """Holding no refresh token is not proof of revocation.
+
+        Runtime evidence, 2026-12-11 09:42:37: the startup check ran with the
+        access token restored but no refresh token, concluded "revoked",
+        wiped both tokens, disabled the local device, deleted every phone
+        session for it and stopped the relay client. A concurrent path saved
+        a refresh token ten milliseconds later, and the user had to pair by
+        code before the relay would work again.
+
+        A laptop holding no renewable credential is already inert: every
+        backend call needs a valid access token, so revoking it grants
+        nothing while destroying a pairing that is still valid. Genuine
+        refusals still revoke - see the 401/403, 404 and revoked:true cases.
+        """
+        if os.path.exists(server.REFRESH_TOKEN_FILE):
+            os.remove(server.REFRESH_TOKEN_FILE)
+
         with mock.patch.object(server, "_online_refresh_token", None):
             detected = self._revocation_check_with_refresh(
                 _response(200, {"token": "unused"})
             )
 
-        self.assertTrue(detected)
-        self.handle_revocation.assert_called_once()
-        self.assertEqual(
-            self.handle_revocation.call_args.kwargs.get("kind"),
-            "token_refresh_refused",
+            self.assertFalse(detected)
+            self.handle_revocation.assert_not_called()
+            # The laptop keeps its sign-in: nothing was wiped.
+            self.assertEqual(server._online_user_token, "access-token")
+
+    def test_refresh_token_on_disk_is_used_before_deciding(self):
+        """A token already in the credential store is not "no credential".
+
+        Startup loads only the access token (load_online_user_token), so a
+        refresh token that is on disk can be absent from memory when this
+        check runs. It must be loaded and presented rather than counted as
+        missing.
+        """
+        server.save_online_refresh_token("refresh-token-on-disk")
+        self.addCleanup(
+            lambda: (
+                os.path.exists(server.REFRESH_TOKEN_FILE)
+                and os.remove(server.REFRESH_TOKEN_FILE)
+            )
         )
+
+        rotated = _response(
+            200, {"token": "access-token-2", "refresh_token": "refresh-token-2"}
+        )
+
+        with mock.patch.object(server, "_online_refresh_token", None):
+            detected = self._revocation_check_with_refresh(rotated)
+
+            self.assertFalse(detected)
+            self.handle_revocation.assert_not_called()
+            # The refresh ran with the stored token, so the laptop is on the
+            # rotated access token and asks again instead of being revoked.
+            self.assertEqual(server._online_user_token, "access-token-2")
 
     def test_refused_refresh_still_revokes(self):
         refused = _response(401, {"detail": "revoked"}, "revoked")
@@ -201,6 +252,67 @@ class S61RefreshContractTests(unittest.TestCase):
 
         self.assertFalse(detected)
         self.handle_revocation.assert_not_called()
+
+
+class RevocationDecisionTests(unittest.TestCase):
+    """Genuine refusals still revoke; only an absent credential does not.
+
+    These are characterization guards for paths the 2026-12-11 change did not
+    touch: they assert the behaviour that must survive it.
+    """
+
+    def setUp(self):
+        self.tokens = mock.patch.multiple(
+            server,
+            _online_user_token="access-token",
+            _online_refresh_token="refresh-token-1",
+            _last_refresh_failure=None,
+        )
+        self.tokens.start()
+        self.addCleanup(self.tokens.stop)
+
+        self.device_id = mock.patch.object(
+            server, "get_or_create_device_id", return_value="laptop-abc12345"
+        )
+        self.device_id.start()
+        self.addCleanup(self.device_id.stop)
+
+        self.handled = mock.patch.object(server, "_handle_revocation")
+        self.handle_revocation = self.handled.start()
+        self.addCleanup(self.handled.stop)
+
+    def test_device_not_found_still_revokes(self):
+        """A 404 means the account no longer has this device."""
+        with mock.patch.object(
+            server.requests, "get", return_value=_response(404, {}, "not found")
+        ):
+            detected = server._check_revocation_events()
+
+        self.assertTrue(detected)
+        self.handle_revocation.assert_called_once()
+        self.assertEqual(
+            self.handle_revocation.call_args.kwargs.get("kind"),
+            "account_deleted",
+        )
+
+    def test_revoked_answer_still_revokes(self):
+        """The backend saying revoked:true is the authoritative signal."""
+        payload = {
+            "revoked": True,
+            "events": [{"kind": "device_revoked", "reason": "revoked by user"}],
+        }
+
+        with mock.patch.object(
+            server.requests, "get", return_value=_response(200, payload)
+        ):
+            detected = server._check_revocation_events()
+
+        self.assertTrue(detected)
+        self.handle_revocation.assert_called_once()
+        self.assertEqual(
+            self.handle_revocation.call_args.kwargs.get("kind"),
+            "device_revoked",
+        )
 
 
 class _RaisingCursor:
