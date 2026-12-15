@@ -259,6 +259,31 @@ TRUSTED_PROXIES = [
 # FastAPI Application
 # =========================================================
 
+# ---------------------------------------------------------
+# Interactive API documentation
+# ---------------------------------------------------------
+#
+# /docs, /redoc and /openapi.json describe every route to anyone
+# who can reach the backend. They stay off by default (production
+# and staging). Local development opts in with JCLOUD_ENV=development
+# (or dev/local); `python online_backend.py` sets that for you.
+# ---------------------------------------------------------
+
+
+def _api_docs_enabled() -> bool:
+
+    environment = (os.getenv("JCLOUD_ENV") or "").strip().lower()
+
+    return environment in ("development", "dev", "local")
+
+
+_API_DOCS_KWARGS = (
+    {}
+    if _api_docs_enabled()
+    else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+)
+
+
 app = FastAPI(
     title="My Cloud Online Control Backend",
     description=(
@@ -266,6 +291,7 @@ app = FastAPI(
         "subscription and Paystack service."
     ),
     version="1.0.0",
+    **_API_DOCS_KWARGS,
 )
 
 
@@ -10747,7 +10773,13 @@ else:
 # Local Development
 # =========================================================
 
+# Running this file directly is the local development entry point.
+# Set the marker before uvicorn starts its reload child so the child
+# imports `online_backend:app` with docs enabled. The hosted backend
+# is imported as `online_backend:app` and never executes this branch.
 if __name__ == "__main__":
+
+    os.environ.setdefault("JCLOUD_ENV", "development")
 
     import uvicorn
 

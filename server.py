@@ -761,6 +761,37 @@ def get_db():
 # FastAPI App Configuration
 # =========================================================
 
+# ---------------------------------------------------------
+# Interactive API documentation
+# ---------------------------------------------------------
+#
+# /docs, /redoc and /openapi.json describe every route to anyone
+# who can reach the server. They are for local development only:
+# a frozen (packaged) laptop server leaves them off. Running
+# server.py from source keeps them on, and JCLOUD_ENV can force
+# either mode (development/dev/local on, production/prod off).
+
+
+def _api_docs_enabled() -> bool:
+
+    environment = (os.getenv("JCLOUD_ENV") or "").strip().lower()
+
+    if environment in ("production", "prod"):
+        return False
+
+    if environment in ("development", "dev", "local"):
+        return True
+
+    return not getattr(sys, "frozen", False)
+
+
+_API_DOCS_KWARGS = (
+    {}
+    if _api_docs_enabled()
+    else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+)
+
+
 app = FastAPI(
     title="J-Cloud Server",
     description=(
@@ -768,6 +799,7 @@ app = FastAPI(
         "management for personal cloud storage"
     ),
     version="0.7.0",
+    **_API_DOCS_KWARGS,
 )
 
 
