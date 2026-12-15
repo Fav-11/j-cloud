@@ -5711,6 +5711,24 @@ _subscription_last_fetch_ok = True
 # under the previous account must not write its verdict after a re-pair.
 _subscription_cache_generation = 0
 
+# When the request path last ATTEMPTED a subscription fetch, successful or
+# not. Only a successful fetch writes ``checked_at``, so without this stamp a
+# failing backend made every later relayed request repeat the fetch and queue
+# on ``_subscription_fetch_lock`` - one backend timeout per request. A recent
+# attempt reuses the cached verdict instead.
+_subscription_last_attempt_at = 0.0
+
+# How long a failed attempt suppresses the next fetch. Longer than one slow
+# backend round trip, far shorter than the 300 s verdict window, so a
+# recovered backend is still noticed promptly.
+SUBSCRIPTION_FETCH_RETRY_SECONDS = 30.0
+
+# A relayed request that already has a cached verdict must not queue behind a
+# live fetch for longer than this. With no verdict at all it keeps the
+# unbounded wait: there is nothing to fall back on, and refusing outright
+# would deny a freshly paired, legitimately entitled phone.
+RELAY_SUBSCRIPTION_DECISION_BUDGET_SECONDS = 2.0
+
 
 def _remaining_seconds(deadline):
     """Seconds left before a monotonic deadline (None means unlimited)."""
@@ -5769,6 +5787,9 @@ def reset_subscription_cache():
     vice versa) while the cache is still within its 5-minute window.
     """
     global _subscription_cache, _subscription_cache_generation
+    global _subscription_last_attempt_at
+
+    _subscription_last_attempt_at = 0.0
 
     with _subscription_cache_lock:
 
@@ -5783,6 +5804,13 @@ def reset_subscription_cache():
     logger.info("Subscription cache reset (account changed).")
 
 
+def _subscription_verdict_available() -> bool:
+    """True once a fetch has produced a verdict for the current account."""
+
+    with _subscription_cache_lock:
+        return _subscription_cache["checked_at"] > 0
+
+
 def get_online_subscription_status(force=False, fail_closed=False, deadline=None):
     """Return the cached (or freshly fetched) subscription.
 
@@ -5793,6 +5821,7 @@ def get_online_subscription_status(force=False, fail_closed=False, deadline=None
     """
 
     global _subscription_cache, _subscription_last_fetch_ok, _subscription_cache_generation
+    global _subscription_last_attempt_at
 
     # No online account yet
     if not _online_user_token:
@@ -5822,9 +5851,24 @@ def get_online_subscription_status(force=False, fail_closed=False, deadline=None
 
     with _subscription_cache_lock:
         cached_at = _subscription_cache["checked_at"]
+        attempted_at = _subscription_last_attempt_at
         generation = _subscription_cache_generation
 
     if not force and now - cached_at < 300:
+
+        return cached_status()
+
+    # The last attempt may have FAILED, which leaves ``checked_at`` old.
+    # Reuse the cached verdict for a short window instead of making every
+    # later request (each relayed upload chunk, each retried download) spend
+    # its own backend timeout, serialised behind the single-flight lock.
+    if not force and now - attempted_at < SUBSCRIPTION_FETCH_RETRY_SECONDS:
+
+        logger.info(
+            "Subscription check failed or was skipped recently; "
+            "using the cached subscription."
+        )
+
         return cached_status()
 
     if _preflight_expired(deadline):
@@ -5857,11 +5901,27 @@ def get_online_subscription_status(force=False, fail_closed=False, deadline=None
             refreshed_while_waiting = (
                 _subscription_cache["checked_at"] >= requested_at
             )
+            attempted_while_waiting = (
+                _subscription_last_attempt_at > attempted_at
+            )
 
         if refreshed_while_waiting:
             # The cache write proves a fetch succeeded after we arrived;
             # use its verdict even for a fail-closed remote caller.
             return cached_status(require_fresh=True)
+
+        if attempted_while_waiting:
+            # Another caller's attempt ran while we queued and did not
+            # produce a fresh verdict (handled above). Repeating that round
+            # trip is what made a burst of relayed chunks pay one timeout
+            # each. ``cached_status()`` still fails closed for a remote
+            # caller, because only a completed fetch can grant.
+            logger.info(
+                "Subscription check already attempted while queued; "
+                "using the cached subscription."
+            )
+
+            return cached_status()
 
         timeout = _bounded_timeout(deadline, 5)
 
@@ -5873,6 +5933,12 @@ def get_online_subscription_status(force=False, fail_closed=False, deadline=None
             )
 
             return cached_status()
+
+        # Stamp the attempt before opening a socket. A failure leaves
+        # ``checked_at`` untouched, and this stamp is what stops the next
+        # relayed request from repeating the same timeout.
+        with _subscription_cache_lock:
+            _subscription_last_attempt_at = time.time()
 
         response = requests.get(
             f"{ONLINE_BACKEND_URL}/api/v1/subscriptions/status",
@@ -6237,7 +6303,22 @@ def require_subscription_access(
 
     # Normal check:
     # Local access can use the existing subscription-cache behavior.
-    subscription = get_online_subscription_status(deadline=download_deadline)
+    #
+    # A relayed request that already has a verdict must not queue behind a
+    # live fetch (the Quick Tunnel transfer case): give it a short decision
+    # budget. With no verdict at all it keeps the unbounded wait, so a
+    # freshly paired phone is not denied before its first successful check.
+    check_deadline = download_deadline
+
+    if (
+        is_relay_request
+        and check_deadline is None
+        and _subscription_verdict_available()
+    ):
+
+        check_deadline = time.monotonic() + RELAY_SUBSCRIPTION_DECISION_BUDGET_SECONDS
+
+    subscription = get_online_subscription_status(deadline=check_deadline)
 
     # Remote Cloudflare access:
     # Always perform a fresh check and fail closed if the
