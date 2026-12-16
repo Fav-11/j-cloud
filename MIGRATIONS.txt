@@ -42,6 +42,14 @@ Migrations
         partial unique index; RLS on and every anon/authenticated/PUBLIC
         grant revoked, as 0014 did for jcloud_recovery. Stores only SHA-256
         hashes of the 5-digit reset codes, never the codes.
+  0020  public.app_releases: version_code INTEGER PK (strictly increasing),
+        version_name, apk_url (https), apk_sha256 (64 lowercase hex),
+        apk_size_bytes, release_notes, published_at, for the sideload Android
+        updater's GET /api/v1/app/update; RLS on and PUBLIC/anon/authenticated
+        grants revoked. Written 2026-12-16 with the app-update Phase 1 backend
+        change; APPLIED to production on 2026-12-16 by the owner via
+        .\jcloud_migrate.ps1 upgrade (0019 -> 0020), after the automatic backup
+        jcloud_2026-12-16_1342.dump.
 
 Applied to production on 2026-11-29: 0013 -> 0014 -> 0015, after the automatic
 backup `jcloud_2026-11-29_2109.dump`. Verified afterwards at 0015 with the four
@@ -238,3 +246,20 @@ name, so a future route cannot regress into the §702 inversion - the proof for
 `phone_sessions` is recorded in
 STAGE5_PHONE_SESSIONS_LOCKING_FINDINGS.md. Contention behaviour itself is
 still unverified (no database, no network).
+
+UPDATED later on 2026-12-16: 0020 is applied to production. The owner ran
+`printf 'YES\n' | powershell -NoProfile -ExecutionPolicy Bypass -File
+.\jcloud_migrate.ps1 upgrade` after the backup `jcloud_2026-12-16_1342.dump`;
+the pre-upgrade production head was 0019, so exactly one migration advanced the
+schema. Read-only verification with the same script's `verify` action
+(`powershell -NoProfile -ExecutionPolicy Bypass -File .\jcloud_migrate.ps1
+verify`) reports `version: 0020`, the `app_releases` table present,
+`rls: true`, and no anon/authenticated grants - the state 0020's `_secure()`
+requires. The row for release 1.1.0 still
+has to be published: `GET /api/v1/app/update` remains `{"update": null}`
+until the deployed `online_backend.py` carries both routes and
+`POST /api/v1/app/releases` is called with `APP_RELEASE_SECRET`; the live
+app at j-cloud-online.fastapicloud.dev was up on 2026-12-16 (other routes
+answering) but served neither app-update route (404), so it is a
+code-version gap needing a redeploy, not an outage, and the manifest row
+cannot be published until that deploy lands.

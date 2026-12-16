@@ -9,10 +9,12 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import threading
 import time
 from typing import Optional
+from urllib.parse import urlparse
 
 import uuid
 
@@ -2784,6 +2786,232 @@ def list_plans():
             },
         ],
     }
+
+
+# =========================================================
+# App releases (Phase 1 Android update system)
+# =========================================================
+#
+# Sideload builds (Uptodown, website, other Android stores) read the
+# latest release from GET /api/v1/app/update and download the APK
+# from apk_url. The APK bytes live outside this backend (GitHub
+# Releases); only metadata lives here.
+#
+# Publishing is service-to-service only: POST /api/v1/app/releases
+# requires X-App-Release-Secret matching APP_RELEASE_SECRET and
+# answers 503 when that variable is unset (fail closed, like the
+# relay secret). No user JWT is accepted on the publish route.
+# Rows are immutable: version_code must be strictly greater than
+# the current maximum and is the table's primary key.
+
+_APP_RELEASE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class AppReleaseRequest(BaseModel):
+    version_code: int
+    version_name: str
+    apk_url: str
+    apk_sha256: str
+    apk_size_bytes: int
+    release_notes: str = ""
+
+
+def _app_release_manifest(row) -> dict:
+    published = row["published_at"]
+    if hasattr(published, "isoformat"):
+        published = published.isoformat()
+    return {
+        "version_code": row["version_code"],
+        "version_name": row["version_name"],
+        "apk_url": row["apk_url"],
+        "sha256": row["apk_sha256"],
+        "size_bytes": row["apk_size_bytes"],
+        "release_notes": row["release_notes"],
+        "published_at": published,
+    }
+
+
+def _validate_app_release(req: AppReleaseRequest) -> dict:
+    version_code = req.version_code
+    if (
+        isinstance(version_code, bool)
+        or not isinstance(version_code, int)
+        or version_code < 1
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="version_code must be a positive integer.",
+        )
+
+    version_name = (req.version_name or "").strip()
+    if (
+        not version_name
+        or len(version_name) > 32
+        or any(ord(ch) < 32 for ch in version_name)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="version_name must be 1-32 printable characters.",
+        )
+
+    apk_url = (req.apk_url or "").strip()
+    try:
+        parsed = urlparse(apk_url)
+    except ValueError:
+        parsed = None
+    if (
+        not apk_url
+        or len(apk_url) > 2048
+        or parsed is None
+        or parsed.scheme != "https"
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or any(ch.isspace() for ch in apk_url)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="apk_url must be an https URL.",
+        )
+
+    apk_sha256 = req.apk_sha256 if isinstance(req.apk_sha256, str) else ""
+    if _APP_RELEASE_SHA256_RE.fullmatch(apk_sha256) is None:
+        raise HTTPException(
+            status_code=400,
+            detail="apk_sha256 must be 64 lowercase hex characters.",
+        )
+
+    apk_size_bytes = req.apk_size_bytes
+    if (
+        isinstance(apk_size_bytes, bool)
+        or not isinstance(apk_size_bytes, int)
+        or apk_size_bytes < 1
+        or apk_size_bytes > 2147483647
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="apk_size_bytes must be a positive integer.",
+        )
+
+    release_notes = req.release_notes if isinstance(req.release_notes, str) else ""
+    if len(release_notes) > 4000:
+        raise HTTPException(
+            status_code=400,
+            detail="release_notes must be at most 4000 characters.",
+        )
+
+    return {
+        "version_code": version_code,
+        "version_name": version_name,
+        "apk_url": apk_url,
+        "apk_sha256": apk_sha256,
+        "apk_size_bytes": apk_size_bytes,
+        "release_notes": release_notes,
+    }
+
+
+@app.get("/api/v1/app/update")
+def latest_app_release():
+    """Public, read-only: the latest sideload release, or null.
+
+    Contains no account data. Same trust level as /api/v1/plans.
+    """
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT version_code, version_name, apk_url, apk_sha256,
+                       apk_size_bytes, release_notes, published_at
+                FROM public.app_releases
+                ORDER BY version_code DESC
+                LIMIT 1
+                """
+            )
+            row = cursor.fetchone()
+
+    if not row:
+        return {"update": None}
+
+    return {"update": _app_release_manifest(row)}
+
+
+@app.post("/api/v1/app/releases")
+def publish_app_release(
+    req: AppReleaseRequest,
+    x_app_release_secret: Optional[str] = Header(
+        default=None, alias="X-App-Release-Secret"
+    ),
+):
+    """Service-only: register a new release; returns the manifest GET serves."""
+
+    secret = (os.environ.get("APP_RELEASE_SECRET") or "").strip()
+
+    if not secret:
+        raise HTTPException(
+            status_code=503,
+            detail="App release publishing is not configured.",
+        )
+
+    provided = x_app_release_secret or ""
+
+    if not hmac.compare_digest(
+        provided.encode("utf-8"), secret.encode("utf-8")
+    ):
+        raise HTTPException(status_code=403, detail="Unauthorized")
+
+    fields = _validate_app_release(req)
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT COALESCE(MAX(version_code), 0) AS max_version "
+                "FROM public.app_releases"
+            )
+            row = cursor.fetchone()
+            current_max = row["max_version"] if row else 0
+
+            if fields["version_code"] <= current_max:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "version_code must be greater than "
+                        "the current release."
+                    ),
+                )
+
+            cursor.execute(
+                """
+                INSERT INTO public.app_releases (
+                    version_code, version_name, apk_url, apk_sha256,
+                    apk_size_bytes, release_notes
+                )
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (version_code) DO NOTHING
+                RETURNING version_code, version_name, apk_url, apk_sha256,
+                          apk_size_bytes, release_notes, published_at
+                """,
+                (
+                    fields["version_code"],
+                    fields["version_name"],
+                    fields["apk_url"],
+                    fields["apk_sha256"],
+                    fields["apk_size_bytes"],
+                    fields["release_notes"],
+                ),
+            )
+            inserted = cursor.fetchone()
+
+        if inserted is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "version_code must be greater than "
+                    "the current release."
+                ),
+            )
+
+    return {"update": _app_release_manifest(inserted)}
 
 
 # =========================================================
