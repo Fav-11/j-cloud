@@ -177,13 +177,16 @@ class _FakeDB:
 def _user_row(verified, email="user@example.com", history="basic"):
     """Row shaped like the handlers' users LEFT JOIN subscriptions read.
 
-    `history` controls the entitlement history the Rule-B gate sees:
+    `history` shapes the entitlement columns the Rule-A gate reads:
 
         "basic"   - Basic was bought (the default, so tests about the
                     email gate are not also testing the plan gate)
-        "trial"   - a trial ever ran
-        "premium" - a Premium term ever ran
+        "trial"   - a trial ever ran, Basic never bought
+        "premium" - a Premium term ever ran, Basic never bought
         "none"    - a free account that never subscribed
+
+    Under Rule A only "basic" may buy Premium; every other history is
+    refused with basic_plan_required.
     """
 
     history_columns = {
@@ -378,21 +381,49 @@ class InitializationGateTests(unittest.TestCase):
         )
         requests_mock.post.assert_not_called()
 
-    def test_premium_after_a_trial_is_allowed(self):
-        result, requests_mock = self._initialize(
-            "premium", _user_row(True, history="trial")
+    def test_premium_during_a_trial_is_refused_before_paystack(self):
+        # Rule A: a trial is not an entitlement. Basic is the only
+        # doorway to Premium, and the trial must convert to a paid
+        # Basic plan first - here the account is still on trial.
+        fake_db = _FakeDB(
+            _FakeConnection([("row", _user_row(True, history="trial"))])
         )
 
-        self.assertEqual(result["plan_name"], "premium")
-        requests_mock.post.assert_called_once()
+        with mock.patch.object(backend, "get_db", new=fake_db):
+            with mock.patch.object(backend, "requests") as requests_mock:
+                with self.assertRaises(Exception) as caught:
+                    backend.initialize_payment(
+                        backend.PaymentInit(plan_name="premium"),
+                        user={"user_id": 7, "email": "user@example.com"},
+                    )
 
-    def test_premium_renewal_is_allowed(self):
-        result, requests_mock = self._initialize(
-            "premium", _user_row(True, history="premium")
+        self.assertEqual(caught.exception.status_code, 403)
+        self.assertEqual(
+            caught.exception.detail["code"], "basic_plan_required"
+        )
+        requests_mock.post.assert_not_called()
+
+    def test_premium_renewal_without_basic_is_refused_before_paystack(self):
+        # Rule A, decision D1: a Premium term bought before the rule
+        # changed is not a doorway either. Renewal is refused and the
+        # term lapses to Locked until Basic is bought.
+        fake_db = _FakeDB(
+            _FakeConnection([("row", _user_row(True, history="premium"))])
         )
 
-        self.assertEqual(result["plan_name"], "premium")
-        requests_mock.post.assert_called_once()
+        with mock.patch.object(backend, "get_db", new=fake_db):
+            with mock.patch.object(backend, "requests") as requests_mock:
+                with self.assertRaises(Exception) as caught:
+                    backend.initialize_payment(
+                        backend.PaymentInit(plan_name="premium"),
+                        user={"user_id": 7, "email": "user@example.com"},
+                    )
+
+        self.assertEqual(caught.exception.status_code, 403)
+        self.assertEqual(
+            caught.exception.detail["code"], "basic_plan_required"
+        )
+        requests_mock.post.assert_not_called()
 
     def test_basic_without_history_is_allowed(self):
         result, requests_mock = self._initialize(
@@ -728,7 +759,10 @@ class VerifyEndpointGateTests(unittest.TestCase):
         self.assertEqual(refused.call_args.args[1], "basic_required")
         apply_mock.assert_not_called()
 
-    def test_premium_renewal_is_applied(self):
+    def test_premium_renewal_without_basic_is_withheld(self):
+        # Rule A, decision D1: a confirmed Premium payment from an
+        # account that never bought Basic is preserved as
+        # basic_required and NOT applied.
         fake_db = _FakeDB(
             _FakeConnection([("row", _user_row(True, history="premium"))]),
             _FakeConnection(),
@@ -741,24 +775,25 @@ class VerifyEndpointGateTests(unittest.TestCase):
                 return_value=_verified_transaction("premium"),
             ):
                 with mock.patch.object(
-                    backend, "_apply_paystack_entitlement", return_value=True
-                ):
+                    backend, "_record_refused_payment"
+                ) as refused:
                     with mock.patch.object(
-                        backend,
-                        "get_subscription_status",
-                        return_value={
-                            "plan": "Premium",
-                            "status": "active",
-                        },
-                    ):
-                        result = backend.verify_subscription_payment(
-                            backend.VerifyPaymentRequest(
-                                reference="ref_paid_1"
-                            ),
-                            user={"user_id": 7},
-                        )
+                        backend, "_apply_paystack_entitlement"
+                    ) as apply_mock:
+                        with self.assertRaises(Exception) as caught:
+                            backend.verify_subscription_payment(
+                                backend.VerifyPaymentRequest(
+                                    reference="ref_paid_1"
+                                ),
+                                user={"user_id": 7},
+                            )
 
-        self.assertTrue(result["applied"])
+        self.assertEqual(caught.exception.status_code, 403)
+        self.assertEqual(
+            caught.exception.detail["code"], "basic_plan_required"
+        )
+        self.assertEqual(refused.call_args.args[1], "basic_required")
+        apply_mock.assert_not_called()
 
 
 # =========================================================
@@ -958,7 +993,7 @@ class ReconcileTests(unittest.TestCase):
 
 
 class PremiumHistoryRuleTests(unittest.TestCase):
-    """The pure Rule-B predicate, independent of any endpoint."""
+    """The pure Rule-A predicate, independent of any endpoint."""
 
     def _row(self, basic=0, trial=None, premium=None):
         return {
@@ -984,19 +1019,64 @@ class PremiumHistoryRuleTests(unittest.TestCase):
             backend._premium_history_gate_error(self._row(basic=1))
         )
 
-    def test_a_trial_that_ever_ran_allows_premium(self):
-        self.assertIsNone(
-            backend._premium_history_gate_error(
-                self._row(trial="2026-01-01 00:00:00")
-            )
+    def test_a_trial_that_ever_ran_is_refused_premium(self):
+        # The trial must convert to a paid Basic plan first.
+        error = backend._premium_history_gate_error(
+            self._row(trial="2026-01-01 00:00:00")
         )
 
-    def test_a_premium_term_that_ever_ran_allows_renewal(self):
-        self.assertIsNone(
-            backend._premium_history_gate_error(
-                self._row(premium="2026-01-01 00:00:00")
-            )
+        self.assertEqual(error.status_code, 403)
+        self.assertEqual(error.detail["code"], "basic_plan_required")
+
+    def test_a_premium_term_that_ever_ran_is_refused_without_basic(self):
+        # Decision D1: a Premium-only history is not a doorway.
+        error = backend._premium_history_gate_error(
+            self._row(premium="2026-01-01 00:00:00")
         )
+
+        self.assertEqual(error.status_code, 403)
+        self.assertEqual(error.detail["code"], "basic_plan_required")
+
+    def test_an_active_trial_is_refused_premium(self):
+        # The trial is still live, not lapsed: Rule A refuses Premium in
+        # the trial state too, so the phone shows the Basic upgrade and
+        # never a Premium charge on a trial account.
+        error = backend._premium_history_gate_error(
+            self._row(trial="2026-01-01 00:00:00")
+        )
+
+        self.assertEqual(error.status_code, 403)
+        self.assertEqual(error.detail["code"], "basic_plan_required")
+
+    def test_buying_basic_after_a_trial_unlocks_premium(self):
+        # The ladder the owner specified: trial -> Basic -> Premium.
+        # The same trial row is refused, then allowed once Basic is
+        # bought on that row.
+        trial_row = self._row(trial="2026-01-01 00:00:00")
+
+        refused = backend._premium_history_gate_error(trial_row)
+
+        self.assertEqual(refused.status_code, 403)
+        self.assertEqual(refused.detail["code"], "basic_plan_required")
+
+        basic_row = dict(trial_row, basic_owned=1)
+
+        self.assertTrue(backend._premium_history_allowed(basic_row))
+        self.assertIsNone(backend._premium_history_gate_error(basic_row))
+
+    def test_buying_basic_after_a_premium_term_unlocks_premium(self):
+        # Decision D1 without the exception: the Premium-only account
+        # is refused until it buys Basic, exactly like a trial.
+        premium_only = self._row(premium="2026-01-01 00:00:00")
+
+        self.assertEqual(
+            backend._premium_history_gate_error(premium_only).status_code, 403
+        )
+
+        after_basic = dict(premium_only, basic_owned=1)
+
+        self.assertTrue(backend._premium_history_allowed(after_basic))
+        self.assertIsNone(backend._premium_history_gate_error(after_basic))
 
 
 class EntitlementArchitectureTests(unittest.TestCase):

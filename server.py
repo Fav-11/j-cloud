@@ -2444,6 +2444,8 @@ def require_auth(
     authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db),
 ) -> UserModel:
+    global _last_refresh_failure
+
     # D54b: request is needed by the outage fallback below, which
     # calls is_remote_cloudflare_request(request). Without it a slow
     # online backend turned into a NameError and a 500.
@@ -2519,251 +2521,407 @@ def require_auth(
 
         device_id = device.device_token
 
+        # Request classification is computed once. Only a LAN request may
+        # use the persisted last-verified offline fallback; remote (Quick
+        # Tunnel) and relay requests keep their existing strict/budgeted
+        # paths unchanged.
+        is_relay_request = bool(request.headers.get("X-JCloud-Relay"))
+        is_remote_request = is_remote_cloudflare_request(request)
+        is_lan_request = not is_remote_request and not is_relay_request
+
+        used_last_verified_fallback = False
+        verified_online = False
+        request.state.online_signin = "ok"
+
         if not _online_user_token:
 
             logger.warning(
                 "Cannot verify online device status: " "no online access token."
             )
 
-            raise CodedHTTPException(
-                status_code=503,
-                code="laptop_signin_unavailable",
-                detail=(
-                    "This laptop couldn't confirm its My Cloud sign-in right "
-                    "now. Your phone pairing is intact; please try again in a "
-                    "moment."
-                ),
-            )
+            if is_lan_request and _last_verified_device_active(device_id):
 
-        # -------------------------------------------------
-        # D56: a LAN request must not wait on the online backend
-        # on EVERY request. Each verification costs up to 10s when
-        # the online backend is slow (twice that when the access
-        # token needs a refresh), which blew past the phone's 15s
-        # request timeout and produced "TimeoutException" and
-        # "Connection closed before full header" errors in the app.
-        #
-        # A local request therefore skips the synchronous online
-        # re-check while a fresh cached ACTIVE verdict exists for
-        # its device - the same grace the outage fallback below
-        # already grants. It pays the online round trip at most
-        # once per DEVICE_STATUS_GRACE_SECONDS.
-        #
-        # A remote request keeps the strict rule: verified against
-        # the online backend on every request, never granted
-        # grace. A stale cache can never promote a revoked device,
-        # because a non-active verdict is still handled exactly
-        # as before whenever the check does run.
-        # -------------------------------------------------
-
-        # Relay traffic (X-JCloud-Relay) is tunneled through the laptop's
-        # own relay client — it's local traffic, not public internet.
-        # Grant it the same cached-status grace as LAN requests.
-        is_relay_request = bool(request.headers.get("X-JCloud-Relay"))
-
-        skip_online_status_check = (
-            _cached_device_status(device_id) == "active"
-            and (
-                not is_remote_cloudflare_request(request)
-                or is_relay_request
-            )
-        )
-
-        try:
-
-            if skip_online_status_check:
-
-                logger.debug(
-                    "Online device status re-check skipped on fresh cached "
-                    "ACTIVE verdict for device_id=%s.",
+                logger.info(
+                    "No online access token; allowing LAN access on the "
+                    "persisted last-verified ACTIVE verdict for device_id=%s.",
                     device_id,
                 )
 
+                _mark_device_status_offline_retry(device_id)
+                request.state.online_signin = "unavailable"
+                used_last_verified_fallback = True
                 online_status = "active"
 
             else:
 
-                status_response = requests.get(
-                    f"{ONLINE_BACKEND_URL}/api/v1/devices/" f"{device_id}/status",
-                    headers={"Authorization": f"Bearer {_online_user_token}"},
-                    timeout=10,
+                raise CodedHTTPException(
+                    status_code=503,
+                    code="laptop_signin_unavailable",
+                    detail=(
+                        "This laptop couldn't confirm its My Cloud sign-in right "
+                        "now. Your phone pairing is intact; please try again in a "
+                        "moment."
+                    ),
                 )
 
-                # ---------------------------------------------
-                # Access token expired → refresh and retry
-                # ---------------------------------------------
+        else:
 
-                if status_response.status_code == 401:
+            # -------------------------------------------------
+            # D56: a LAN request must not wait on the online backend
+            # on EVERY request. Each verification costs up to 10s when
+            # the online backend is slow (twice that when the access
+            # token needs a refresh), which blew past the phone's 15s
+            # request timeout and produced "TimeoutException" and
+            # "Connection closed before full header" errors in the app.
+            #
+            # A local request therefore skips the synchronous online
+            # re-check while a fresh cached ACTIVE verdict exists for
+            # its device - the same grace the outage fallback below
+            # already grants. It pays the online round trip at most
+            # once per DEVICE_STATUS_GRACE_SECONDS.
+            #
+            # A remote request keeps the strict rule: verified against
+            # the online backend on every request, never granted
+            # grace. A stale cache can never promote a revoked device,
+            # because a non-active verdict is still handled exactly
+            # as before whenever the check does run.
+            # -------------------------------------------------
 
-                    logger.info(
-                        "Online access token expired while "
-                        "checking device status. Refreshing..."
+            # Relay traffic (X-JCloud-Relay) is tunneled through the laptop's
+            # own relay client — it's local traffic, not public internet.
+            # Grant it the same cached-status grace as LAN requests.
+            skip_online_status_check = (
+                _cached_device_status(device_id) == "active"
+                and (not is_remote_request or is_relay_request)
+            )
+
+            try:
+
+                if skip_online_status_check:
+
+                    logger.debug(
+                        "Online device status re-check skipped on fresh cached "
+                        "ACTIVE verdict for device_id=%s.",
+                        device_id,
                     )
 
-                    if not refresh_online_access_token():
+                    online_status = "active"
 
-                        logger.warning(
-                            "Unable to refresh online access "
-                            "token while checking device status."
-                        )
+                elif (
+                    is_lan_request
+                    and _device_status_offline_retry_active(device_id)
+                    and _last_verified_device_active(device_id)
+                ):
 
-                        raise CodedHTTPException(
-                            status_code=503,
-                            code="laptop_signin_unavailable",
-                            detail=(
-                                "This laptop couldn't renew its My Cloud "
-                                "sign-in right now. Your phone pairing is "
-                                "intact; check the laptop's internet connection "
-                                "and try again."
-                            ),
-                        )
+                    logger.info(
+                        "Online verification in the offline retry window; "
+                        "using the last-verified ACTIVE verdict for device_id=%s.",
+                        device_id,
+                    )
+
+                    request.state.online_signin = "unavailable"
+                    used_last_verified_fallback = True
+                    online_status = "active"
+
+                else:
+
+                    status_timeout = (
+                        LAN_DEVICE_STATUS_VERIFY_TIMEOUT
+                        if is_lan_request
+                        else 10
+                    )
 
                     status_response = requests.get(
                         f"{ONLINE_BACKEND_URL}/api/v1/devices/" f"{device_id}/status",
                         headers={"Authorization": f"Bearer {_online_user_token}"},
-                        timeout=10,
+                        timeout=status_timeout,
                     )
 
+                    # ---------------------------------------------
+                    # Access token expired → refresh and retry
+                    # ---------------------------------------------
+
+                    if status_response.status_code == 401:
+
+                        logger.info(
+                            "Online access token expired while "
+                            "checking device status. Refreshing..."
+                        )
+
+                        refreshed = False
+                        refresh_status = None
+
+                        if is_lan_request:
+
+                            # Clear the shared failure marker so a retryable
+                            # outcome (transport error, timeout, lock wait,
+                            # 5xx) can be told apart from a definitive
+                            # 401/403 refusal.
+                            _last_refresh_failure = None
+
+                            refreshed = refresh_online_access_token(
+                                timeout=LAN_DEVICE_STATUS_REFRESH_TIMEOUT
+                            )
+
+                            if _last_refresh_failure is not None:
+                                refresh_status = _last_refresh_failure[0]
+
+                        else:
+
+                            refreshed = refresh_online_access_token()
+
+                        if not refreshed:
+
+                            if (
+                                is_lan_request
+                                and refresh_status not in (401, 403)
+                                and _last_verified_device_active(device_id)
+                            ):
+
+                                logger.info(
+                                    "LAN token refresh got no definitive "
+                                    "answer; allowing LAN access on the "
+                                    "last-verified ACTIVE verdict for device_id=%s.",
+                                    device_id,
+                                )
+
+                                _mark_device_status_offline_retry(device_id)
+                                request.state.online_signin = "unavailable"
+                                used_last_verified_fallback = True
+                                online_status = "active"
+
+                            else:
+
+                                if is_lan_request and refresh_status in (401, 403):
+                                    # A definitive refresh refusal is an explicit
+                                    # verdict: drop the persisted ACTIVE record
+                                    # so a later no-token LAN request cannot
+                                    # fall back to it.
+                                    _clear_device_status(device_id)
+
+                                logger.warning(
+                                    "Unable to refresh online access "
+                                    "token while checking device status."
+                                )
+
+                                raise CodedHTTPException(
+                                    status_code=503,
+                                    code="laptop_signin_unavailable",
+                                    detail=(
+                                        "This laptop couldn't renew its My Cloud "
+                                        "sign-in right now. Your phone pairing is "
+                                        "intact; check the laptop's internet connection "
+                                        "and try again."
+                                    ),
+                                )
+
+                        else:
+
+                            status_response = requests.get(
+                                f"{ONLINE_BACKEND_URL}/api/v1/devices/" f"{device_id}/status",
+                                headers={"Authorization": f"Bearer {_online_user_token}"},
+                                timeout=status_timeout,
+                            )
+
+                    # ---------------------------------------------
+                    # Online backend must successfully verify device
+                    # ---------------------------------------------
+
+                    if not used_last_verified_fallback:
+
+                        if status_response.status_code == 404:
+                            # Device not found - account deleted or device revoked
+                            logger.warning(
+                                "Online device not found (404): account deleted or device revoked for device_id=%s",
+                                device_id,
+                            )
+                            _clear_device_status(device_id)
+                            device.is_active = False
+                            db.query(SessionModel).filter(
+                                SessionModel.device_id == device.id
+                            ).delete(synchronize_session=False)
+                            db.commit()
+                            raise HTTPException(
+                                status_code=401,
+                                detail=(
+                                    "This device has been revoked. " "Please pair the laptop again."
+                                ),
+                            )
+
+                        if status_response.status_code != 200:
+
+                            if (
+                                is_lan_request
+                                and status_response.status_code >= 500
+                                and _last_verified_device_active(device_id)
+                            ):
+
+                                logger.info(
+                                    "Online backend unavailable (HTTP %s); "
+                                    "allowing LAN access on the last-verified "
+                                    "ACTIVE verdict for device_id=%s.",
+                                    status_response.status_code,
+                                    device_id,
+                                )
+
+                                _mark_device_status_offline_retry(device_id)
+                                request.state.online_signin = "unavailable"
+                                used_last_verified_fallback = True
+                                online_status = "active"
+
+                            else:
+
+                                logger.warning(
+                                    "Online device status check failed: " "%s - %s",
+                                    status_response.status_code,
+                                    status_response.text,
+                                )
+
+                                raise CodedHTTPException(
+                                    status_code=503,
+                                    code="online_error",
+                                    detail=(
+                                        "My Cloud online couldn't confirm this phone right now. Try "
+                                        "again in a moment."
+                                    ),
+                                )
+
+                        else:
+
+                            online_device = status_response.json()
+
+                            online_status = online_device.get("status")
+                            verified_online = True
+
+                # -------------------------------------------------
+                # Device has been revoked online
+                # -------------------------------------------------
+
+                if not used_last_verified_fallback:
+
+                    if online_status != "active":
+
+                        # ---------------------------------------------
+                        # Explicit non-active verdict: drop any cached
+                        # ACTIVE for this device so a later outage can
+                        # never resurrect it.
+                        # ---------------------------------------------
+
+                        _clear_device_status(device_id)
+
+                        logger.warning(
+                            "ONLINE DEVICE REVOCATION DETECTED: " "device_id=%s status=%s",
+                            device_id,
+                            online_status,
+                        )
+
+                        # Disable the local device.
+                        device.is_active = False
+
+                        # Delete all local sessions for this device.
+                        db.query(SessionModel).filter(
+                            SessionModel.device_id == device.id
+                        ).delete(synchronize_session=False)
+
+                        db.commit()
+
+                        raise HTTPException(
+                            status_code=401,
+                            detail=(
+                                "This device has been revoked. " "Please pair the laptop again."
+                            ),
+                        )
+
+                    # ---------------------------------------------
+                    # Explicit ACTIVE: remember it so a subsequent
+                    # transient outage can be bridged for LAN access.
+                    # Only a real online verification refreshes the
+                    # in-memory grace and the persisted record: a cache
+                    # skip or an offline fallback must never extend the
+                    # last-verified age cap.
+                    # ---------------------------------------------
+
+                    if online_status == "active" and verified_online:
+
+                        _cache_device_status(device_id, online_status)
+                        request.state.online_signin = "ok"
+
+            except requests.RequestException as e:
+
+                logger.warning(
+                    "Could not reach Online Control Backend "
+                    "while verifying device status: %s",
+                    e,
+                )
+
                 # ---------------------------------------------
-                # Online backend must successfully verify device
+                # Network failure only.
+                #
+                # A remote request never receives grace: it must be
+                # verified against the online backend every time.
+                #
+                # A LAN request may continue when a fresh-enough
+                # persisted ACTIVE verdict exists for THIS device; it
+                # then continues through the session-user and
+                # active-pairing checks below instead of returning
+                # early. Relay keeps its existing fresh in-memory grace
+                # path unchanged.
                 # ---------------------------------------------
 
-                if status_response.status_code == 404:
-                    # Device not found - account deleted or device revoked
-                    logger.warning(
-                        "Online device not found (404): account deleted or device revoked for device_id=%s",
+                if is_lan_request and _last_verified_device_active(device_id):
+
+                    logger.info(
+                        "Online backend unreachable; allowing LAN access "
+                        "on the persisted last-verified ACTIVE verdict "
+                        "for device_id=%s.",
                         device_id,
                     )
-                    _clear_device_status(device_id)
-                    device.is_active = False
-                    db.query(SessionModel).filter(
-                        SessionModel.device_id == device.id
-                    ).delete(synchronize_session=False)
-                    db.commit()
-                    raise HTTPException(
-                        status_code=401,
-                        detail=(
-                            "This device has been revoked. " "Please pair the laptop again."
-                        ),
+
+                    _mark_device_status_offline_retry(device_id)
+                    request.state.online_signin = "unavailable"
+                    used_last_verified_fallback = True
+                    online_status = "active"
+
+                elif (
+                    (not is_remote_request or is_relay_request)
+                    and _cached_device_status(device_id) == "active"
+                ):
+
+                    logger.info(
+                        "Online backend unreachable; allowing %s access "
+                        "on cached device status for device_id=%s.",
+                        "relay" if is_relay_request else "LAN",
+                        device_id,
                     )
 
-                if status_response.status_code != 200:
-
-                    logger.warning(
-                        "Online device status check failed: " "%s - %s",
-                        status_response.status_code,
-                        status_response.text,
+                    user = (
+                        db.query(UserModel).filter(UserModel.id == session.user_id).first()
                     )
+
+                    if user:
+
+                        return user
 
                     raise CodedHTTPException(
                         status_code=503,
-                        code="online_error",
+                        code="online_unreachable",
                         detail=(
-                            "My Cloud online couldn't confirm this phone right now. Try "
-                            "again in a moment."
+                            "The laptop couldn't reach My Cloud online to confirm this "
+                            "phone. Check the laptop's internet connection and try again."
                         ),
                     )
 
-                online_device = status_response.json()
+                else:
 
-                online_status = online_device.get("status")
-
-            # -------------------------------------------------
-            # Device has been revoked online
-            # -------------------------------------------------
-
-            if online_status != "active":
-
-                # ---------------------------------------------
-                # Explicit non-active verdict: drop any cached
-                # ACTIVE for this device so a later outage can
-                # never resurrect it.
-                # ---------------------------------------------
-
-                _clear_device_status(device_id)
-
-                logger.warning(
-                    "ONLINE DEVICE REVOCATION DETECTED: " "device_id=%s status=%s",
-                    device_id,
-                    online_status,
-                )
-
-                # Disable the local device.
-                device.is_active = False
-
-                # Delete all local sessions for this device.
-                db.query(SessionModel).filter(
-                    SessionModel.device_id == device.id
-                ).delete(synchronize_session=False)
-
-                db.commit()
-
-                raise HTTPException(
-                    status_code=401,
-                    detail=(
-                        "This device has been revoked. " "Please pair the laptop again."
-                    ),
-                )
-
-            # ---------------------------------------------
-            # Explicit ACTIVE: remember it so a subsequent
-            # transient outage can be bridged for LAN access.
-            # ---------------------------------------------
-
-            if online_status == "active":
-
-                _cache_device_status(device_id, online_status)
-
-        except requests.RequestException as e:
-
-            logger.warning(
-                "Could not reach Online Control Backend "
-                "while verifying device status: %s",
-                e,
-            )
-
-            # ---------------------------------------------
-            # Network failure only.
-            #
-            # A remote request never receives grace: it must be
-            # verified against the online backend every time.
-            #
-            # A local request may continue while a fresh cached
-            # ACTIVE verdict exists for THIS device.
-            # ---------------------------------------------
-
-            if (
-                (
-                    not is_remote_cloudflare_request(request)
-                    or is_relay_request
-                )
-                and _cached_device_status(device_id) == "active"
-            ):
-
-                logger.info(
-                    "Online backend unreachable; allowing %s access "
-                    "on cached device status for device_id=%s.",
-                    "relay" if is_relay_request else "LAN",
-                    device_id,
-                )
-
-                user = (
-                    db.query(UserModel).filter(UserModel.id == session.user_id).first()
-                )
-
-                if user:
-
-                    return user
-
-            # Fail closed.
-            raise CodedHTTPException(
-                status_code=503,
-                code="online_unreachable",
-                detail=(
-                    "The laptop couldn't reach My Cloud online to confirm this "
-                    "phone. Check the laptop's internet connection and try again."
-                ),
-            )
+                    # Fail closed.
+                    raise CodedHTTPException(
+                        status_code=503,
+                        code="online_unreachable",
+                        detail=(
+                            "The laptop couldn't reach My Cloud online to confirm this "
+                            "phone. Check the laptop's internet connection and try again."
+                        ),
+                    )
 
     # -----------------------------------------------------
     # Find session user
@@ -2936,9 +3094,62 @@ _tunnel_url: str | None = None
 
 DEVICE_STATUS_GRACE_SECONDS = 120
 
+# Owner-approved cap on the persisted last-verified ACTIVE record. A
+# record older than this no longer grants LAN offline fallback.
+DEVICE_LAST_VERIFIED_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
+
+# After a LAN request falls back to the last-verified ACTIVE verdict,
+# later LAN requests reuse it for this long before trying the Online
+# Backend again, so an outage does not cost a verification timeout per
+# request.
+DEVICE_STATUS_OFFLINE_RETRY_SECONDS = 30.0
+
+# Bounded timeouts for LAN online verification so an outage cannot hold
+# a LAN request for the old 10 s (twice when the access token needs a
+# refresh). Remote and relay requests keep their existing timeout.
+LAN_DEVICE_STATUS_VERIFY_TIMEOUT = (2, 4)
+LAN_DEVICE_STATUS_REFRESH_TIMEOUT = 4
+
+# Protected JSON record of the last ONLINE-verified ACTIVE verdict:
+# {"device_token", "status", "verified_at", "online_user_id"}.
+# Only written after a real backend ACTIVE check, never refreshed by a
+# cached grace skip or an offline fallback.
+DEVICE_LAST_VERIFIED_FILE = os.path.join(
+    USER_DATA_DIR,
+    ".device_last_verified",
+)
+
 _device_status_cache = {}
 
 _device_status_cache_lock = threading.Lock()
+
+_device_status_offline_retry_until = {}
+
+
+def _online_account_id_from_pairing() -> int | None:
+    record = load_pairing_record()
+    if not record:
+        return None
+    value = record.get("online_user_id")
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _persist_last_verified_device(device_token: str) -> None:
+    try:
+        payload = {
+            "device_token": device_token,
+            "status": "active",
+            "verified_at": time.time(),
+            "online_user_id": _online_account_id_from_pairing(),
+        }
+        _write_secret(DEVICE_LAST_VERIFIED_FILE, json.dumps(payload))
+    except Exception as e:
+        logger.warning("Could not persist last verified device status: %s", e)
 
 
 def _cache_device_status(device_token: str, status: str) -> None:
@@ -2952,6 +3163,9 @@ def _cache_device_status(device_token: str, status: str) -> None:
             "status": "active",
             "checked_at": time.time(),
         }
+        _device_status_offline_retry_until.pop(device_token, None)
+
+    _persist_last_verified_device(device_token)
 
 
 def _cached_device_status(device_token: str):
@@ -2978,11 +3192,121 @@ def _cached_device_status(device_token: str):
         return "active" if entry["status"] == "active" else None
 
 
+def _last_verified_device_active(device_token: str) -> bool:
+    """Return True when a fresh-enough persisted ACTIVE verdict exists.
+
+    The record must be for this device, status ``active``, bound to the
+    current paired online account when both ids are present, and no older
+    than DEVICE_LAST_VERIFIED_MAX_AGE_SECONDS. Anything corrupt, missing,
+    mismatched or expired fails closed.
+    """
+
+    try:
+        raw = _read_secret(DEVICE_LAST_VERIFIED_FILE)
+
+        if not raw:
+            return False
+
+        data = json.loads(raw)
+
+        if not isinstance(data, dict):
+            return False
+
+        if data.get("device_token") != device_token:
+            return False
+
+        if data.get("status") != "active":
+            return False
+
+        try:
+            verified_at = float(data.get("verified_at", 0))
+        except (TypeError, ValueError):
+            return False
+
+        if verified_at <= 0:
+            return False
+
+        age = time.time() - verified_at
+
+        if age < 0:
+            return False
+
+        if age >= DEVICE_LAST_VERIFIED_MAX_AGE_SECONDS:
+            logger.info(
+                "Persisted last-verified device status is older than the "
+                "%s s cap; ignoring it for device_id=%s.",
+                DEVICE_LAST_VERIFIED_MAX_AGE_SECONDS,
+                device_token,
+            )
+            return False
+
+        stored_online_id = data.get("online_user_id")
+        current_online_id = _online_account_id_from_pairing()
+
+        if stored_online_id is not None and current_online_id is not None:
+            try:
+                if int(stored_online_id) != int(current_online_id):
+                    return False
+            except (TypeError, ValueError):
+                return False
+
+        return True
+
+    except Exception as e:
+        logger.warning(
+            "Could not read persisted last verified device status: %s", e
+        )
+        return False
+
+
+def _remove_persisted_device_status(device_token: str) -> None:
+    try:
+        raw = _read_secret(DEVICE_LAST_VERIFIED_FILE)
+
+        if raw:
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                data = None
+
+            if isinstance(data, dict):
+                stored = data.get("device_token")
+                if stored is not None and stored != device_token:
+                    return
+
+        if os.path.exists(DEVICE_LAST_VERIFIED_FILE):
+            os.remove(DEVICE_LAST_VERIFIED_FILE)
+
+    except Exception as e:
+        logger.warning(
+            "Could not clear persisted last verified device status: %s", e
+        )
+
+
 def _clear_device_status(device_token: str) -> None:
-    """Drop any cached verdict for this device."""
+    """Drop any cached or persisted verdict for this device."""
 
     with _device_status_cache_lock:
         _device_status_cache.pop(device_token, None)
+        _device_status_offline_retry_until.pop(device_token, None)
+
+    _remove_persisted_device_status(device_token)
+
+
+def _device_status_offline_retry_active(device_token: str) -> bool:
+    with _device_status_cache_lock:
+        until = _device_status_offline_retry_until.get(device_token)
+        if not until or time.time() >= until:
+            _device_status_offline_retry_until.pop(device_token, None)
+            return False
+        return True
+
+
+def _mark_device_status_offline_retry(device_token: str) -> None:
+    with _device_status_cache_lock:
+        _device_status_offline_retry_until[device_token] = (
+            time.time() + DEVICE_STATUS_OFFLINE_RETRY_SECONDS
+        )
 
 
 _online_user_token: str | None = None
@@ -4348,10 +4672,10 @@ def _tray_status_text() -> str:
 
         lines.append("Remote: not ready yet")
 
-    # Show Quick Tunnel mode
+    # Show the secondary remote (Quick Tunnel) mode
     mode = get_quick_tunnel_mode()
     mode_display = "Auto" if mode == "automatic" else "Manual"
-    lines.append(f"Quick Tunnel: {mode_display}")
+    lines.append(f"Remote (Secondary): {mode_display}")
 
     return "\n".join(lines)
 
@@ -4923,18 +5247,18 @@ def _build_tray_menu() -> "pystray.Menu":
         # Manual mode: show enable/disable actions
         menu_items.append(
             pystray.MenuItem(
-                "Enable Quick Tunnel" if not tunnel_running else "Disable Quick Tunnel",
+                "Enable Remote (Secondary)" if not tunnel_running else "Disable Remote (Secondary)",
                 _on_tray_enable_quick_tunnel if not tunnel_running else _on_tray_disable_quick_tunnel,
                 enabled=not _cloudflared_missing,
             )
         )
         if tunnel_running:
             menu_items.append(
-                pystray.MenuItem("Quick Tunnel: ACTIVE", None, enabled=False),
+                pystray.MenuItem("Remote (Secondary): ACTIVE", None, enabled=False),
             )
         else:
             menu_items.append(
-                pystray.MenuItem("Quick Tunnel: INACTIVE", None, enabled=False),
+                pystray.MenuItem("Remote (Secondary): INACTIVE", None, enabled=False),
             )
         menu_items.append(
             pystray.MenuItem(
@@ -4946,11 +5270,11 @@ def _build_tray_menu() -> "pystray.Menu":
         # Automatic mode: show status and option to switch
         if tunnel_running:
             menu_items.append(
-                pystray.MenuItem("Quick Tunnel: ACTIVE (Automatic)", None, enabled=False),
+                pystray.MenuItem("Remote (Secondary): ACTIVE (Automatic)", None, enabled=False),
             )
         else:
             menu_items.append(
-                pystray.MenuItem("Quick Tunnel: INACTIVE (Automatic)", None, enabled=False),
+                pystray.MenuItem("Remote (Secondary): INACTIVE (Automatic)", None, enabled=False),
             )
         menu_items.append(
             pystray.MenuItem(
@@ -5687,6 +6011,34 @@ _subscription_cache = {
     "checked_at": 0,
 }
 
+# Protected JSON record of the last successful subscription verdict:
+# {"plan", "status", "checked_at", "online_user_id"}. Restored at
+# startup so LAN browsing survives an offline restart, and served
+# immediately to LAN requests while it exists.
+SUBSCRIPTION_CACHE_FILE = os.path.join(
+    USER_DATA_DIR,
+    ".subscription_cache",
+)
+
+# Owner-approved cap on how long a subscription verdict may be served
+# without a successful check against the Online Backend.
+#
+# ``checked_at`` is only written by a *successful* fetch, so a laptop
+# with internet keeps this fresh (the 5-minute cache window below does
+# that on its own). The cap only bites once the laptop has been unable
+# to reach the backend for longer than this, and it is what stops the
+# offline LAN window from being unbounded: without it, a record written
+# the last day the laptop saw the internet would keep granting file
+# access indefinitely, limited only by the 30-day local session token.
+#
+# It is deliberately the SAME bound as
+# DEVICE_LAST_VERIFIED_MAX_AGE_SECONDS, not its own number: the offline
+# LAN window then has exactly one expiry moment, and a change to the
+# device cap cannot silently open a longer entitlement window (or
+# shorten one). Raising either cap alone now requires editing the other
+# too, which keeps the two records from drifting apart.
+SUBSCRIPTION_CACHE_MAX_AGE_SECONDS = DEVICE_LAST_VERIFIED_MAX_AGE_SECONDS
+
 # One deadline covers the whole pre-header download preflight
 # (subscription check + usage call). It stays well inside the phone's
 # 30 s response-head timer, leaving room for the relay leg. A tight
@@ -5801,6 +6153,8 @@ def reset_subscription_cache():
 
         _subscription_cache_generation += 1
 
+        _clear_persisted_subscription_cache()
+
     logger.info("Subscription cache reset (account changed).")
 
 
@@ -5809,6 +6163,121 @@ def _subscription_verdict_available() -> bool:
 
     with _subscription_cache_lock:
         return _subscription_cache["checked_at"] > 0
+
+
+def _subscription_verdict_fresh() -> bool:
+    """True when the cached verdict is recent enough to still be served.
+
+    Companion to [_subscription_verdict_available]: a verdict can exist
+    and still be too old to trust offline. ``checked_at`` is only ever
+    written by a successful fetch, so an old stamp means every fetch
+    since then failed to reach the Online Backend. Anything missing,
+    unparseable or dated in the future fails closed, exactly as the
+    persisted last-verified device record does.
+    """
+
+    try:
+        with _subscription_cache_lock:
+            checked_at = float(_subscription_cache.get("checked_at", 0))
+    except (TypeError, ValueError):
+        return False
+
+    if checked_at <= 0:
+        return False
+
+    if time.time() - checked_at < 0:
+        return False
+
+    return (
+        time.time() - checked_at
+        < SUBSCRIPTION_CACHE_MAX_AGE_SECONDS
+    )
+
+
+def _persist_subscription_cache(plan: str, status: str, checked_at: float) -> None:
+    try:
+        payload = {
+            "plan": plan,
+            "status": status,
+            "checked_at": checked_at,
+            "online_user_id": _online_account_id_from_pairing(),
+        }
+        _write_secret(SUBSCRIPTION_CACHE_FILE, json.dumps(payload))
+    except Exception as e:
+        logger.warning("Could not persist subscription cache: %s", e)
+
+
+def _clear_persisted_subscription_cache() -> None:
+    try:
+        if os.path.exists(SUBSCRIPTION_CACHE_FILE):
+            os.remove(SUBSCRIPTION_CACHE_FILE)
+    except OSError as e:
+        logger.warning("Could not clear persisted subscription cache: %s", e)
+
+
+def _load_persisted_subscription_cache() -> bool:
+    """Restore the persisted subscription verdict when it matches the pairing."""
+
+    global _subscription_cache
+
+    try:
+        raw = _read_secret(SUBSCRIPTION_CACHE_FILE)
+
+        if not raw:
+            return False
+
+        data = json.loads(raw)
+
+        if not isinstance(data, dict):
+            return False
+
+        plan = str(data.get("plan", "")).upper()
+        status = str(data.get("status", "")).lower()
+
+        try:
+            checked_at = float(data.get("checked_at", 0))
+        except (TypeError, ValueError):
+            return False
+
+        if plan not in ("LOCKED", "BASIC", "PREMIUM") or not status:
+            return False
+
+        if checked_at <= 0:
+            return False
+
+        if time.time() - checked_at >= SUBSCRIPTION_CACHE_MAX_AGE_SECONDS:
+            logger.info(
+                "Persisted subscription verdict is older than the %s s "
+                "cap; ignoring it.",
+                SUBSCRIPTION_CACHE_MAX_AGE_SECONDS,
+            )
+            return False
+
+        stored_online_id = data.get("online_user_id")
+        current_online_id = _online_account_id_from_pairing()
+
+        if stored_online_id is not None and current_online_id is not None:
+            try:
+                if int(stored_online_id) != int(current_online_id):
+                    return False
+            except (TypeError, ValueError):
+                return False
+
+        with _subscription_cache_lock:
+            _subscription_cache = {
+                "plan": plan,
+                "status": status,
+                "checked_at": checked_at,
+            }
+
+        logger.info(
+            "Persisted subscription cache restored: %s / %s", plan, status
+        )
+        return True
+
+    except Exception as e:
+        logger.warning("Could not load persisted subscription cache: %s", e)
+        return False
 
 
 def get_online_subscription_status(force=False, fail_closed=False, deadline=None):
@@ -5831,6 +6300,10 @@ def get_online_subscription_status(force=False, fail_closed=False, deadline=None
         }
 
     # Use cached result for 5 minutes unless forced
+    #
+    # The 5-minute window is a freshness optimisation for a verdict that
+    # already passed the age cap above (``_subscription_verdict_fresh``),
+    # so it can only ever return a capped verdict here.
     now = time.time()
 
     def cached_status(require_fresh=False):
@@ -5838,6 +6311,27 @@ def get_online_subscription_status(force=False, fail_closed=False, deadline=None
         # cannot be checked. A fetch that ANOTHER request just completed
         # is a successful check, so it must not be turned into LOCKED.
         if fail_closed and not require_fresh:
+            return {
+                "plan": "LOCKED",
+                "status": "inactive",
+            }
+
+        # The age cap applies to EVERY caller, including LAN. A verdict
+        # past the cap was written before the laptop last saw the backend
+        # more than SUBSCRIPTION_CACHE_MAX_AGE_SECONDS ago, so no backend
+        # answer backs it any more. Serving it here - from the retry
+        # window, an exhausted deadline, a failed refresh or a non-200 -
+        # is what would make the offline LAN window unbounded: the
+        # require_auth device cap is the only other bound and raising
+        # either one alone must not open a longer entitlement window.
+        # ``require_fresh`` is set only after another request wrote a new
+        # ``checked_at``, which by construction is inside the cap.
+        if not require_fresh and not _subscription_verdict_fresh():
+            logger.warning(
+                "Cached subscription verdict is older than the %s s cap; "
+                "denying access instead of serving it.",
+                SUBSCRIPTION_CACHE_MAX_AGE_SECONDS,
+            )
             return {
                 "plan": "LOCKED",
                 "status": "inactive",
@@ -6034,11 +6528,15 @@ def get_online_subscription_status(force=False, fail_closed=False, deadline=None
 
                 return cached_status()
 
+            checked_at = time.time()
+
             _subscription_cache = {
                 "plan": plan,
                 "status": status,
-                "checked_at": time.time(),
+                "checked_at": checked_at,
             }
+
+            _persist_subscription_cache(plan, status, checked_at)
 
         _subscription_last_fetch_ok = True
 
@@ -6286,6 +6784,8 @@ def require_subscription_access(
     # Relay traffic is tunneled local traffic — use cached subscription
     # like LAN, not force-closed remote checks.
     is_relay_request = bool(request.headers.get("X-JCloud-Relay"))
+    is_remote_request = is_remote_cloudflare_request(request)
+    is_lan_request = not is_remote_request and not is_relay_request
 
     # Downloads are the only flow that waits on the online checks after
     # the phone has already sent the request. Give the subscription check
@@ -6318,12 +6818,33 @@ def require_subscription_access(
 
         check_deadline = time.monotonic() + RELAY_SUBSCRIPTION_DECISION_BUDGET_SECONDS
 
-    subscription = get_online_subscription_status(deadline=check_deadline)
+    if is_lan_request and _subscription_verdict_fresh():
+
+        # LAN requests with an existing verdict (in memory or restored from
+        # the persisted offline cache) use it immediately. They must not
+        # wait on a background/live online refresh just because the
+        # 5-minute freshness window expired or the laptop's online token is
+        # missing; the background warmer still refreshes it when online.
+        #
+        # Freshness, not mere availability, is the condition: a verdict can
+        # exist and be older than the cap, and serving that one would give
+        # an offline laptop an unbounded entitlement. Past the cap the
+        # request falls through to a real fetch, and if that fetch cannot
+        # reach the backend it is refused rather than served from disk.
+        with _subscription_cache_lock:
+            subscription = {
+                "plan": _subscription_cache["plan"],
+                "status": _subscription_cache["status"],
+            }
+
+    else:
+
+        subscription = get_online_subscription_status(deadline=check_deadline)
 
     # Remote Cloudflare access:
     # Always perform a fresh check and fail closed if the
     # Online Backend cannot verify the subscription.
-    if is_remote_cloudflare_request(request) and not is_relay_request:
+    if is_remote_request and not is_relay_request:
 
         subscription = get_online_subscription_status(
             force=True,
@@ -8410,6 +8931,7 @@ def on_startup():
 
     load_online_user_token()
     load_online_refresh_token()
+    _load_persisted_subscription_cache()
 
     if _online_user_token:
 
@@ -13642,17 +14164,17 @@ def _revocation_tray_message(kind: str, reason: str) -> str:
     if kind == "account_deleted":
         message = (
             "This J-Cloud account was closed, so the laptop has been "
-            "signed out and its relay connections dropped."
+            "signed out and its remote connections dropped."
         )
     elif kind == "token_refresh_refused":
         message = (
             "The online account refused to refresh this laptop's access, "
-            "so it has been signed out and its relay connections dropped."
+            "so it has been signed out and its remote connections dropped."
         )
     else:
         message = (
             "This laptop was revoked, so it has been signed out and its "
-            "relay connections dropped."
+            "remote connections dropped."
         )
     if reason:
         message = f"{message} Reason: {reason}"
@@ -13661,8 +14183,11 @@ def _revocation_tray_message(kind: str, reason: str) -> str:
 
 def _handle_revocation(device_id: str, kind: str = "device_revoked", reason: str = "") -> None:
     """Handle detected revocation - invalidate local state."""
-    # Clear cached device status so it can't be resurrected
+    # Clear cached/persisted device status so it can't be resurrected
     _clear_device_status(device_id)
+
+    # Drop the cached/persisted subscription verdict as well.
+    reset_subscription_cache()
 
     # Invalidate online tokens
     global _online_user_token, _online_refresh_token
@@ -14145,7 +14670,9 @@ def startup_resume_exports():
 
 
 @app.get("/api/v1/system/info")
-def get_system_info(current_user: UserModel = Depends(require_auth)):
+def get_system_info(
+    request: Request, current_user: UserModel = Depends(require_auth)
+):
     """Return comprehensive system information for the laptop."""
     
     # CPU information
@@ -14217,6 +14744,7 @@ def get_system_info(current_user: UserModel = Depends(require_auth)):
         "laptop_name": socket.gethostname(),
         "os": os.name,
         "reactivation_required": is_reactivation_required(),
+        "online_signin": getattr(request.state, "online_signin", "ok"),
         "device_id": get_persisted_device_id(),
         "cpu": cpu_info,
         "ram": ram_info,

@@ -263,3 +263,22 @@ app at j-cloud-online.fastapicloud.dev was up on 2026-12-16 (other routes
 answering) but served neither app-update route (404), so it is a
 code-version gap needing a redeploy, not an outage, and the manifest row
 cannot be published until that deploy lands.
+
+UPDATED later on 2026-12-17: the redeploy has landed and the 1.1.1 row
+is published. The deployed app at j-cloud-online.fastapicloud.dev now
+answers both app-update routes: `GET /api/v1/app/update` returned
+`{"update": null}` before the publish (route exists, no row) and
+`POST /api/v1/app/releases` fail-closed correctly without the secret
+(422 on bad body shape, 403 without/wrong `X-App-Release-Secret`, which
+also proves `APP_RELEASE_SECRET` is set in the environment). With the
+secret, `POST /api/v1/app/releases` for release 1.1.1 (`version_code: 3`,
+apk_url the GitHub release asset, sha256
+`23ecfd15abd7e19fb02e58793dc31361c989c6df1edd9bcfa61377552c59f49b`,
+72135366 bytes) answered 200 and the manifest is now live: a subsequent
+public `GET /api/v1/app/update` returns exactly those fields with
+`published_at: 2026-12-17T14:57:23Z`. Phones on 1.1.0 (versionCode 2)
+are therefore offered 1.1.1 in-app. The 1.1.0 row was never published and
+no longer needs to be: version_code 3 is live and rows are immutable.
+Evidence is the HTTP probes above plus the rollout record in
+APP_UPDATE_ROLLOUT.md; no schema change was involved beyond 0020 already
+applied.

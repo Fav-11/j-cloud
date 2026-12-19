@@ -70,6 +70,8 @@ def _assert_isolated_test_data():
         server.DEVICE_ID_FILE,
         server.REFRESH_TOKEN_FILE,
         server.PAIRING_STATE_FILE,
+        server.DEVICE_LAST_VERIFIED_FILE,
+        server.SUBSCRIPTION_CACHE_FILE,
     ):
         if os.path.commonpath([os.path.realpath(path), allowed]) != allowed:
             raise AssertionError(f"Credential path {path!r} escapes the temp dir.")
@@ -114,9 +116,15 @@ class RequireAuthFailureTest(unittest.TestCase):
 
         with server._device_status_cache_lock:
             server._device_status_cache.clear()
+            server._device_status_offline_retry_until.clear()
 
-        if os.path.exists(server.PAIRING_STATE_FILE):
-            os.remove(server.PAIRING_STATE_FILE)
+        for path in (
+            server.PAIRING_STATE_FILE,
+            server.DEVICE_LAST_VERIFIED_FILE,
+            server.SUBSCRIPTION_CACHE_FILE,
+        ):
+            if os.path.exists(path):
+                os.remove(path)
 
         db = self.SessionLocal()
         try:
@@ -149,12 +157,18 @@ class RequireAuthFailureTest(unittest.TestCase):
 
         with server._device_status_cache_lock:
             server._device_status_cache.clear()
+            server._device_status_offline_retry_until.clear()
 
         server._online_user_token = None
         server._online_refresh_token = None
 
-        if os.path.exists(server.PAIRING_STATE_FILE):
-            os.remove(server.PAIRING_STATE_FILE)
+        for path in (
+            server.PAIRING_STATE_FILE,
+            server.DEVICE_LAST_VERIFIED_FILE,
+            server.SUBSCRIPTION_CACHE_FILE,
+        ):
+            if os.path.exists(path):
+                os.remove(path)
 
     # ---------- helpers ----------
 

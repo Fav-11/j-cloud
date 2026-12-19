@@ -279,6 +279,14 @@ class RelayBudgetTest(RelayDecisionTestCase):
         get.assert_not_called()
 
     def test_non_relay_routes_keep_the_unbounded_default(self):
+        # No verdict yet (fresh pairing): the LAN immediate-cached-verdict
+        # fast path does not apply, so the existing unbounded default must
+        # still be used.
+        server._subscription_cache = {
+            "plan": "LOCKED",
+            "status": "inactive",
+            "checked_at": 0,
+        }
         request = _request(relay=False)
 
         with mock.patch.object(

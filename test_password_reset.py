@@ -290,6 +290,46 @@ class PasswordResetRequestTests(unittest.TestCase):
             self.assertTrue(code.isdigit())
 
 
+class SendResetEmailTransportTests(unittest.TestCase):
+    """The REAL _send_reset_email, not a stub: a transport failure to the
+    email provider must be logged under RESET_DELIVERY_FAILED and reported
+    as False, never raised.
+
+    Regression: the except clause once read `except requests.RequestException:`
+    while the handler referenced `type(e).__name__` (Pylance
+    reportUndefinedVariable, online_backend.py:4260). Entering that handler
+    raised NameError, so the failure escaped the function instead of being
+    contained. Every other test patches _send_reset_email out entirely,
+    which is why this path had no coverage.
+    """
+
+    def test_transport_failure_returns_false_and_logs(self):
+        with mock.patch.object(backend, "RESEND_API_KEY", "re_test"), \
+                mock.patch.object(
+                    backend, "PASSWORD_RESET_FROM", "no-reply@example.com"
+                ), \
+                mock.patch.object(
+                    backend.requests,
+                    "post",
+                    side_effect=backend.requests.RequestException(
+                        "simulated outage"
+                    ),
+                ):
+            with self.assertLogs("my_cloud_online", level="ERROR") as logs:
+                result = backend._send_reset_email(
+                    "user@example.com", "12345"
+                )
+
+        self.assertIs(result, False)
+        text = "\n".join(logs.output)
+        self.assertIn("RESET_DELIVERY_FAILED", text)
+        self.assertIn("reason=transport", text)
+        self.assertIn("error=RequestException", text)
+        # Neither the code nor the API key may appear in the log.
+        self.assertNotIn("12345", text)
+        self.assertNotIn("re_test", text)
+
+
 class PasswordResetInAppDeliveryTests(unittest.TestCase):
     """Option A' (STAGE6): the code rides the phone proof back in-app.
 

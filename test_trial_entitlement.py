@@ -247,13 +247,14 @@ class PlanResolutionTests(unittest.TestCase):
         self.assertIsNone(payload["trial_started_at"])
         self.assertIsNone(payload["trial_expires_at"])
         self.assertIsNone(payload["trial_days_remaining"])
-        # No subscription row means no entitlement history.
+        # No subscription row means Basic was never bought.
         self.assertFalse(payload["can_buy_premium"])
 
-    def test_a_lapsed_trial_may_upgrade_to_premium(self):
+    def test_a_lapsed_trial_must_buy_basic_before_premium(self):
         # The client cannot infer this from plan/is_trial/trial_eligible:
         # a lapsed trial and a never-subscribed account both resolve to
-        # Locked. Rule B allows the lapsed trial, so the payload says so.
+        # Locked. Rule A refuses both, so the payload says so - and the
+        # same row becomes buyable the moment Basic is bought on it.
         row = subscription_row(
             trial_started_at=self.now - datetime.timedelta(days=30),
             trial_expires_at=self.now - datetime.timedelta(days=23),
@@ -265,7 +266,11 @@ class PlanResolutionTests(unittest.TestCase):
         )
 
         self.assertEqual(payload["plan"], "Locked")
-        self.assertTrue(payload["can_buy_premium"])
+        self.assertFalse(payload["can_buy_premium"])
+
+        self.assertTrue(
+            backend._premium_history_allowed(dict(row, basic_owned=1))
+        )
 
     def test_a_never_subscribed_account_must_buy_basic_first(self):
         row = subscription_row()

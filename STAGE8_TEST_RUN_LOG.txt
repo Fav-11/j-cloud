@@ -1,0 +1,104 @@
+2026-12-14 17:44:17,534 [ERROR] my_cloud_online: Could NOT create the case-insensitive unique email index. Duplicate LOWER(email) rows likely exist. Resolve them, then reboot to apply the index. Error: '_NoopCursor' object has no attribute 'connection'
+2026-12-14 17:44:17,819 [WARNING] my_cloud_online: GOOGLE_WEB_CLIENT_ID is not set; Google sign-in is disabled.
+2026-12-14 17:44:17,953 [WARNING] my_cloud_online: RELAY_SERVER_SECRET is not set - relay endpoints are DISABLED (they will return 503). Set the env var to enable the relay.
+test_a_lapsed_trial_must_buy_basic_before_premium (test_trial_entitlement.PlanResolutionTests.test_a_lapsed_trial_must_buy_basic_before_premium) ... C:\Users\FAV-11\Documents\j-cloud project\test_trial_entitlement.py:106: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+  self.now = datetime.datetime.utcnow()
+C:\Users\FAV-11\Documents\j-cloud project\online_backend.py:2081: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+  now = now or datetime.datetime.utcnow()
+ok
+test_a_never_subscribed_account_must_buy_basic_first (test_trial_entitlement.PlanResolutionTests.test_a_never_subscribed_account_must_buy_basic_first) ... ok
+test_active_trial_grants_premium_with_trial_metadata (test_trial_entitlement.PlanResolutionTests.test_active_trial_grants_premium_with_trial_metadata) ... C:\Users\FAV-11\Documents\j-cloud project\online_backend.py:2093: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+  trial_expires_at - datetime.datetime.utcnow()
+ok
+test_expired_paid_premium_with_active_trial_stays_premium (test_trial_entitlement.PlanResolutionTests.test_expired_paid_premium_with_active_trial_stays_premium) ... C:\Users\FAV-11\Documents\j-cloud project\online_backend.py:2167: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+  if datetime.datetime.utcnow() >= expiry:
+ok
+test_expired_trial_falls_back_to_basic_when_owned (test_trial_entitlement.PlanResolutionTests.test_expired_trial_falls_back_to_basic_when_owned) ... ok
+test_expired_trial_without_a_plan_is_locked (test_trial_entitlement.PlanResolutionTests.test_expired_trial_without_a_plan_is_locked) ... ok
+test_locked_payload_has_no_trial_values (test_trial_entitlement.PlanResolutionTests.test_locked_payload_has_no_trial_values) ... ok
+test_missing_row_is_locked_and_not_trial (test_trial_entitlement.PlanResolutionTests.test_missing_row_is_locked_and_not_trial) ... ok
+test_paid_premium_wins_over_an_active_trial (test_trial_entitlement.PlanResolutionTests.test_paid_premium_wins_over_an_active_trial) ... ok
+test_status_payload_serializes_trial_timestamps (test_trial_entitlement.PlanResolutionTests.test_status_payload_serializes_trial_timestamps) ... ok
+test_trial_and_basic_still_reports_trial (test_trial_entitlement.PlanResolutionTests.test_trial_and_basic_still_reports_trial) ... ok
+test_trial_expiry_boundary_is_inactive (test_trial_entitlement.PlanResolutionTests.test_trial_expiry_boundary_is_inactive) ... ok
+test_trial_without_a_window_is_not_active (test_trial_entitlement.PlanResolutionTests.test_trial_without_a_window_is_not_active) ... ok
+test_active_trial_is_entitled (test_trial_entitlement.RelayEntitlementTests.test_active_trial_is_entitled) ... C:\Users\FAV-11\Documents\j-cloud project\test_trial_entitlement.py:299: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+  self.now = datetime.datetime.utcnow()
+ok
+test_expired_trial_is_not_entitled (test_trial_entitlement.RelayEntitlementTests.test_expired_trial_is_not_entitled) ... ok
+test_missing_row_is_not_entitled (test_trial_entitlement.RelayEntitlementTests.test_missing_row_is_not_entitled) ... ok
+test_paid_premium_is_entitled (test_trial_entitlement.RelayEntitlementTests.test_paid_premium_is_entitled) ... C:\Users\FAV-11\Documents\j-cloud project\online_backend.py:8296: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+  if datetime.datetime.utcnow() < expires_at:
+ok
+test_new_account_gets_null_trial_window_eligible_and_no_paid_fields (test_trial_entitlement.TrialInsertTests.test_new_account_gets_null_trial_window_eligible_and_no_paid_fields) ... ok
+test_days_remaining_rounds_up_and_never_goes_negative (test_trial_entitlement.TrialWindowTests.test_days_remaining_rounds_up_and_never_goes_negative) ... C:\Users\FAV-11\Documents\j-cloud project\test_trial_entitlement.py:383: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+  now = datetime.datetime.utcnow()
+ok
+test_window_is_seven_days_from_the_database_clock (test_trial_entitlement.TrialWindowTests.test_window_is_seven_days_from_the_database_clock) ... ok
+test_basic_entitlement_has_no_verification_dependency (test_payment_verification_gate.EntitlementArchitectureTests.test_basic_entitlement_has_no_verification_dependency) ... ok
+test_paid_premium_does_not_depend_on_email_verification (test_payment_verification_gate.EntitlementArchitectureTests.test_paid_premium_does_not_depend_on_email_verification) ... ok
+test_basic_without_history_is_allowed (test_payment_verification_gate.InitializationGateTests.test_basic_without_history_is_allowed) ... ok
+test_initialize_reads_plan_history_in_one_statement (test_payment_verification_gate.InitializationGateTests.test_initialize_reads_plan_history_in_one_statement) ... ok
+test_invalid_plan_still_rejected_before_the_gate (test_payment_verification_gate.InitializationGateTests.test_invalid_plan_still_rejected_before_the_gate) ... ok
+test_premium_during_a_trial_is_refused_before_paystack (test_payment_verification_gate.InitializationGateTests.test_premium_during_a_trial_is_refused_before_paystack) ... 2026-12-14 17:44:18,664 [INFO] my_cloud_online: Payment initialize refused (no entitlement history) for user_id=7 plan=premium.
+ok
+test_premium_renewal_without_basic_is_refused_before_paystack (test_payment_verification_gate.InitializationGateTests.test_premium_renewal_without_basic_is_refused_before_paystack) ... 2026-12-14 17:44:18,681 [INFO] my_cloud_online: Payment initialize refused (no entitlement history) for user_id=7 plan=premium.
+ok
+test_premium_without_history_is_refused_before_paystack (test_payment_verification_gate.InitializationGateTests.test_premium_without_history_is_refused_before_paystack) ... 2026-12-14 17:44:18,683 [INFO] my_cloud_online: Payment initialize refused (no entitlement history) for user_id=7 plan=premium.
+ok
+test_token_claim_cannot_bypass_the_gate (test_payment_verification_gate.InitializationGateTests.test_token_claim_cannot_bypass_the_gate) ... 2026-12-14 17:44:18,685 [INFO] my_cloud_online: Payment initialize refused (email unverified) for user_id=7 plan=premium.
+ok
+test_unverified_basic_is_refused_without_contacting_paystack (test_payment_verification_gate.InitializationGateTests.test_unverified_basic_is_refused_without_contacting_paystack) ... 2026-12-14 17:44:18,696 [INFO] my_cloud_online: Payment initialize refused (email unverified) for user_id=7 plan=basic.
+ok
+test_unverified_premium_is_refused (test_payment_verification_gate.InitializationGateTests.test_unverified_premium_is_refused) ... 2026-12-14 17:44:18,702 [INFO] my_cloud_online: Payment initialize refused (email unverified) for user_id=7 plan=premium.
+ok
+test_verified_basic_uses_server_price (test_payment_verification_gate.InitializationGateTests.test_verified_basic_uses_server_price) ... ok
+test_verified_premium_uses_server_price (test_payment_verification_gate.InitializationGateTests.test_verified_premium_uses_server_price) ... ok
+test_a_premium_term_that_ever_ran_is_refused_without_basic (test_payment_verification_gate.PremiumHistoryRuleTests.test_a_premium_term_that_ever_ran_is_refused_without_basic) ... ok
+test_a_trial_that_ever_ran_is_refused_premium (test_payment_verification_gate.PremiumHistoryRuleTests.test_a_trial_that_ever_ran_is_refused_premium) ... ok
+test_an_active_trial_is_refused_premium (test_payment_verification_gate.PremiumHistoryRuleTests.test_an_active_trial_is_refused_premium) ... ok
+test_basic_owned_allows_premium (test_payment_verification_gate.PremiumHistoryRuleTests.test_basic_owned_allows_premium) ... ok
+test_buying_basic_after_a_premium_term_unlocks_premium (test_payment_verification_gate.PremiumHistoryRuleTests.test_buying_basic_after_a_premium_term_unlocks_premium) ... ok
+test_buying_basic_after_a_trial_unlocks_premium (test_payment_verification_gate.PremiumHistoryRuleTests.test_buying_basic_after_a_trial_unlocks_premium) ... ok
+test_free_account_with_no_history_is_refused (test_payment_verification_gate.PremiumHistoryRuleTests.test_free_account_with_no_history_is_refused) ... ok
+test_missing_subscription_row_fails_closed (test_payment_verification_gate.PremiumHistoryRuleTests.test_missing_subscription_row_fails_closed) ... ok
+test_another_users_reference_is_refused (test_payment_verification_gate.ReconcileTests.test_another_users_reference_is_refused) ... 2026-12-14 17:44:18,716 [WARNING] my_cloud_online: Reconcile reference ref_paid_1 metadata user_id=99 does not match caller user_id=7.
+ok
+test_metadata_user_mismatch_is_refused_before_any_database_read (test_payment_verification_gate.ReconcileTests.test_metadata_user_mismatch_is_refused_before_any_database_read) ... 2026-12-14 17:44:18,718 [WARNING] my_cloud_online: Reconcile reference ref_paid_1 metadata user_id=99 does not match caller user_id=7.
+ok
+test_paystack_outage_keeps_the_pending_payment (test_payment_verification_gate.ReconcileTests.test_paystack_outage_keeps_the_pending_payment) ... ok
+test_premium_applies_once_basic_is_owned (test_payment_verification_gate.ReconcileTests.test_premium_applies_once_basic_is_owned) ... 2026-12-14 17:44:18,721 [INFO] my_cloud_online: Reconciled preserved payment ref_paid_1 for user_id=7 after email verification (plan=premium).
+ok
+test_premium_is_still_refused_while_the_account_has_no_history (test_payment_verification_gate.ReconcileTests.test_premium_is_still_refused_while_the_account_has_no_history) ... 2026-12-14 17:44:18,722 [INFO] my_cloud_online: Reconcile reference ref_paid_1 still withheld (no entitlement history) for user_id=7.
+ok
+test_repeat_reconcile_is_idempotent (test_payment_verification_gate.ReconcileTests.test_repeat_reconcile_is_idempotent) ... 2026-12-14 17:44:18,739 [INFO] my_cloud_online: Reconcile reference ref_paid_1 for user_id=7 was already applied; no change.
+ok
+test_tampered_amount_is_refused (test_payment_verification_gate.ReconcileTests.test_tampered_amount_is_refused) ... ok
+test_unconfirmed_payment_is_not_applied (test_payment_verification_gate.ReconcileTests.test_unconfirmed_payment_is_not_applied) ... ok
+test_unverified_account_cannot_reconcile (test_payment_verification_gate.ReconcileTests.test_unverified_account_cannot_reconcile) ... ok
+test_verified_account_applies_and_clears_the_review_row (test_payment_verification_gate.ReconcileTests.test_verified_account_applies_and_clears_the_review_row) ... 2026-12-14 17:44:18,754 [INFO] my_cloud_online: Reconciled preserved payment ref_paid_1 for user_id=7 after email verification (plan=premium).
+ok
+test_other_accounts_payment_is_refused (test_payment_verification_gate.VerifyEndpointGateTests.test_other_accounts_payment_is_refused) ... 2026-12-14 17:44:18,755 [WARNING] my_cloud_online: Verify reference ref_paid_1 email does not belong to user_id=7.
+ok
+test_paystack_outage_preserves_the_reference (test_payment_verification_gate.VerifyEndpointGateTests.test_paystack_outage_preserves_the_reference) ... ok
+test_premium_renewal_without_basic_is_withheld (test_payment_verification_gate.VerifyEndpointGateTests.test_premium_renewal_without_basic_is_withheld) ... 2026-12-14 17:44:18,757 [INFO] my_cloud_online: Verify reference ref_paid_1 withheld (no entitlement history) for user_id=7; payment preserved for reconciliation.
+ok
+test_premium_without_history_is_withheld_and_recorded (test_payment_verification_gate.VerifyEndpointGateTests.test_premium_without_history_is_withheld_and_recorded) ... 2026-12-14 17:44:18,766 [INFO] my_cloud_online: Verify reference ref_paid_1 withheld (no entitlement history) for user_id=7; payment preserved for reconciliation.
+ok
+test_unverified_confirmed_payment_is_preserved_with_coded_403 (test_payment_verification_gate.VerifyEndpointGateTests.test_unverified_confirmed_payment_is_preserved_with_coded_403) ... 2026-12-14 17:44:18,770 [INFO] my_cloud_online: Verify reference ref_paid_1 withheld (email unverified) for user_id=7; payment preserved for reconciliation.
+ok
+test_verified_payment_applies (test_payment_verification_gate.VerifyEndpointGateTests.test_verified_payment_applies) ... ok
+test_amount_mismatch_is_still_refused (test_payment_verification_gate.WebhookVerificationGateTests.test_amount_mismatch_is_still_refused) ... ok
+test_bad_signature_is_still_rejected (test_payment_verification_gate.WebhookVerificationGateTests.test_bad_signature_is_still_rejected) ... ok
+test_basic_without_history_is_applied (test_payment_verification_gate.WebhookVerificationGateTests.test_basic_without_history_is_applied) ... ok
+test_duplicate_delivery_reports_no_new_entitlement (test_payment_verification_gate.WebhookVerificationGateTests.test_duplicate_delivery_reports_no_new_entitlement) ... ok
+test_premium_without_history_is_withheld_and_recorded (test_payment_verification_gate.WebhookVerificationGateTests.test_premium_without_history_is_withheld_and_recorded) ... 2026-12-14 17:44:18,834 [INFO] my_cloud_online: Webhook withheld Premium reference ref_paid_1 (no entitlement history) for user_id=7; payment preserved for reconciliation.
+ok
+test_unverified_confirmed_payment_is_preserved_and_answered_422 (test_payment_verification_gate.WebhookVerificationGateTests.test_unverified_confirmed_payment_is_preserved_and_answered_422) ... ok
+test_user_lookup_reads_verification_from_the_database (test_payment_verification_gate.WebhookVerificationGateTests.test_user_lookup_reads_verification_from_the_database) ... ok
+test_verified_payment_is_applied (test_payment_verification_gate.WebhookVerificationGateTests.test_verified_payment_is_applied) ... ok
+
+----------------------------------------------------------------------
+Ran 65 tests in 0.244s
+
+OK
