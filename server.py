@@ -1,6 +1,7 @@
 # server.py
 import atexit
 import base64
+import collections
 import ctypes
 import hashlib
 import heapq
@@ -20,6 +21,7 @@ import sys
 import threading
 import uuid
 import winreg
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import wraps
 from datetime import datetime, timedelta, timezone
@@ -400,7 +402,7 @@ Base = declarative_base()
 # Sandbox Root
 # =========================================================
 #
-# The single folder My Cloud is allowed to serve.
+# The single folder J-Cloud is allowed to serve.
 #
 # Every path the phone can browse, download, upload,
 # rename, delete or create must resolve inside this
@@ -501,7 +503,7 @@ def set_sandbox_root(path: str) -> str:
 
     _persist_sandbox_root(normalised)
 
-    logger.info("My Cloud folder set to: %s", normalised)
+    logger.info("J-Cloud folder set to: %s", normalised)
 
     return normalised
 
@@ -547,8 +549,8 @@ def ensure_sandbox_root() -> str:
             status_code=503,
             code="folder_setup_failed",
             detail=(
-                "My Cloud could not set up its folder on this laptop. "
-                "Choose a folder in My Cloud Server to continue."
+                "J-Cloud could not set up its folder on this laptop. "
+                "Choose a folder in J-Cloud Server to continue."
             ),
         )
 
@@ -577,7 +579,7 @@ def require_sandbox_root() -> str:
             status_code=503,
             code="folder_not_set",
             detail=(
-                "My Cloud is not set up yet. Open My Cloud Server "
+                "J-Cloud is not set up yet. Open J-Cloud Server "
                 "on your laptop and choose the folder you want to share."
             ),
         )
@@ -588,8 +590,8 @@ def require_sandbox_root() -> str:
             status_code=503,
             code="folder_missing",
             detail=(
-                "The folder My Cloud shares is no longer on this laptop. Open "
-                "My Cloud Server and choose the folder again."
+                "The folder J-Cloud shares is no longer on this laptop. Open "
+                "J-Cloud Server and choose the folder again."
             ),
         )
 
@@ -1543,7 +1545,7 @@ def check_pairing_attempt(pairing_code: str, source: str = "unknown"):
                 code="pairing_code_changed",
                 detail=(
                     "Too many wrong pairing codes. The laptop has made a "
-                    "new code: open Show pairing code in My Cloud Server "
+                    "new code: open Show pairing code in J-Cloud Server "
                     "on the laptop and enter the new one."
                 ),
             )
@@ -2250,7 +2252,7 @@ def _show_check_code_popup(code: str, source: str) -> None:
             ctypes.windll.user32.MessageBoxW(
                 0,
                 message,
-                "My Cloud - Check code",
+                "J-Cloud - Check code",
                 0x00000040 | 0x00040000 | 0x00010000,
             )
 
@@ -2558,7 +2560,7 @@ def require_auth(
                     status_code=503,
                     code="laptop_signin_unavailable",
                     detail=(
-                        "This laptop couldn't confirm its My Cloud sign-in right "
+                        "This laptop couldn't confirm its J-Cloud sign-in right "
                         "now. Your phone pairing is intact; please try again in a "
                         "moment."
                     ),
@@ -2595,6 +2597,8 @@ def require_auth(
                 and (not is_remote_request or is_relay_request)
             )
 
+            _lan_status_done = False
+
             try:
 
                 if skip_online_status_check:
@@ -2623,25 +2627,128 @@ def require_auth(
                     used_last_verified_fallback = True
                     online_status = "active"
 
+                elif (
+                    is_lan_request or is_relay_request
+                ) and _last_verified_device_active(device_id):
+
+                    logger.info(
+                        "LAN access on the last-verified ACTIVE verdict; "
+                        "checking online in the background for device_id=%s.",
+                        device_id,
+                    )
+
+                    # Stale-while-revalidate: allow now and run one bounded
+                    # background verification. No persisted timestamp is
+                    # extended here; only a real online ACTIVE answer does.
+                    _start_or_join_device_status_verification(device_id)
+                    online_status = "active"
+                    _lan_status_done = True
+
                 else:
 
-                    status_timeout = (
-                        LAN_DEVICE_STATUS_VERIFY_TIMEOUT
-                        if is_lan_request
-                        else 10
-                    )
+                    # -------------------------------------------------
+                    # LAN single-flight online verification.
+                    # A LAN request starts or joins one bounded
+                    # background check for this device instead of each
+                    # request repeating the online round trip. The
+                    # result is applied to cache/revocation state once
+                    # and shared by every waiter.
+                    # Remote requests keep the existing direct online check.
+                    # Relay requests use the same bounded background
+                    # verification as LAN requests (they are tunneled
+                    # through the laptop's own relay client).
+                    # -------------------------------------------------
 
-                    status_response = requests.get(
-                        f"{ONLINE_BACKEND_URL}/api/v1/devices/" f"{device_id}/status",
-                        headers={"Authorization": f"Bearer {_online_user_token}"},
-                        timeout=status_timeout,
-                    )
+                    if is_lan_request or is_relay_request:
+
+                        entry = _start_or_join_device_status_verification(device_id)
+
+                        entry["event"].wait(
+                            LAN_DEVICE_STATUS_VERIFY_DEADLINE_SECONDS
+                        )
+
+                        if not entry.get("applied"):
+
+                            _expire_device_status_verification(device_id, entry)
+
+                            entry["event"].wait(
+                                LAN_DEVICE_STATUS_VERIFY_DEADLINE_SECONDS
+                            )
+
+                        outcome = entry.get("outcome")
+                        code = entry.get("code")
+                        status = entry.get("status")
+
+                        if outcome == "ok":
+
+                            online_status = "active"
+                            verified_online = True
+                            _lan_status_done = True
+
+                        elif outcome == "revoked":
+
+                            online_status = status or "revoked"
+                            _lan_status_done = True
+
+                        else:
+
+                            # unavailable / refresh_refused: fall back to
+                            # the last-verified ACTIVE verdict when it
+                            # exists, else fail closed.
+
+                            if _last_verified_device_active(device_id):
+
+                                logger.info(
+                                    "Device status verification returned %s; "
+                                    "allowing access on the last-verified ACTIVE "
+                                    "verdict for device_id=%s.",
+                                    outcome,
+                                    device_id,
+                                )
+
+                                _mark_device_status_offline_retry(device_id)
+                                request.state.online_signin = "unavailable"
+                                used_last_verified_fallback = True
+                                online_status = "active"
+                                verified_online = False
+
+                            else:
+
+                                logger.warning(
+                                    "Device status verification returned %s for "
+                                    "device_id=%s.", outcome, device_id
+                                )
+
+                                raise CodedHTTPException(
+                                    status_code=503,
+                                    code=code or "laptop_signin_unavailable",
+                                    detail=(
+                                        "This laptop couldn't confirm its J-Cloud "
+                                        "sign-in right now. Your phone pairing is "
+                                        "intact; check the laptop's internet "
+                                        "connection and try again."
+                                    ),
+                                )
+
+                    else:
+
+                        status_timeout = 10
+
+                        status_response = requests.get(
+                            f"{ONLINE_BACKEND_URL}/api/v1/devices/" f"{device_id}/status",
+                            headers={"Authorization": f"Bearer {_online_user_token}"},
+                            timeout=status_timeout,
+                        )
 
                     # ---------------------------------------------
                     # Access token expired → refresh and retry
                     # ---------------------------------------------
 
-                    if status_response.status_code == 401:
+                    if (
+                        not is_lan_request
+                        and status_response is not None
+                        and status_response.status_code == 401
+                    ):
 
                         logger.info(
                             "Online access token expired while "
@@ -2708,7 +2815,7 @@ def require_auth(
                                     status_code=503,
                                     code="laptop_signin_unavailable",
                                     detail=(
-                                        "This laptop couldn't renew its My Cloud "
+                                        "This laptop couldn't renew its J-Cloud "
                                         "sign-in right now. Your phone pairing is "
                                         "intact; check the laptop's internet connection "
                                         "and try again."
@@ -2727,7 +2834,7 @@ def require_auth(
                     # Online backend must successfully verify device
                     # ---------------------------------------------
 
-                    if not used_last_verified_fallback:
+                    if not used_last_verified_fallback and not _lan_status_done:
 
                         if status_response.status_code == 404:
                             # Device not found - account deleted or device revoked
@@ -2781,7 +2888,7 @@ def require_auth(
                                     status_code=503,
                                     code="online_error",
                                     detail=(
-                                        "My Cloud online couldn't confirm this phone right now. Try "
+                                        "J-Cloud online couldn't confirm this phone right now. Try "
                                         "again in a moment."
                                     ),
                                 )
@@ -2906,7 +3013,7 @@ def require_auth(
                         status_code=503,
                         code="online_unreachable",
                         detail=(
-                            "The laptop couldn't reach My Cloud online to confirm this "
+                            "The laptop couldn't reach J-Cloud online to confirm this "
                             "phone. Check the laptop's internet connection and try again."
                         ),
                     )
@@ -2918,7 +3025,7 @@ def require_auth(
                         status_code=503,
                         code="online_unreachable",
                         detail=(
-                            "The laptop couldn't reach My Cloud online to confirm this "
+                            "The laptop couldn't reach J-Cloud online to confirm this "
                             "phone. Check the laptop's internet connection and try again."
                         ),
                     )
@@ -3077,6 +3184,22 @@ _tunnel_process: subprocess.Popen | None = None
 
 _tunnel_url: str | None = None
 
+# Quick Tunnel lifecycle state. _tunnel_lifecycle_lock guards process
+# identity, the generation counter, URL publication time and the single
+# retry timer/token/backoff. _tunnel_url_lock still guards the URL value.
+_tunnel_lifecycle_lock = threading.RLock()
+_tunnel_online_url_lock = threading.Lock()
+_tunnel_generation = 0
+_tunnel_url_published_at: float | None = None
+_tunnel_retry_timer: threading.Timer | None = None
+_tunnel_retry_token = 0
+_tunnel_retry_attempt = 0
+
+_TUNNEL_RETRY_BACKOFF_SECONDS = (5, 15, 60, 120, 300)
+_TUNNEL_STABLE_SECONDS = 120.0
+_TUNNEL_EXIT_WAIT_SECONDS = 5.0
+_TUNNEL_ONLINE_CLEAR_TIMEOUT = 10
+
 # ---------------------------------------------------------
 # Device-status grace cache (M4-A3).
 #
@@ -3110,6 +3233,10 @@ DEVICE_STATUS_OFFLINE_RETRY_SECONDS = 30.0
 LAN_DEVICE_STATUS_VERIFY_TIMEOUT = (2, 4)
 LAN_DEVICE_STATUS_REFRESH_TIMEOUT = 4
 
+# Wall-clock budget for one LAN online device-status verification, including
+# DNS lookup and token refresh. Request threads never wait longer than this.
+LAN_DEVICE_STATUS_VERIFY_DEADLINE_SECONDS = 12.0
+
 # Protected JSON record of the last ONLINE-verified ACTIVE verdict:
 # {"device_token", "status", "verified_at", "online_user_id"}.
 # Only written after a real backend ACTIVE check, never refreshed by a
@@ -3124,6 +3251,13 @@ _device_status_cache = {}
 _device_status_cache_lock = threading.Lock()
 
 _device_status_offline_retry_until = {}
+
+# Single-flight registry for LAN online device-status verification.
+# Keyed by device_token. Each entry holds an Event, outcome, timestamps and a
+# generation. The lock is never held across network or database I/O.
+_device_status_verifications = {}
+_device_status_verifications_lock = threading.Lock()
+_device_status_verification_generation = 0
 
 
 def _online_account_id_from_pairing() -> int | None:
@@ -3307,6 +3441,290 @@ def _mark_device_status_offline_retry(device_token: str) -> None:
         _device_status_offline_retry_until[device_token] = (
             time.time() + DEVICE_STATUS_OFFLINE_RETRY_SECONDS
         )
+
+
+def _verify_lan_online_device_status(device_id: str, deadline: float | None = None):
+    """Run the existing online status sequence for a LAN background check.
+
+    Returns a dict with kind "ok" | "unavailable" | "revoked" |
+    "refresh_refused", an optional error code, and optional online status.
+    No cache, file or database state is changed here.
+    """
+
+    global _last_refresh_failure
+
+    if not _online_user_token:
+        return {"kind": "unavailable", "code": "laptop_signin_unavailable"}
+
+    status_url = f"{ONLINE_BACKEND_URL}/api/v1/devices/{device_id}/status"
+    status_headers = {"Authorization": f"Bearer {_online_user_token}"}
+
+    try:
+        status_response = requests.get(
+            status_url,
+            headers=status_headers,
+            timeout=LAN_DEVICE_STATUS_VERIFY_TIMEOUT,
+        )
+
+        if status_response.status_code == 401:
+            logger.info(
+                "Online access token expired while checking device status. "
+                "Refreshing..."
+            )
+
+            if deadline is not None and time.monotonic() >= deadline:
+                return {"kind": "unavailable", "code": "online_unreachable"}
+
+            _last_refresh_failure = None
+            refresh_timeout = LAN_DEVICE_STATUS_REFRESH_TIMEOUT
+
+            if deadline is not None:
+                refresh_timeout = max(
+                    0.1, min(float(refresh_timeout), deadline - time.monotonic())
+                )
+
+            refreshed = refresh_online_access_token(timeout=refresh_timeout)
+            refresh_status = (
+                _last_refresh_failure[0] if _last_refresh_failure is not None else None
+            )
+
+            if not refreshed:
+                logger.warning(
+                    "Unable to refresh online access token while checking "
+                    "device status."
+                )
+                if refresh_status in (401, 403):
+                    return {
+                        "kind": "refresh_refused",
+                        "code": "laptop_signin_unavailable",
+                    }
+                return {
+                    "kind": "unavailable",
+                    "code": "laptop_signin_unavailable",
+                }
+
+            if deadline is not None and time.monotonic() >= deadline:
+                return {"kind": "unavailable", "code": "online_unreachable"}
+
+            status_response = requests.get(
+                status_url,
+                headers={"Authorization": f"Bearer {_online_user_token}"},
+                timeout=LAN_DEVICE_STATUS_VERIFY_TIMEOUT,
+            )
+
+    except requests.RequestException as e:
+        logger.warning(
+            "Could not reach Online Control Backend while verifying device "
+            "status: %s",
+            e,
+        )
+        return {"kind": "unavailable", "code": "online_unreachable"}
+
+    if status_response.status_code == 404:
+        logger.warning(
+            "Online device not found (404): account deleted or device revoked "
+            "for device_id=%s",
+            device_id,
+        )
+        return {"kind": "revoked", "status": "404"}
+
+    if status_response.status_code != 200:
+        logger.warning(
+            "Online device status check failed: %s - %s",
+            status_response.status_code,
+            status_response.text,
+        )
+        return {"kind": "unavailable", "code": "online_error"}
+
+    try:
+        online_device = status_response.json()
+        online_status = online_device.get("status")
+    except Exception:
+        logger.warning("Online device status response was not valid JSON.")
+        return {"kind": "unavailable", "code": "online_error"}
+
+    if online_status != "active":
+        return {"kind": "revoked", "status": online_status}
+
+    return {"kind": "ok"}
+
+
+def _apply_lan_device_revocation(device_id: str, online_status) -> None:
+    """Clear device verdicts and disable the local device and its sessions."""
+
+    _clear_device_status(device_id)
+
+    logger.warning(
+        "ONLINE DEVICE REVOCATION DETECTED: device_id=%s status=%s",
+        device_id,
+        online_status,
+    )
+
+    try:
+        db = SessionLocal()
+        try:
+            device = (
+                db.query(DeviceModel)
+                .filter(DeviceModel.device_token == device_id)
+                .first()
+            )
+
+            if device is not None:
+                device.is_active = False
+                db.query(SessionModel).filter(
+                    SessionModel.device_id == device.id
+                ).delete(synchronize_session=False)
+                db.commit()
+        finally:
+            db.close()
+    except Exception:
+        logger.exception(
+            "Could not deactivate locally revoked device_id=%s", device_id
+        )
+
+
+def _complete_device_status_verification(
+    entry: dict,
+    outcome: str,
+    code: str | None = None,
+    status: str | None = None,
+) -> bool:
+    """Apply one verification outcome once and wake all waiters."""
+
+    device_id = entry["device_id"]
+
+    with _device_status_verifications_lock:
+        if entry.get("applied"):
+            return False
+        if _device_status_verifications.get(device_id) is not entry:
+            return False
+
+        entry["applied"] = True
+        entry["outcome"] = outcome
+        entry["code"] = code
+        entry["status"] = status
+
+        timer = entry.get("timer")
+        if timer is not None:
+            timer.cancel()
+
+    if outcome == "ok":
+        _cache_device_status(device_id, "active")
+    elif outcome == "revoked":
+        _apply_lan_device_revocation(device_id, status)
+    elif outcome == "refresh_refused":
+        _clear_device_status(device_id)
+    else:
+        _mark_device_status_offline_retry(device_id)
+
+    with _device_status_verifications_lock:
+        if _device_status_verifications.get(device_id) is entry:
+            _device_status_verifications.pop(device_id, None)
+        entry["event"].set()
+
+    elapsed_ms = (time.monotonic() - entry["started_at"]) * 1000.0
+    logger.info(
+        "LAN background device verification finished: device_id=%s "
+        "outcome=%s elapsed_ms=%.0f",
+        device_id,
+        outcome,
+        elapsed_ms,
+    )
+    return True
+
+
+def _expire_device_status_verification(device_id: str, entry: dict) -> None:
+    """Mark a verification attempt failed after the wall-clock deadline."""
+
+    with _device_status_verifications_lock:
+        if _device_status_verifications.get(device_id) is not entry:
+            return
+        if entry.get("applied") or entry.get("expired"):
+            return
+        entry["expired"] = True
+
+    _complete_device_status_verification(
+        entry, "unavailable", "online_unreachable", None
+    )
+
+
+def _run_lan_device_status_verification(device_id: str, entry: dict) -> None:
+    """Background worker: one bounded online verification for a LAN device."""
+
+    started_at = entry["started_at"]
+    deadline = started_at + LAN_DEVICE_STATUS_VERIFY_DEADLINE_SECONDS
+
+    try:
+        result = _verify_lan_online_device_status(device_id, deadline=deadline)
+    except Exception:
+        logger.exception(
+            "LAN device status verification failed for device_id=%s", device_id
+        )
+        result = {"kind": "unavailable", "code": "online_unreachable"}
+
+    if time.monotonic() >= deadline:
+        result = {"kind": "unavailable", "code": "online_unreachable"}
+
+    with _device_status_verifications_lock:
+        if entry.get("expired") or entry.get("applied"):
+            return
+        if _device_status_verifications.get(device_id) is not entry:
+            return
+
+    _complete_device_status_verification(
+        entry,
+        result.get("kind", "unavailable"),
+        result.get("code"),
+        result.get("status"),
+    )
+
+
+def _start_or_join_device_status_verification(device_id: str) -> dict:
+    """Return the current in-flight entry, or start one background worker."""
+
+    global _device_status_verification_generation
+
+    start_worker = False
+
+    with _device_status_verifications_lock:
+        entry = _device_status_verifications.get(device_id)
+
+        if entry is None:
+            _device_status_verification_generation += 1
+            entry = {
+                "device_id": device_id,
+                "event": threading.Event(),
+                "outcome": None,
+                "code": None,
+                "status": None,
+                "started_at": time.monotonic(),
+                "generation": _device_status_verification_generation,
+                "expired": False,
+                "applied": False,
+                "timer": None,
+            }
+            _device_status_verifications[device_id] = entry
+
+            timer = threading.Timer(
+                LAN_DEVICE_STATUS_VERIFY_DEADLINE_SECONDS,
+                _expire_device_status_verification,
+                args=(device_id, entry),
+            )
+            timer.daemon = True
+            entry["timer"] = timer
+            timer.start()
+            start_worker = True
+
+    if start_worker:
+        worker = threading.Thread(
+            target=_run_lan_device_status_verification,
+            args=(device_id, entry),
+            name=f"lan-device-status-{device_id}",
+            daemon=True,
+        )
+        worker.start()
+
+    return entry
 
 
 _online_user_token: str | None = None
@@ -4044,12 +4462,105 @@ def get_tunnel_url() -> str | None:
         return _tunnel_url
 
 
-def _set_tunnel_url(url: str):
+def _publish_tunnel_url_online(url: str, token: str) -> None:
+    """Register a URL online only while it is still the current URL."""
 
-    global _tunnel_url
+    try:
+        with _tunnel_online_url_lock:
+            if get_tunnel_url() != url:
+                return
+            register_with_online_backend(token, url)
+    except Exception:
+        logger.exception("Tunnel URL online registration failed.")
+
+
+def _clear_published_tunnel_url_online() -> None:
+    """Clear the online URL only while the local URL is still empty."""
+
+    try:
+        with _tunnel_online_url_lock:
+            if get_tunnel_url() is not None:
+                return
+            if not _online_user_token:
+                return
+            if not _clear_tunnel_url_online():
+                logger.warning(
+                    "The dead Quick Tunnel URL could not be cleared online; "
+                    "it may stay published until the next registration."
+                )
+    except Exception:
+        logger.exception("Tunnel URL online clear failed.")
+
+
+def _clear_tunnel_url_online() -> bool:
+    """Ask the online backend to clear this laptop's dead tunnel URL.
+
+    Uses the dedicated clear endpoint (not device registration, which
+    would reactivate/rotate keys). Refreshes once on 401. Never raises.
+    """
+
+    global _online_user_token
+
+    token = _online_user_token
+
+    if not token:
+        return False
+
+    device_id = get_or_create_device_id()
+
+    if not device_id:
+        return False
+
+    url = f"{ONLINE_BACKEND_URL}/api/v1/devices/tunnel-url"
+    payload = {"device_id": device_id, "tunnel_url": None}
+
+    def _send(bearer: str):
+        return requests.post(
+            url,
+            json=payload,
+            headers={"Authorization": f"Bearer {bearer}"},
+            timeout=_TUNNEL_ONLINE_CLEAR_TIMEOUT,
+        )
+
+    try:
+        res = _send(token)
+
+        if res.status_code == 401:
+            if not refresh_online_access_token():
+                logger.warning(
+                    "Could not refresh online token to clear tunnel URL."
+                )
+                return False
+            token = _online_user_token
+            if not token:
+                return False
+            res = _send(token)
+
+        if res.status_code == 200:
+            logger.info("Dead Quick Tunnel URL cleared on the online backend.")
+            return True
+
+        logger.warning(
+            "Online tunnel URL clear failed: %s - %s", res.status_code, res.text
+        )
+        return False
+    except Exception as e:
+        logger.warning("Online tunnel URL clear failed: %s", e)
+        return False
+
+
+def _set_tunnel_url(url: str | None):
+
+    global _tunnel_url, _tunnel_url_published_at
 
     with _tunnel_url_lock:
         _tunnel_url = url
+
+    with _tunnel_lifecycle_lock:
+        if url:
+            _tunnel_url_published_at = time.monotonic()
+        else:
+            _tunnel_url_published_at = None
 
     # -----------------------------------------------------
     # A None url means the tunnel is being cleared, not
@@ -4071,8 +4582,9 @@ def _set_tunnel_url(url: str):
     if _online_user_token:
 
         threading.Thread(
-            target=register_with_online_backend,
-            args=(_online_user_token, url),
+            target=_publish_tunnel_url_online,
+            args=(url, _online_user_token),
+            name="tunnel-url-register",
             daemon=True,
         ).start()
 
@@ -4086,79 +4598,213 @@ def _set_tunnel_url(url: str):
         )
 
 
-def _read_cloudflared_output(process: subprocess.Popen):
+def _tunnel_is_current_locked(process: subprocess.Popen, generation: int) -> bool:
+    return _tunnel_process is process and _tunnel_generation == generation
 
-    if process.stderr is None:
+
+def _read_cloudflared_output(process: subprocess.Popen, generation: int = 0):
+    """Read cloudflared stderr, publish the URL, and clean up on exit."""
+
+    stderr = process.stderr
+
+    if stderr is None:
         return
+
+    tail = collections.deque(maxlen=20)
 
     try:
 
-        for line in iter(process.stderr.readline, ""):
+        for line in iter(stderr.readline, ""):
 
             if not line:
                 break
 
             line = line.strip()
 
-            if line:
+            if not line:
+                continue
 
-                logger.debug("[cloudflared] %s", line)
+            logger.debug("[cloudflared] %s", line)
+            tail.append(line)
 
-            if get_tunnel_url() is None:
+            with _tunnel_lifecycle_lock:
 
-                match = TUNNEL_URL_PATTERN.search(line)
+                if not _tunnel_is_current_locked(process, generation):
+                    continue
 
-                if match:
+                if get_tunnel_url() is None:
 
-                    _set_tunnel_url(match.group(0))
+                    match = TUNNEL_URL_PATTERN.search(line)
+
+                    if match:
+
+                        _set_tunnel_url(match.group(0))
 
     finally:
 
         # -------------------------------------------------
         # The stderr stream closed: this process has exited.
-        #
-        # Clear the global ONLY when it still points at THIS
-        # process. If a replacement tunnel already started,
-        # the identity check leaves the newer process alone -
-        # an old reader thread can never clear its successor.
+        # Get its exit code and keep the last stderr lines so the
+        # cause is visible at WARNING level.
         # -------------------------------------------------
 
-        global _tunnel_process
+        exit_code = None
 
-        if _tunnel_process is process:
+        try:
+            exit_code = process.wait(timeout=_TUNNEL_EXIT_WAIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            exit_code = process.poll()
+        except Exception:
+            exit_code = process.poll()
 
-            _tunnel_process = None
+        last_lines = list(tail)[-5:]
+        published = None
+        current = False
 
-            logger.warning("cloudflared process exited; tunnel reference cleared.")
+        global _tunnel_process, _tunnel_retry_attempt
+
+        with _tunnel_lifecycle_lock:
+
+            # Clear the globals ONLY when they still point at THIS
+            # process/generation. If a replacement tunnel already
+            # started, an old reader can never clear its successor,
+            # publish nothing, or schedule a retry for it.
+            if _tunnel_is_current_locked(process, generation):
+
+                current = True
+                published_at = _tunnel_url_published_at
+                published = get_tunnel_url()
+                _tunnel_process = None
+                _set_tunnel_url(None)
+
+                if (
+                    published_at is not None
+                    and time.monotonic() - published_at >= _TUNNEL_STABLE_SECONDS
+                ):
+                    _tunnel_retry_attempt = 0
+
+                _schedule_tunnel_retry_locked()
+
+        if current:
+
+            logger.warning(
+                "cloudflared process exited (exit_code=%s); tunnel reference "
+                "cleared. Last stderr: %s",
+                exit_code,
+                " | ".join(last_lines) if last_lines else "(none)",
+            )
+
+            try:
+                _refresh_tray_menu()
+            except Exception:
+                logger.debug(
+                    "Could not refresh tray menu after tunnel exit", exc_info=True
+                )
+
+            if published and _online_user_token:
+                threading.Thread(
+                    target=_clear_published_tunnel_url_online,
+                    name="tunnel-url-clear",
+                    daemon=True,
+                ).start()
 
 
-def start_cloudflare_tunnel(local_port: int, binary_path: str = CLOUDFLARED_BINARY):
+def _schedule_tunnel_retry_locked() -> None:
+    """Schedule at most one Automatic-mode retry. Caller holds the lock."""
 
-    global _tunnel_process
+    global _tunnel_retry_timer, _tunnel_retry_token, _tunnel_retry_attempt
+
+    if get_quick_tunnel_mode() != "automatic":
+        logger.info("Quick Tunnel exited; Manual mode - no automatic restart.")
+        return
+
+    if _tunnel_retry_timer is not None:
+        return
+
+    index = min(_tunnel_retry_attempt, len(_TUNNEL_RETRY_BACKOFF_SECONDS) - 1)
+    delay = _TUNNEL_RETRY_BACKOFF_SECONDS[index]
+    _tunnel_retry_attempt += 1
+    _tunnel_retry_token += 1
+    token = _tunnel_retry_token
+
+    timer = threading.Timer(delay, _run_tunnel_retry, args=(token,))
+    timer.daemon = True
+    _tunnel_retry_timer = timer
+    timer.start()
+
+    logger.warning(
+        "Quick Tunnel exited; automatic retry in %s s (attempt %s).",
+        delay,
+        _tunnel_retry_attempt,
+    )
+
+
+def _run_tunnel_retry(token: int) -> None:
+    global _tunnel_retry_timer
+
+    started = None
+
+    with _tunnel_lifecycle_lock:
+
+        if token != _tunnel_retry_token:
+            return
+
+        _tunnel_retry_timer = None
+
+        if get_quick_tunnel_mode() != "automatic":
+            return
+
+        started = _spawn_cloudflared_locked(
+            local_port=8000,
+            binary_path=CLOUDFLARED_BINARY,
+            reset_backoff=False,
+        )
+
+    if started is not None:
+        _after_cloudflared_started(*started)
+
+
+def _spawn_cloudflared_locked(
+    local_port: int,
+    binary_path: str,
+    *,
+    reset_backoff: bool,
+):
+    """Start cloudflared under the lifecycle lock; returns (proc, gen)."""
+
+    global _tunnel_process, _tunnel_generation, _cloudflared_missing
+    global _tunnel_retry_timer, _tunnel_retry_token, _tunnel_retry_attempt
+    global _tunnel_url_published_at
+
+    if reset_backoff:
+        _tunnel_retry_attempt = 0
+
+    _tunnel_retry_token += 1
+    timer = _tunnel_retry_timer
+    _tunnel_retry_timer = None
+    if timer is not None:
+        timer.cancel()
 
     # -----------------------------------------------------
     # A LIVE process means the tunnel is already running.
-    #
-    # A process object that exists but has exited is stale:
-    # cloudflared died, and nothing restarted it. Treat that
-    # as absent so a replacement can be started.
+    # A process object that exists but has exited is stale.
     # -----------------------------------------------------
 
     if _tunnel_process is not None and _tunnel_process.poll() is None:
-        return
-
-    # -----------------------------------------------------
-    # Clear the stale URL so the replacement process can
-    # publish its own. Without this, _read_cloudflared_output
-    # would see a non-None URL and never record the new one.
-    #
-    # Passing None does NOT trigger a backend registration.
-    # -----------------------------------------------------
+        return None
 
     if _tunnel_process is not None:
-
         logger.info("Replacing an exited cloudflared process.")
 
+    _tunnel_generation += 1
+    generation = _tunnel_generation
+    _tunnel_process = None
+    _tunnel_url_published_at = None
+
+    # Always clear a stale URL before spawning so the replacement
+    # process can publish its own URL. Passing None does not register
+    # anything online.
+    if get_tunnel_url() is not None:
         _set_tunnel_url(None)
 
     try:
@@ -4167,9 +4813,11 @@ def start_cloudflare_tunnel(local_port: int, binary_path: str = CLOUDFLARED_BINA
         # visible black console window. On other platforms the flag is irrelevant
         # and omitted (subprocess raises ValueError if creationflags is passed on
         # non-Windows).
-        _creation_flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        _creation_flags = (
+            subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        )
 
-        _tunnel_process = subprocess.Popen(
+        process = subprocess.Popen(
             [binary_path, "tunnel", "--url", f"http://127.0.0.1:{local_port}"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -4180,8 +4828,6 @@ def start_cloudflare_tunnel(local_port: int, binary_path: str = CLOUDFLARED_BINA
 
     except FileNotFoundError:
 
-        global _cloudflared_missing
-
         _cloudflared_missing = True
 
         logger.warning(
@@ -4190,32 +4836,82 @@ def start_cloudflare_tunnel(local_port: int, binary_path: str = CLOUDFLARED_BINA
             "disabled for this session."
         )
 
-        return
+        return None
 
+    _tunnel_process = process
+
+    return process, generation
+
+
+def _after_cloudflared_started(process: subprocess.Popen, generation: int) -> None:
     threading.Thread(
-        target=_read_cloudflared_output, args=(_tunnel_process,), daemon=True
+        target=_read_cloudflared_output,
+        args=(process, generation),
+        name="cloudflared-reader",
+        daemon=True,
     ).start()
 
     atexit.register(stop_cloudflare_tunnel)
 
-    logger.info("cloudflared tunnel process started " "(pid=%s)", _tunnel_process.pid)
+    logger.info("cloudflared tunnel process started (pid=%s)", process.pid)
+
+
+def start_cloudflare_tunnel(local_port: int, binary_path: str = CLOUDFLARED_BINARY):
+
+    started = None
+
+    with _tunnel_lifecycle_lock:
+        started = _spawn_cloudflared_locked(
+            local_port=local_port,
+            binary_path=binary_path,
+            reset_backoff=True,
+        )
+
+    if started is not None:
+        _after_cloudflared_started(*started)
 
 
 def stop_cloudflare_tunnel():
 
-    global _tunnel_process
+    global _tunnel_process, _tunnel_generation, _tunnel_retry_timer
+    global _tunnel_retry_token, _tunnel_retry_attempt, _tunnel_url_published_at
 
-    if _tunnel_process is not None and _tunnel_process.poll() is None:
+    with _tunnel_lifecycle_lock:
 
-        _tunnel_process.terminate()
+        _tunnel_retry_token += 1
+        timer = _tunnel_retry_timer
+        _tunnel_retry_timer = None
+        if timer is not None:
+            timer.cancel()
 
-        logger.info("cloudflared tunnel process terminated.")
+        _tunnel_generation += 1
+        process = _tunnel_process
+        _tunnel_process = None
+        _tunnel_retry_attempt = 0
+        _tunnel_url_published_at = None
+        _set_tunnel_url(None)
 
-    _tunnel_process = None
+    # Deliberate stop: terminate outside the lock, never a crash, and
+    # never schedules a retry.
+    if process is not None and process.poll() is None:
+        try:
+            process.terminate()
+            logger.info("cloudflared tunnel process terminated.")
+        except Exception:
+            logger.warning(
+                "Could not terminate cloudflared process.", exc_info=True
+            )
 
-    # A restart starts a replacement tunnel. Clear the old URL so the
-    # replacement's URL is published instead of being ignored as busy.
-    _set_tunnel_url(None)
+
+def _start_tunnel_after_restart() -> None:
+    """Start the tunnel after a tray restart only in Automatic mode."""
+
+    if get_quick_tunnel_mode() == "automatic":
+        start_cloudflare_tunnel(local_port=8000)
+    else:
+        logger.info(
+            "Quick Tunnel mode: Manual - skipping automatic start after restart"
+        )
 
 
 # =========================================================
@@ -4725,8 +5421,8 @@ def _on_tray_quit(icon, item):
 
 def _is_tunnel_running() -> bool:
     """Check if the cloudflared tunnel process is currently running."""
-    global _tunnel_process
-    return _tunnel_process is not None and _tunnel_process.poll() is None
+    with _tunnel_lifecycle_lock:
+        return _tunnel_process is not None and _tunnel_process.poll() is None
 
 
 def _on_tray_enable_quick_tunnel(icon, item):
@@ -4765,11 +5461,12 @@ def _on_tray_set_quick_tunnel_mode(icon, item):
     new_mode = "manual" if current == "automatic" else "automatic"
     if save_quick_tunnel_mode(new_mode):
         logger.info("Quick Tunnel mode changed to: %s", new_mode)
-        # If switching to automatic and not paired, start tunnel
-        if new_mode == "automatic" and not _is_tunnel_running():
-            start_cloudflare_tunnel(local_port=8000)
-        # If switching to manual, stop tunnel if running
-        elif new_mode == "manual" and _is_tunnel_running():
+        # If switching to automatic, start the tunnel if none is running.
+        if new_mode == "automatic":
+            if not _is_tunnel_running():
+                start_cloudflare_tunnel(local_port=8000)
+        # Switching to manual always stops the tunnel and cancels any retry.
+        elif new_mode == "manual":
             stop_cloudflare_tunnel()
         _refresh_tray_menu()
     else:
@@ -5139,7 +5836,7 @@ def _on_tray_show_pairing_code(icon, item):
     # shown. The old tray code is no longer accepted.
     message = _current_check_code_text() or (
         "No pairing request right now.\n\n"
-        "In the My Cloud app, open Pair Your Laptop and tap Start "
+        "In the J-Cloud app, open Pair Your Laptop and tap Start "
         "pairing. A check code will appear here and in a pop-up."
     )
 
@@ -5150,7 +5847,7 @@ def _on_tray_show_pairing_code(icon, item):
         ctypes.windll.user32.MessageBoxW(
             0,
             message,
-            "My Cloud - Pairing Code",
+            "J-Cloud - Pairing Code",
             0x00000040,
         )
 
@@ -5165,7 +5862,7 @@ def _confirm_recovery_cancel() -> bool:
     try:
         result = ctypes.windll.user32.MessageBoxW(
             0,
-            "Cancel the interrupted pairing on My Cloud online?\n\n"
+            "Cancel the interrupted pairing on J-Cloud online?\n\n"
             "Steps that already completed are not undone. The phone will "
             "need a fresh pairing.",
             "J-Cloud Server",
@@ -5189,7 +5886,7 @@ def _on_tray_cancel_pairing_recovery(icon, item):
         token = _online_user_token
     if not token:
         _notify_tray(
-            "My Cloud online is needed to cancel. The pairing attempt "
+            "J-Cloud online is needed to cancel. The pairing attempt "
             "remains pending and will expire on its own."
         )
         return
@@ -5205,7 +5902,7 @@ def _on_tray_cancel_pairing_recovery(icon, item):
             _notify_tray("The interrupted pairing had already ended.")
         else:
             _notify_tray(
-                "Could not reach My Cloud online, so the attempt was not "
+                "Could not reach J-Cloud online, so the attempt was not "
                 "cancelled. It remains pending and will expire on its own."
             )
         return
@@ -5370,7 +6067,7 @@ def start_tray_icon():
 def startup_db_seed():
 
     # -----------------------------------------------------
-    # My Cloud never exposes the user's home profile directly.
+    # J-Cloud never exposes the user's home profile directly.
     #
     # On first run it creates <home>\MyCloud as the initial
     # allowed folder. The sandbox root itself (the home
@@ -5406,17 +6103,17 @@ def startup_db_seed():
             try:
                 os.makedirs(mycloud_dir, exist_ok=True)
             except OSError as exc:
-                logger.error("Could not create My Cloud folder: %s", exc)
+                logger.error("Could not create J-Cloud folder: %s", exc)
                 return
 
             if not is_inside_sandbox(mycloud_dir):
 
-                logger.error("My Cloud folder failed validation: %s", mycloud_dir)
+                logger.error("J-Cloud folder failed validation: %s", mycloud_dir)
 
                 return
 
             default_folder = AllowedFolderModel(
-                folder_alias="My Cloud",
+                folder_alias="J-Cloud",
                 absolute_path=os.path.normpath(mycloud_dir),
             )
 
@@ -5424,7 +6121,7 @@ def startup_db_seed():
 
             db.commit()
 
-            logger.info("Seeded My Cloud folder: %s", default_folder.absolute_path)
+            logger.info("Seeded J-Cloud folder: %s", default_folder.absolute_path)
 
     finally:
 
@@ -5472,7 +6169,7 @@ def startup_log_banner():
         logger.warning("Local network address: none (secure Wi-Fi is off).")
 
     logger.info(
-        "My Cloud folder: %s",
+        "J-Cloud folder: %s",
         SANDBOX_ROOT if SANDBOX_ROOT else "(not set)",
     )
 
@@ -6125,7 +6822,7 @@ def _preflight_timeout_error(stage):
         status_code=503,
         code="download_preflight_timeout",
         detail=(
-            "My Cloud couldn't finish checking this download in time. "
+            "J-Cloud couldn't finish checking this download in time. "
             "The laptop's internet connection may be slow; try again."
         ),
     )
@@ -6541,7 +7238,7 @@ def get_online_subscription_status(force=False, fail_closed=False, deadline=None
         _subscription_last_fetch_ok = True
 
         logger.info(
-            "MY CLOUD SUBSCRIPTION: %s / %s",
+            "J-CLOUD SUBSCRIPTION: %s / %s",
             plan,
             status,
         )
@@ -7038,7 +7735,7 @@ def consume_online_usage(operation: str, deadline=None):
                         status_code=503,
                         code="laptop_signin_unavailable",
                         detail=(
-                            "This laptop couldn't renew its My Cloud sign-in "
+                            "This laptop couldn't renew its J-Cloud sign-in "
                             "right now. Your phone pairing is intact; check the "
                             "laptop's internet connection and try again."
                         ),
@@ -7062,7 +7759,7 @@ def consume_online_usage(operation: str, deadline=None):
                 status_code=503,
                 code="online_unreachable",
                 detail=(
-                    "The laptop couldn't reach My Cloud online to check your "
+                    "The laptop couldn't reach J-Cloud online to check your "
                     "daily limit. Check its internet connection and try again."
                 ),
             )
@@ -7072,7 +7769,7 @@ def consume_online_usage(operation: str, deadline=None):
             data = response.json()
 
             logger.info(
-                "MY CLOUD USAGE ALLOWED: %s / %s",
+                "J-CLOUD USAGE ALLOWED: %s / %s",
                 operation,
                 plan,
             )
@@ -7098,7 +7795,7 @@ def consume_online_usage(operation: str, deadline=None):
                 detail = "Daily usage limit reached."
 
             logger.warning(
-                "MY CLOUD USAGE LIMIT REACHED: %s",
+                "J-CLOUD USAGE LIMIT REACHED: %s",
                 operation,
             )
 
@@ -7131,7 +7828,7 @@ def consume_online_usage(operation: str, deadline=None):
             status_code=503,
             code="usage_check_failed",
             detail=(
-                "My Cloud online couldn't check your daily limit right now. "
+                "J-Cloud online couldn't check your daily limit right now. "
                 "Try again in a moment."
             ),
         )
@@ -7275,7 +7972,7 @@ def check_online_usage_allowance(operation: str) -> None:
     if used >= limit:
 
         logger.warning(
-            "MY CLOUD USAGE LIMIT REACHED (pre-check): %s %s/%s",
+            "J-CLOUD USAGE LIMIT REACHED (pre-check): %s %s/%s",
             operation,
             used,
             limit,
@@ -7589,7 +8286,7 @@ def reactivate_removed_laptop(user_token: str) -> None:
             code="laptop_identity_missing",
             detail=(
                 "The laptop cannot confirm its own device identity. Restart "
-                "My Cloud Server and try again."
+                "J-Cloud Server and try again."
             ),
         )
 
@@ -7609,7 +8306,7 @@ def reactivate_removed_laptop(user_token: str) -> None:
             status_code=503,
             code="online_unreachable",
             detail=(
-                "The laptop couldn't reach My Cloud online. Check its "
+                "The laptop couldn't reach J-Cloud online. Check its "
                 "internet connection and try again."
             ),
         )
@@ -7736,7 +8433,7 @@ def raise_registration_error() -> None:
             status_code=503,
             code="online_unreachable",
             detail=(
-                "The laptop couldn't reach My Cloud online. Check its "
+                "The laptop couldn't reach J-Cloud online. Check its "
                 "internet connection and try again."
             ),
         )
@@ -9245,7 +9942,7 @@ def pair_device(
             status_code=400,
             code="app_update_required",
             detail=(
-                "This version of the My Cloud app can no longer pair. "
+                "This version of the J-Cloud app can no longer pair. "
                 "Update the app on your phone, then pair again."
             ),
         )
@@ -9552,7 +10249,7 @@ def pair_device(
             code="refresh_session_failed",
             detail=(
                 "Pairing couldn't finish: the laptop couldn't set up its "
-                "sign-in with My Cloud online. Try pairing again."
+                "sign-in with J-Cloud online. Try pairing again."
             ),
         )
 
@@ -10153,7 +10850,7 @@ def allow_folder(
     canonical_path = _canonical_path(folder.absolute_path)
 
     # -----------------------------------------------------
-    # The folder must live inside the My Cloud root.
+    # The folder must live inside the J-Cloud root.
     #
     # This is what stops a paired phone from adding
     # C:\\ or any other arbitrary Windows directory.
@@ -10162,13 +10859,13 @@ def allow_folder(
     if not is_inside_sandbox(canonical_path):
 
         logger.warning(
-            "Rejected allowed-folder request outside the " "My Cloud root: %s",
+            "Rejected allowed-folder request outside the " "J-Cloud root: %s",
             canonical_path,
         )
 
         raise HTTPException(
             status_code=403,
-            detail=("That folder is outside the My Cloud folder on " "your laptop."),
+            detail=("That folder is outside the J-Cloud folder on " "your laptop."),
         )
 
     canonical_path = os.path.normpath(canonical_path)
@@ -10222,7 +10919,7 @@ def list_allowed_folders(
 # =========================================================
 #
 # Soft-deletes a sub-scope. The folder on disk is never
-# touched - My Cloud simply stops serving it.
+# touched - J-Cloud simply stops serving it.
 
 
 @app.delete("/api/v1/folders/allowed/{folder_id}")
@@ -10248,7 +10945,7 @@ def remove_allowed_folder(
         raise HTTPException(status_code=404, detail="Folder not found.")
 
     # -----------------------------------------------------
-    # The My Cloud root is permanent.
+    # The J-Cloud root is permanent.
     #
     # Removing it would leave the account with no scope at
     # all, which is indistinguishable from a broken server.
@@ -10259,7 +10956,7 @@ def remove_allowed_folder(
         raise HTTPException(
             status_code=400,
             detail=(
-                "Your My Cloud folder is permanent. Remove the "
+                "Your J-Cloud folder is permanent. Remove the "
                 "folders inside it instead."
             ),
         )
@@ -10285,7 +10982,7 @@ def remove_allowed_folder(
 def is_path_allowed(requested_path: str, db: Session) -> bool:
 
     # -----------------------------------------------------
-    # The My Cloud root is the hard boundary.
+    # The J-Cloud root is the hard boundary.
     #
     # This runs before the database lookup, so no row in
     # allowed_folders can ever authorise a path outside it.
@@ -10299,7 +10996,7 @@ def is_path_allowed(requested_path: str, db: Session) -> bool:
     if not SANDBOX_ROOT:
 
         logger.warning(
-            "Denied request: no My Cloud root is configured (%s)",
+            "Denied request: no J-Cloud root is configured (%s)",
             requested_path,
         )
 
@@ -10307,7 +11004,7 @@ def is_path_allowed(requested_path: str, db: Session) -> bool:
 
     if not is_inside_sandbox(requested_path):
 
-        logger.warning("Blocked path outside the My Cloud root: %s", requested_path)
+        logger.warning("Blocked path outside the J-Cloud root: %s", requested_path)
 
         return False
 
@@ -14680,7 +15377,7 @@ def get_system_info(
     try:
         cpu_info = {
             "model": psutil.cpu_info().brand_raw if hasattr(psutil, 'cpu_info') else "Unknown",
-            "usage_percent": psutil.cpu_percent(interval=0.5),
+            "usage_percent": psutil.cpu_percent(interval=None),
             "cores_physical": psutil.cpu_count(logical=False),
             "cores_logical": psutil.cpu_count(logical=True),
         }
@@ -14781,9 +15478,28 @@ _GUID_RE = re.compile(
 )
 
 _power_lock = threading.Lock()
-
-_WAKE_CACHE_SECONDS = 60
+_lid_state_lock = threading.Lock()
+_lid_io_lock = threading.Lock()
+_lid_write_active = False
+_lid_cache = {"at": 0.0, "info": None, "last_failure_at": None}
+_lid_refresh_attempt = None
+_wake_state_lock = threading.Lock()
 _wake_cache = {"at": 0.0, "info": None}
+_wake_last_failure_at = None
+_wake_refresh_attempt = None
+
+_POWERCFG_READ_TIMEOUT = 4
+_POWERCFG_WRITE_TIMEOUT = 4
+_POWERCFG_DEVICEQUERY_TIMEOUT = 3
+_WAKE_PS_TIMEOUT = 10
+_POWER_FAILURE_RETRY_SECONDS = 15
+_LID_CACHE_SECONDS = 30
+_WAKE_CACHE_SECONDS = 60
+# A request never waits longer than the command budget it is sharing.
+_LID_READ_WAIT_SECONDS = float(_POWERCFG_READ_TIMEOUT + _POWERCFG_READ_TIMEOUT)
+_WAKE_REFRESH_WAIT_SECONDS = float(
+    _WAKE_PS_TIMEOUT + 2 * _POWERCFG_DEVICEQUERY_TIMEOUT
+)
 
 
 class LidModeRequest(BaseModel):
@@ -14791,7 +15507,11 @@ class LidModeRequest(BaseModel):
 
 
 def _run_hidden(args, timeout: int = 20) -> subprocess.CompletedProcess:
-    """Run a command without a console window and capture its output."""
+    """Run a command without a console window and capture its output.
+
+    ``timeout`` is required by every power caller. Do not rely on the
+    default: each power command has its own bounded budget.
+    """
 
     kwargs = {}
 
@@ -14809,7 +15529,8 @@ def _run_hidden(args, timeout: int = 20) -> subprocess.CompletedProcess:
 
 
 def _active_power_scheme() -> str | None:
-    res = _run_hidden(["powercfg", "/getactivescheme"])
+    res = _run_hidden(["powercfg", "/getactivescheme"],
+                      timeout=_POWERCFG_READ_TIMEOUT)
 
     if res.returncode != 0:
         return None
@@ -14833,7 +15554,8 @@ def _read_lid_values():
     if not scheme:
         return None
 
-    res = _run_hidden(["powercfg", "/qh", scheme, _LID_SUBGROUP, _LID_SETTING])
+    res = _run_hidden(["powercfg", "/qh", scheme, _LID_SUBGROUP, _LID_SETTING],
+                      timeout=_POWERCFG_READ_TIMEOUT)
 
     if res.returncode != 0:
         return None
@@ -14869,7 +15591,14 @@ def _write_lid_values(scheme: str, plugged_in: int, battery: int) -> bool:
     ]
 
     for step in steps:
-        res = _run_hidden(step)
+        try:
+            res = _run_hidden(step, timeout=_POWERCFG_WRITE_TIMEOUT)
+        except Exception as exc:
+            # A timeout or launch error must take the same rollback path as
+            # a non-zero exit: a partially applied lid change is never left
+            # reported as a clean 409.
+            logger.warning("F6: powercfg failed (%s): %s", step[1], exc)
+            return False
 
         if res.returncode != 0:
             logger.warning(
@@ -14930,15 +15659,8 @@ def _lid_target(mode: str, original_plugged_in: int, original_battery: int):
     return original_plugged_in, original_battery
 
 
-def _lid_status_locked() -> dict:
-    if os.name != "nt":
-        return {"supported": False}
-
-    current = _read_lid_values()
-
-    if current is None:
-        return {"supported": False}
-
+def _lid_status_from_values(current) -> tuple[dict, dict | None]:
+    """Build lid status and effective stored state from one Windows read."""
     scheme, plugged_in, battery = current
     state = _load_power_state()
     mode = "windows_default"
@@ -14955,84 +15677,42 @@ def _lid_status_locked() -> dict:
         else:
             # Changed in Windows, or another power plan is active.
             # The owner's newer choice wins.
-            logger.info("F6: lid setting changed outside My Cloud")
+            logger.info("F6: lid setting changed outside J-Cloud")
             _forget_power_state()
+            state = None
 
     return {
         "supported": True,
         "mode": mode,
         "plugged_in_action": plugged_in,
         "battery_action": battery,
-    }
+    }, state
+
+
+def _lid_status_locked() -> dict | None:
+    """Read current lid state from Windows (called under _lid_io_lock).
+
+    ``None`` is the Windows failure sentinel. Non-Windows genuinely does not
+    support lid control and keeps the bare unsupported result.
+    """
+    if os.name != "nt":
+        return {"supported": False}
+
+    current = _read_lid_values()
+
+    if current is None:
+        return None
+
+    status, _ = _lid_status_from_values(current)
+    return status
 
 
 def _lid_unsupported_error() -> CodedHTTPException:
     return CodedHTTPException(
         status_code=409,
         code="lid_unsupported",
-        detail="This laptop does not let My Cloud change what closing the lid does.",
+        detail="This laptop does not let J-Cloud change what closing the lid does.",
     )
-
-
-def _set_lid_mode_locked(mode: str) -> dict:
-    status = _lid_status_locked()
-
-    if not status.get("supported"):
-        raise _lid_unsupported_error()
-
-    current = _read_lid_values()
-
-    if current is None:
-        raise _lid_unsupported_error()
-
-    scheme, plugged_in, battery = current
-    state = _load_power_state()
-
-    if mode == "windows_default":
-        if state is not None:
-            if not _write_lid_values(
-                scheme,
-                state["original_plugged_in"],
-                state["original_battery"],
-            ):
-                raise _lid_change_failed_error()
-
-            _forget_power_state()
-
-        return _lid_status_locked()
-
-    if state is None:
-        # First change: remember what Windows had.
-        state = {
-            "scheme": scheme,
-            "original_plugged_in": plugged_in,
-            "original_battery": battery,
-        }
-
-    target = _lid_target(mode, state["original_plugged_in"], state["original_battery"])
-
-    previous_state = _load_power_state()
-
-    # Save first, so the originals survive a crash mid-change.
-    state["mode"] = mode
-    _save_power_state(state)
-
-    if not _write_lid_values(scheme, target[0], target[1]):
-        # Best effort: put back what was there a moment ago, so a
-        # half-finished change never leaves the laptop in a mode
-        # nobody picked.
-        _write_lid_values(scheme, plugged_in, battery)
-
-        if previous_state is None:
-            _forget_power_state()
-        else:
-            _save_power_state(previous_state)
-
-        raise _lid_change_failed_error()
-
-    logger.info("F6: lid mode set to %s", mode)
-
-    return _lid_status_locked()
 
 
 def _lid_change_failed_error() -> CodedHTTPException:
@@ -15041,6 +15721,256 @@ def _lid_change_failed_error() -> CodedHTTPException:
         code="lid_change_failed",
         detail="The laptop could not change what closing the lid does. Try again.",
     )
+
+
+def _lid_read_locked() -> dict | None:
+    """Run one lid read under _lid_io_lock. Returns None on failure."""
+    try:
+        status = _lid_status_locked()
+    except Exception:
+        logger.exception("F6: lid check failed")
+        return None
+    return status
+
+
+def _lid_read() -> dict | None:
+    """One lid read under _lid_io_lock; updates the lid cache."""
+    # Hold the I/O lock until the cache is updated. Otherwise a write could
+    # complete between the read and its cache update and be overwritten by
+    # the older reading.
+    with _lid_io_lock:
+        status = _lid_read_locked()
+        now = time.monotonic()
+        with _lid_state_lock:
+            if status is not None:
+                _lid_cache["info"] = status
+                _lid_cache["at"] = now
+                _lid_cache["last_failure_at"] = None
+            else:
+                _lid_cache["last_failure_at"] = now
+        return status
+
+
+def _rollback_lid_write(
+    scheme: str,
+    plugged_in: int,
+    battery: int,
+    previous_state: dict | None,
+) -> None:
+    """Best-effort restore after a failed or unverifiable lid write."""
+    try:
+        if previous_state is None:
+            target = (plugged_in, battery)
+        else:
+            target = _lid_target(
+                previous_state["mode"],
+                previous_state["original_plugged_in"],
+                previous_state["original_battery"],
+            )
+
+        if not _write_lid_values(scheme, target[0], target[1]):
+            logger.warning("F6: lid rollback write did not complete")
+
+        if previous_state is None:
+            _forget_power_state()
+        else:
+            _save_power_state(previous_state)
+    except Exception:
+        logger.exception("F6: lid rollback failed")
+
+
+def _set_lid_mode_locked(mode: str) -> dict:
+    """Change lid mode. Caller must hold _power_lock.
+
+    Serialises lid Windows I/O under _lid_io_lock via _lid_write_active
+    so no GET read runs while a write is pending/active.
+    """
+    global _lid_write_active
+
+    # Block new reads while we prepare.
+    with _lid_state_lock:
+        _lid_write_active = True
+
+    try:
+        with _lid_io_lock:
+            # Non-Windows has no powercfg to read or write.
+            if os.name != "nt":
+                raise _lid_unsupported_error()
+
+            current = _read_lid_values()
+
+            if current is None:
+                raise _lid_unsupported_error()
+
+            scheme, plugged_in, battery = current
+            _status, state = _lid_status_from_values(current)
+            # This is the effective saved state before the requested change.
+            # It is used to undo a failed write, including a failed restore
+            # to Windows defaults or a failed final verification read.
+            previous_state = state
+
+            if mode == "windows_default":
+                if state is not None:
+                    if not _write_lid_values(
+                        scheme,
+                        state["original_plugged_in"],
+                        state["original_battery"],
+                    ):
+                        raise _lid_change_failed_error()
+
+                    _forget_power_state()
+            else:
+                if state is None:
+                    # First change: remember what Windows had.
+                    state = {
+                        "scheme": scheme,
+                        "original_plugged_in": plugged_in,
+                        "original_battery": battery,
+                    }
+
+                target = _lid_target(
+                    mode, state["original_plugged_in"], state["original_battery"]
+                )
+
+                # Save first, so the originals survive a crash mid-change.
+                new_state = dict(state)
+                new_state["mode"] = mode
+                _save_power_state(new_state)
+
+                if not _write_lid_values(scheme, target[0], target[1]):
+                    _rollback_lid_write(
+                        scheme, plugged_in, battery, previous_state
+                    )
+                    raise _lid_change_failed_error()
+
+                logger.info("F6: lid mode set to %s", mode)
+
+            try:
+                final_status = _lid_status_locked()
+            except Exception:
+                logger.exception("F6: lid verification failed")
+                final_status = None
+
+            if final_status is None:
+                _rollback_lid_write(
+                    scheme, plugged_in, battery, previous_state
+                )
+                raise _lid_change_failed_error()
+
+            now = time.monotonic()
+            with _lid_state_lock:
+                _lid_cache["info"] = final_status
+                _lid_cache["at"] = now
+                _lid_cache["last_failure_at"] = None
+
+            return final_status
+    finally:
+        with _lid_state_lock:
+            _lid_write_active = False
+
+
+_LID_CHECK_FAILED = {
+    "supported": False,
+    "status": "unknown",
+    "reason": "check_failed",
+}
+
+
+def _run_lid_refresh_attempt(attempt: dict) -> None:
+    """Run one single-flight lid read and publish its own result."""
+    global _lid_refresh_attempt
+
+    status = None
+    try:
+        status = _lid_read()
+    except Exception:
+        logger.exception("F6: lid check failed")
+        with _lid_state_lock:
+            _lid_cache["last_failure_at"] = time.monotonic()
+
+    with _lid_state_lock:
+        if _lid_refresh_attempt is attempt:
+            _lid_refresh_attempt = None
+        attempt["result"] = status if status is not None else dict(_LID_CHECK_FAILED)
+        attempt["event"].set()
+
+
+def _lid_result_for_get(refresh: bool) -> dict:
+    """Compute the lid dict for GET /api/v1/system/power.
+
+    Single-flight: concurrent GETs share one lid read. A write in
+    progress blocks new reads; returns last confirmed lid or check_failed.
+    refresh=True bypasses freshness and the failure cooldown.
+    """
+    global _lid_refresh_attempt
+    now = time.monotonic()
+    start_worker = False
+    attempt = None
+    result = None
+
+    with _lid_state_lock:
+        if _lid_write_active:
+            cached = _lid_cache["info"]
+            if cached is not None:
+                return cached
+            return dict(_LID_CHECK_FAILED)
+
+        attempt = _lid_refresh_attempt
+        cached = _lid_cache["info"]
+        last_failure = _lid_cache["last_failure_at"]
+        cache_at = _lid_cache["at"]
+
+        if attempt is None:
+            # Freshness and cooldown decide whether to start a new attempt.
+            # An attempt already running is always joined; no new command
+            # is launched in that case.
+            if (
+                not refresh
+                and last_failure is not None
+                and now - last_failure < _POWER_FAILURE_RETRY_SECONDS
+            ):
+                return dict(_LID_CHECK_FAILED)
+
+            if (
+                not refresh
+                and cached is not None
+                and now - cache_at < _LID_CACHE_SECONDS
+            ):
+                return cached
+
+            attempt = {
+                "event": threading.Event(),
+                "started_at": now,
+                "result": None,
+            }
+            _lid_refresh_attempt = attempt
+            start_worker = True
+
+    if start_worker:
+        try:
+            threading.Thread(
+                target=_run_lid_refresh_attempt,
+                args=(attempt,),
+                name="lid-refresh",
+                daemon=True,
+            ).start()
+        except Exception:
+            logger.exception("F6: could not start lid refresh")
+            with _lid_state_lock:
+                if _lid_refresh_attempt is attempt:
+                    _lid_refresh_attempt = None
+                _lid_cache["last_failure_at"] = time.monotonic()
+                attempt["result"] = dict(_LID_CHECK_FAILED)
+                attempt["event"].set()
+
+    remaining = attempt["started_at"] + _LID_READ_WAIT_SECONDS - time.monotonic()
+    if remaining > 0:
+        attempt["event"].wait(remaining)
+
+    with _lid_state_lock:
+        result = attempt["result"]
+
+    return result if result is not None else dict(_LID_CHECK_FAILED)
 
 
 _WAKE_PS_SCRIPT = (
@@ -15057,7 +15987,8 @@ _WAKE_PS_SCRIPT = (
 
 
 def _device_list(kind: str) -> set:
-    res = _run_hidden(["powercfg", "/devicequery", kind])
+    res = _run_hidden(["powercfg", "/devicequery", kind],
+                      timeout=_POWERCFG_DEVICEQUERY_TIMEOUT)
 
     if res.returncode != 0:
         return set()
@@ -15073,7 +16004,7 @@ def _wake_info_uncached() -> dict:
 
     res = _run_hidden(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", _WAKE_PS_SCRIPT],
-        timeout=30,
+        timeout=_WAKE_PS_TIMEOUT,
     )
 
     try:
@@ -15150,25 +16081,109 @@ def _wake_info_uncached() -> dict:
 
 
 def _wake_info(force: bool = False) -> dict:
+    """Single-flight wake info with bounded refresh.
+
+    Concurrent callers share one PowerShell + devicequery run.
+    Cache time is captured after the check completes.
+    """
+    global _wake_refresh_attempt, _wake_last_failure_at
+
     now = time.monotonic()
+    start_worker = False
+    attempt = None
 
-    if (
-        not force
-        and _wake_cache["info"] is not None
-        and now - _wake_cache["at"] < _WAKE_CACHE_SECONDS
-    ):
-        return _wake_cache["info"]
+    with _wake_state_lock:
+        attempt = _wake_refresh_attempt
+        cached = _wake_cache["info"]
+        cache_at = _wake_cache["at"]
+        last_failure = _wake_last_failure_at
 
+        if attempt is None:
+            # A failed check must not be hidden by an old cache entry, even
+            # one that is still younger than the normal 60 s cache window.
+            if (
+                not force
+                and last_failure is not None
+                and now - last_failure < _POWER_FAILURE_RETRY_SECONDS
+            ):
+                return {"status": "unknown", "reason": "check_failed"}
+
+            if (
+                not force
+                and cached is not None
+                and now - cache_at < _WAKE_CACHE_SECONDS
+            ):
+                return cached
+
+            attempt = {
+                "event": threading.Event(),
+                "started_at": now,
+                "result": None,
+            }
+            _wake_refresh_attempt = attempt
+            start_worker = True
+
+    if start_worker:
+        try:
+            threading.Thread(
+                target=_run_wake_refresh_attempt,
+                args=(attempt,),
+                name="wake-refresh",
+                daemon=True,
+            ).start()
+        except Exception:
+            logger.exception("F6: could not start wake refresh")
+            with _wake_state_lock:
+                if _wake_refresh_attempt is attempt:
+                    _wake_refresh_attempt = None
+                _wake_last_failure_at = time.monotonic()
+                attempt["result"] = {
+                    "status": "unknown",
+                    "reason": "check_failed",
+                }
+                attempt["event"].set()
+
+    remaining = (
+        attempt["started_at"] + _WAKE_REFRESH_WAIT_SECONDS - time.monotonic()
+    )
+    if remaining > 0:
+        attempt["event"].wait(remaining)
+
+    with _wake_state_lock:
+        result = attempt["result"]
+
+    return result if result is not None else {
+        "status": "unknown",
+        "reason": "check_failed",
+    }
+
+
+def _run_wake_refresh_attempt(attempt: dict) -> None:
+    """Run one single-flight wake check and publish its own result."""
+    global _wake_last_failure_at, _wake_refresh_attempt
+
+    failed = False
     try:
         info = _wake_info_uncached()
     except Exception:
         logger.exception("F6: wake check failed")
         info = {"status": "unknown", "reason": "check_failed"}
+        failed = True
 
-    _wake_cache["at"] = now
-    _wake_cache["info"] = info
-
-    return info
+    now = time.monotonic()
+    with _wake_state_lock:
+        if failed:
+            # Never overwrite the last good cache with a failure. The
+            # cooldown makes non-force callers see check_failed instead.
+            _wake_last_failure_at = now
+        else:
+            _wake_cache["at"] = now
+            _wake_cache["info"] = info
+            _wake_last_failure_at = None
+        if _wake_refresh_attempt is attempt:
+            _wake_refresh_attempt = None
+        attempt["result"] = info
+        attempt["event"].set()
 
 
 @app.get("/api/v1/system/power")
@@ -15176,15 +16191,16 @@ def get_power_settings(
     refresh: bool = False,
     current_user: UserModel = Depends(require_auth),
 ):
+    # Lid and wake resolve concurrently; neither holds _power_lock. Their
+    # individual wait bounds are 8 s and 16 s, so a cold read stays inside
+    # the client's 25 s GET budget.
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="power-read") as pool:
+        lid_future = pool.submit(_lid_result_for_get, refresh=refresh)
+        wake_future = pool.submit(_wake_info, force=refresh)
+        lid = lid_future.result()
+        wake = wake_future.result()
 
-    with _power_lock:
-        try:
-            lid = _lid_status_locked()
-        except Exception:
-            logger.exception("F6: lid check failed")
-            lid = {"supported": False}
-
-    return {"lid": lid, "wake": _wake_info(force=refresh)}
+    return {"lid": lid, "wake": wake}
 
 
 @app.post("/api/v1/system/power/lid")
@@ -15200,6 +16216,8 @@ def set_power_lid_mode(
             detail="Unknown lid choice. Update the app and try again.",
         )
 
+    # Writes serialise on _power_lock; the write path serialises its
+    # Windows lid I/O against reads via _lid_write_active + _lid_io_lock.
     with _power_lock:
         try:
             lid = _set_lid_mode_locked(body.mode)
@@ -15208,6 +16226,7 @@ def set_power_lid_mode(
         except Exception:
             logger.exception("F6: lid change failed")
             raise _lid_change_failed_error()
+
 
     return {"lid": lid}
 
@@ -15222,7 +16241,7 @@ async def restart_laptop_server(current_user: UserModel = Depends(require_auth))
     request while the restart runs is refused with 409.
     """
 
-    accepted, reason = _begin_server_restart("the My Cloud app")
+    accepted, reason = _begin_server_restart("the J-Cloud app")
 
     if not accepted:
         raise CodedHTTPException(
@@ -15262,7 +16281,7 @@ def reactivate_laptop(current_user: UserModel = Depends(require_auth)):
             code="laptop_identity_missing",
             detail=(
                 "The laptop cannot confirm its own device identity. Restart "
-                "My Cloud Server and try again."
+                "J-Cloud Server and try again."
             ),
         )
 
@@ -15272,7 +16291,7 @@ def reactivate_laptop(current_user: UserModel = Depends(require_auth)):
             status_code=503,
             code="laptop_signin_unavailable",
             detail=(
-                "This laptop couldn't confirm its My Cloud sign-in right "
+                "This laptop couldn't confirm its J-Cloud sign-in right "
                 "now. Your phone pairing is intact; please try again in a "
                 "moment."
             ),
@@ -15302,7 +16321,7 @@ def reactivate_laptop(current_user: UserModel = Depends(require_auth)):
                     status_code=503,
                     code="laptop_signin_unavailable",
                     detail=(
-                        "This laptop couldn't renew its My Cloud sign-in "
+                        "This laptop couldn't renew its J-Cloud sign-in "
                         "right now. Your phone pairing is intact; check the "
                         "laptop's internet connection and try again."
                     ),
@@ -15318,7 +16337,7 @@ def reactivate_laptop(current_user: UserModel = Depends(require_auth)):
             status_code=503,
             code="online_unreachable",
             detail=(
-                "The laptop couldn't reach My Cloud online. Check its "
+                "The laptop couldn't reach J-Cloud online. Check its "
                 "internet connection and try again."
             ),
         )
@@ -15378,14 +16397,14 @@ def reactivate_laptop(current_user: UserModel = Depends(require_auth)):
         status_code=503,
         code="reactivate_failed",
         detail=(
-            "My Cloud online couldn't reactivate this laptop right now. "
+            "J-Cloud online couldn't reactivate this laptop right now. "
             "Try again in a moment."
         ),
     )
 
 
 # ==============================
-# MY CLOUD LAN DISCOVERY
+# J-CLOUD LAN DISCOVERY
 # ==============================
 
 DISCOVERY_PORT = 8765
@@ -15396,7 +16415,7 @@ def discovery_listener():
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     sock.bind(("0.0.0.0", DISCOVERY_PORT))
 
-    logger.info("My Cloud discovery listener started on UDP port %s", DISCOVERY_PORT)
+    logger.info("J-Cloud discovery listener started on UDP port %s", DISCOVERY_PORT)
 
     while True:
         try:
@@ -15432,7 +16451,7 @@ start_discovery_listener()
 
 # S9 Stage 3: plain HTTP on port 8000 answers this laptop and LAN clients
 # (cloudflared, local tools, and phones on Wi-Fi). HTTPS on LAN_HTTPS_PORT
-# is also available on all interfaces. This lets the My Cloud app reach the
+# is also available on all interfaces. This lets the J-Cloud app reach the
 # pairing endpoints even if the Cloudflare tunnel is down.
 HTTP_BIND_HOST = "0.0.0.0"
 
@@ -15597,7 +16616,7 @@ def _serve_forever() -> None:
 
     def _start_tunnel() -> None:
 
-        start_cloudflare_tunnel(local_port=8000)
+        _start_tunnel_after_restart()
 
     def _log_restart(message: str) -> None:
 
@@ -15635,7 +16654,7 @@ if __name__ == "__main__":
     print("================================")
 
     # S9 Stage 3: pairing uses a check code made per request.
-    print("To pair a phone: in the My Cloud app tap Start pairing.")
+    print("To pair a phone: in the J-Cloud app tap Start pairing.")
 
     print("The check code appears in a pop-up and in the tray.")
 
