@@ -92,7 +92,7 @@ if not DATABASE_URL:
 # =========================================================
 
 BASIC_PRICE_NGN = 499
-PREMIUM_PRICE_NGN = 999
+PREMIUM_PRICE_NGN = 1500
 
 BASIC_UPLOAD_LIMIT = 10
 BASIC_DOWNLOAD_LIMIT = 10
@@ -287,7 +287,7 @@ _API_DOCS_KWARGS = (
 
 
 app = FastAPI(
-    title="My Cloud Online Control Backend",
+    title="J-Cloud Online Control Backend",
     description=(
         "Centralized authentication, device pairing, "
         "subscription and Paystack service."
@@ -1552,6 +1552,12 @@ class DeviceRegister(BaseModel):
     device_type: str = "laptop"
     local_ip: Optional[str] = None
     tunnel_url: Optional[str] = None
+
+
+class TunnelUrlClear(BaseModel):
+    """Clear the caller's active device tunnel URL. Null/omitted only."""
+    device_id: str
+    tunnel_url: None = None
 
 
 class PaymentInit(BaseModel):
@@ -6087,6 +6093,75 @@ def register_device(
         "tunnel_e2e_key": tunnel_e2e_key,
         "tunnel_e2e_epoch": tunnel_e2e_epoch,
     }
+
+
+@app.post("/api/v1/devices/tunnel-url")
+def clear_device_tunnel_url(
+    body: TunnelUrlClear,
+    user: dict = Depends(get_current_user),
+):
+    """Clear the tunnel URL of the caller's own ACTIVE device.
+
+    Changes only tunnel_url and last_seen. It never changes status,
+    tunnel_e2e_epoch, keys, sessions or pairing state, and cannot
+    reactivate a revoked device (unlike /devices/register).
+    """
+    user_id = user["user_id"]
+    device_id = _normalize_device_id(body.device_id)
+
+    with get_db() as conn:
+        try:
+            with conn.cursor() as cursor:
+                # Same parent-user -> device lock order as every other
+                # device writer. A missing or other-owner device is 404.
+                _locked_user, device = _lock_device_for_mutation(
+                    cursor, user_id, device_id
+                )
+                if device["status"] != "active":
+                    conn.rollback()
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Device not found.",
+                    )
+                cursor.execute(
+                    """
+                    UPDATE devices
+                    SET tunnel_url = NULL,
+                        last_seen = CURRENT_TIMESTAMP
+                    WHERE device_id = %s
+                      AND user_id = %s
+                      AND status = 'active'
+                    """,
+                    (device_id, user_id),
+                )
+                if cursor.rowcount == 0:
+                    conn.rollback()
+                    raise HTTPException(
+                        status_code=404,
+                        detail="Device not found.",
+                    )
+            conn.commit()
+        except HTTPException:
+            conn.rollback()
+            raise
+        except Exception:
+            conn.rollback()
+            logger.exception(
+                "TUNNEL URL CLEAR FAILED for user_id=%s device_id=%s",
+                user_id,
+                device_id,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Unable to clear tunnel URL.",
+            )
+
+    logger.info(
+        "TUNNEL URL CLEARED for user_id=%s device_id=%s",
+        user_id,
+        device_id,
+    )
+    return {"status": "cleared", "device_id": device_id}
 
 
 class DeviceSessionRequest(BaseModel):
